@@ -602,6 +602,20 @@ pub(super) fn graph_error_to_bolt(error: GraphError) -> BoltError {
             code: hydradb_protocol::codes::DATABASE_UNAVAILABLE.to_string(),
             message: error.to_string(),
         },
+        // "Outdated" is Neo4j's code for 'transaction has seen state
+        // invalidated by a concurrent update, retrying will very likely
+        // succeed' -- a match for an epoch that moved mid-read.
+        GraphError::SnapshotChanged { .. } => BoltError::Query {
+            code: hydradb_protocol::codes::TRANSACTION_OUTDATED.to_string(),
+            message: error.to_string(),
+        },
+        // The requested epoch has been compacted away. Resubmitting the same
+        // stale epoch cannot succeed, but a managed-transaction retry runs as
+        // a fresh transaction function and acquires a new epoch.
+        GraphError::SnapshotExpired { .. } => BoltError::Query {
+            code: hydradb_protocol::codes::TRANSACTION_LEASE_EXPIRED.to_string(),
+            message: error.to_string(),
+        },
         GraphError::InvalidKeyComponent { .. }
         | GraphError::MissingQueryParameter { .. }
         | GraphError::QueryParse { .. }
@@ -699,9 +713,76 @@ pub(super) fn graph_error_to_bolt(error: GraphError) -> BoltError {
             code: "Neo.TransientError.General.DatabaseUnavailable".to_string(),
             message: error.to_string(),
         },
+        // ControlWatermarkRegression is grouped into CLASS_FRESHNESS for
+        // telemetry purposes but is currently unreachable (never constructed
+        // anywhere in this codebase -- confirmed via grep across src/ and
+        // crates/) and describes a control-plane metadata anomaly, not a
+        // routine concurrent-write race like its siblings; mapping it to a
+        // retryable code without evidence it shares the same safe-retry
+        // semantics would be premature. It falls through here with the rest
+        // of the catch-all.
         _ => {
             tracing::warn!(target: "hydradb", error = %error, "Bolt suppressed internal graph error");
             BoltError::Backend("internal query execution error".to_string())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn query_code(error: GraphError) -> Option<String> {
+        match graph_error_to_bolt(error) {
+            BoltError::Query { code, .. } => Some(code),
+            _ => None,
+        }
+    }
+
+    /// The freshness errors a driver can recover from by re-running the
+    /// transaction are `Neo.TransientError.*`; the unreachable
+    /// `ControlWatermarkRegression` stays opaque rather than guessed retryable.
+    #[test]
+    fn freshness_errors_map_to_retryable_transient_codes() {
+        let cell_id = || "cell-a".to_string();
+        assert_eq!(
+            query_code(GraphError::SnapshotAhead {
+                cell_id: cell_id(),
+                read_epoch: 10,
+                current_epoch: 20
+            })
+            .as_deref(),
+            Some("Neo.TransientError.Transaction.BookmarkTimeout")
+        );
+        assert_eq!(
+            query_code(GraphError::SnapshotExpired {
+                cell_id: cell_id(),
+                edge_type: "KNOWS".to_string(),
+                read_epoch: 5,
+                min_epoch: 15
+            })
+            .as_deref(),
+            Some("Neo.TransientError.Transaction.LeaseExpired")
+        );
+        assert_eq!(
+            query_code(GraphError::SnapshotChanged {
+                operation: "artifact-build",
+                cell_id: cell_id(),
+                edge_type: "KNOWS".to_string(),
+                read_epoch: 5,
+                current_epoch: 15,
+            })
+            .as_deref(),
+            Some("Neo.TransientError.Transaction.Outdated")
+        );
+        assert!(matches!(
+            graph_error_to_bolt(GraphError::ControlWatermarkRegression {
+                cell_id: cell_id(),
+                field: "compacted_watermark",
+                requested_epoch: 5,
+                current_epoch: 15,
+            }),
+            BoltError::Backend(_)
+        ));
     }
 }
