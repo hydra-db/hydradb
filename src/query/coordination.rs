@@ -32,7 +32,12 @@ use tokio::sync::{watch, Mutex, OwnedSemaphorePermit, Semaphore};
 #[cfg(feature = "query-transport")]
 use tokio::task::{JoinHandle, JoinSet};
 #[cfg(feature = "query-transport-tls")]
-use tokio_rustls::rustls::{pki_types::ServerName, ClientConfig as RustlsClientConfig, ServerConfig as RustlsServerConfig};
+use tokio_rustls::rustls::{
+    crypto::CryptoProvider,
+    pki_types::{CertificateDer, ServerName, UnixTime},
+    server::WebPkiClientVerifier,
+    ClientConfig as RustlsClientConfig, RootCertStore, ServerConfig as RustlsServerConfig,
+};
 #[cfg(feature = "query-transport-tls")]
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 #[cfg(feature = "query-transport")]
@@ -4341,7 +4346,7 @@ async fn serve_query_transport_stream(
             runtime.config.tls_config.clone()
         };
         if let Some(tls_config) = tls_config {
-            let acceptor = TlsAcceptor::from(tls_config);
+            let acceptor = TlsAcceptor::from(Arc::clone(&tls_config));
             let handshake = tokio::time::timeout(runtime.config.handshake_timeout, acceptor.accept(stream));
             let mut handshake_shutdown = shutdown.clone();
             let handshake = tokio::select! {
@@ -4362,7 +4367,7 @@ async fn serve_query_transport_stream(
                     return Err(transport_timeout_error("tls_handshake", runtime.config.handshake_timeout));
                 }
             };
-            let identity = query_transport_tls_identity(&stream);
+            let identity = query_transport_tls_identity(&stream, &tls_config);
             return serve_query_transport_io(&mut stream, client, runtime, identity, shutdown, control_only).await;
         }
     }
@@ -4380,20 +4385,60 @@ async fn serve_query_transport_stream(
 }
 
 #[cfg(feature = "query-transport-tls")]
-fn query_transport_tls_identity<S>(stream: &tokio_rustls::server::TlsStream<S>) -> QueryTransportConnectionIdentity {
-    let mut identity = QueryTransportConnectionIdentity::default();
+fn query_transport_tls_identity<S>(
+    stream: &tokio_rustls::server::TlsStream<S>,
+    tls_config: &RustlsServerConfig,
+) -> QueryTransportConnectionIdentity {
     let (_, connection) = stream.get_ref();
-    if let Some(certs) = connection.peer_certificates() {
-        for (index, cert) in certs.iter().enumerate() {
-            let digest = Sha256::digest(cert.as_ref());
-            let fingerprint = format!("sha256:{}", lowercase_hex(&digest));
-            if index == 0 {
-                identity.tls_peer_leaf_fingerprint = Some(fingerprint.clone());
-            }
-            identity.tls_peer_fingerprints.insert(fingerprint);
+    tls_peer_identity(connection.peer_certificates().unwrap_or_default(), tls_config.crypto_provider())
+}
+
+/// The identity of a client from the certificates it sent. The leaf is
+/// always the client. Any other certificate counts only if the leaf chains up
+/// to it. The client chooses which certificates to send, and the handshake
+/// skips the ones it does not need, so without this check a client could list
+/// a pinned certificate it has no key for.
+#[cfg(feature = "query-transport-tls")]
+pub(crate) fn tls_peer_identity(
+    certificates: &[CertificateDer<'static>],
+    provider: &Arc<CryptoProvider>,
+) -> QueryTransportConnectionIdentity {
+    let mut identity = QueryTransportConnectionIdentity::default();
+    let Some((leaf, rest)) = certificates.split_first() else {
+        return identity;
+    };
+    let leaf_fingerprint = tls_certificate_fingerprint(leaf);
+    identity.tls_peer_leaf_fingerprint = Some(leaf_fingerprint.clone());
+    identity.tls_peer_fingerprints.insert(leaf_fingerprint);
+    let now = UnixTime::now();
+    for certificate in rest {
+        if tls_leaf_chains_to(leaf, certificate, rest, provider, now) {
+            identity.tls_peer_fingerprints.insert(tls_certificate_fingerprint(certificate));
         }
     }
     identity
+}
+
+#[cfg(feature = "query-transport-tls")]
+fn tls_leaf_chains_to(
+    leaf: &CertificateDer<'static>,
+    issuer: &CertificateDer<'static>,
+    intermediates: &[CertificateDer<'static>],
+    provider: &Arc<CryptoProvider>,
+    now: UnixTime,
+) -> bool {
+    let mut roots = RootCertStore::empty();
+    if roots.add(issuer.clone()).is_err() {
+        return false;
+    }
+    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(provider))
+        .build()
+        .is_ok_and(|verifier| verifier.verify_client_cert(leaf, intermediates, now).is_ok())
+}
+
+#[cfg(feature = "query-transport-tls")]
+fn tls_certificate_fingerprint(certificate: &CertificateDer<'_>) -> String {
+    format!("sha256:{}", lowercase_hex(&Sha256::digest(certificate.as_ref())))
 }
 
 #[cfg(feature = "query-transport")]
@@ -5290,5 +5335,64 @@ fn transport_remote_error(
             dialect: "QueryTransport",
             feature,
         },
+    }
+}
+
+#[cfg(all(test, feature = "query-transport-tls"))]
+mod tls_peer_identity_tests {
+    use std::sync::Arc;
+
+    use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose};
+    use tokio_rustls::rustls::crypto::aws_lc_rs;
+
+    use super::{tls_certificate_fingerprint, tls_peer_identity};
+
+    fn ca_params(name: &str) -> CertificateParams {
+        let mut params = CertificateParams::default();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, name);
+        params.distinguished_name = dn;
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::CrlSign,
+        ];
+        params
+    }
+
+    #[test]
+    fn appended_certificates_count_only_when_the_leaf_chains_to_them() {
+        let ca_key = KeyPair::generate().unwrap();
+        let ca = ca_params("test-ca").self_signed(&ca_key).unwrap();
+        let intermediate_key = KeyPair::generate().unwrap();
+        let intermediate = ca_params("test-intermediate").signed_by(&intermediate_key, &ca, &ca_key).unwrap();
+        let leaves: Vec<_> = (0..2)
+            .map(|index| {
+                let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+                params.distinguished_name.push(DnType::CommonName, format!("client-{index}"));
+                params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+                params
+                    .signed_by(&KeyPair::generate().unwrap(), &intermediate, &intermediate_key)
+                    .unwrap()
+            })
+            .collect();
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let victim = tls_certificate_fingerprint(leaves[0].der());
+
+        // The intermediate the leaf was issued by still counts, so intermediate pinning works.
+        let honest = tls_peer_identity(&[leaves[1].der().clone(), intermediate.der().clone()], &provider);
+        assert_eq!(honest.tls_peer_leaf_fingerprint, Some(tls_certificate_fingerprint(leaves[1].der())));
+        assert!(honest
+            .tls_peer_fingerprints
+            .contains(&tls_certificate_fingerprint(intermediate.der())));
+
+        // Another client's leaf appended to the chain must not lend its identity.
+        let impersonator = tls_peer_identity(
+            &[leaves[1].der().clone(), intermediate.der().clone(), leaves[0].der().clone()],
+            &provider,
+        );
+        assert!(!impersonator.tls_peer_fingerprints.contains(&victim));
+        assert_eq!(impersonator.tls_peer_fingerprints.len(), 2);
     }
 }
