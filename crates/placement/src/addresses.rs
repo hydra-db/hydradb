@@ -19,6 +19,9 @@ pub enum NodeAddressesError {
     /// An entry with an empty id or address, or an id seen before.
     #[error("contains an empty or duplicate node id/address")]
     EmptyOrDuplicate,
+    /// An address that is not `host:port` with a numeric port.
+    #[error("address `{0}` must be host:port with a numeric port")]
+    InvalidAddress(String),
     /// No entries at all.
     #[error("must contain at least one endpoint")]
     Empty,
@@ -36,12 +39,25 @@ impl FromStr for NodeAddresses {
             if node_id.is_empty() || address.is_empty() || addresses.insert(node_id.to_string(), address.to_string()).is_some() {
                 return Err(NodeAddressesError::EmptyOrDuplicate);
             }
+            validate_address(address)?;
         }
         if addresses.is_empty() {
             return Err(NodeAddressesError::Empty);
         }
         Ok(Self(addresses))
     }
+}
+
+/// Every consumer of `NodeAddresses` connects to these addresses, so a
+/// missing or non-numeric port is a startup error rather than a peer that
+/// silently disappears from routing and buddy-WAL replication later.
+fn validate_address(address: &str) -> Result<(), NodeAddressesError> {
+    let invalid = || NodeAddressesError::InvalidAddress(address.to_string());
+    let (host, port) = address.rsplit_once(':').ok_or_else(invalid)?;
+    if host.is_empty() || port.is_empty() || port.parse::<u16>().is_err() {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 impl NodeAddresses {
@@ -63,5 +79,33 @@ impl NodeAddresses {
     /// The map from id to address.
     pub fn into_map(self) -> BTreeMap<String, String> {
         self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_host_port_addresses() {
+        let addresses: NodeAddresses = "node-0=127.0.0.1:7687, node-1=[::1]:7688".parse().expect("valid addresses");
+        assert_eq!(addresses.get("node-0"), Some("127.0.0.1:7687"));
+        assert_eq!(addresses.get("node-1"), Some("[::1]:7688"));
+    }
+
+    #[test]
+    fn rejects_addresses_without_a_numeric_port() {
+        for raw in [
+            "node-0=host",
+            "node-0=host:",
+            "node-0=host:port",
+            "node-0=:7687",
+            "node-0=127.0.0.1:17687,node-1=hostB",
+        ] {
+            assert!(
+                matches!(raw.parse::<NodeAddresses>(), Err(NodeAddressesError::InvalidAddress(_))),
+                "{raw} should be rejected"
+            );
+        }
     }
 }
