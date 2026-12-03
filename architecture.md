@@ -198,11 +198,10 @@ for diagnostics or targeted failure tests.
 
 Explicit transactions spanning multiple `RUN` requests are not exposed. Each
 accepted mutation is executed and committed as one bounded server operation.
-The turbolay proxy accepts a transaction that holds a single statement, the
-shape a driver's `execute_query` sends, and runs that statement as an
-auto-commit unit: COMMIT returns its bookmark, a second statement is refused,
-and ROLLBACK after a write fails because the write already committed.
-graph-node itself refuses BEGIN.
+graph-node and the turbolay proxy accept a transaction that holds a single
+statement, the shape a driver's `execute_query` sends, and run that statement
+as an auto-commit unit: COMMIT returns its bookmark, a second statement is
+refused, and ROLLBACK after a write fails because the write already committed.
 
 ## Query Execution
 
