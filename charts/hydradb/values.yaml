@@ -207,6 +207,10 @@ service:
 
 runtime:
   rustLog: info,hydradb=info
+  # Minimum thread stack in bytes. OpenCypher async futures overflow the
+  # default 2 MiB stack, and the node can abort on a normal query.
+  # https://github.com/hydra-db/hydradb/issues/177
+  rustMinStack: 33554432
   # Buddy WAL (GRAPH_BUDDY_WAL): each node publishes its writers' durable
   # frontiers and follows its peers' over the public HTTPS listener, so a
   # replica catches up from the owner instead of polling object storage. On,

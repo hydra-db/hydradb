@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Thread stack default.** The image and the Helm chart now set
+  `RUST_MIN_STACK=33554432` (chart value `runtime.rustMinStack`). Without it,
+  a `0.4.x` node can abort with `has overflowed its stack` on a normal write.
+  ([issue 177](https://github.com/hydra-db/hydradb/issues/177))
+
 ## [0.5.0] - 2026-11-18
 
 ### Added

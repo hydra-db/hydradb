@@ -95,3 +95,4 @@ data:
   GRAPH_GRACEFUL_SHUTDOWN_MS: {{ include "hydradb.decimalInteger" .Values.runtime.gracefulShutdownMs | quote }}
   GRAPH_TRIM_MEMORY_AFTER_HYDRATION: {{ .Values.runtime.trimMemoryAfterHydration | quote }}
   RUST_LOG: {{ .Values.runtime.rustLog | quote }}
+  RUST_MIN_STACK: {{ include "hydradb.decimalInteger" .Values.runtime.rustMinStack | quote }}
