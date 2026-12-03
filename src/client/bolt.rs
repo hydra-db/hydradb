@@ -1086,6 +1086,9 @@ fn bolt_query_request(
         None => request.with_server_generated_mutation_idempotency_key(format!("bolt-mutation-v1-{}", Ulid::new())),
     };
     match extra.get("tx_timeout") {
+        // Neo4j drivers send 0 when the caller asks for no timeout, so the
+        // server's configured runtime limit applies.
+        Some(BoltValue::Integer(0)) => {}
         Some(BoltValue::Integer(timeout_ms)) => {
             request = request.with_timeout_ms(
                 u64::try_from(*timeout_ms).map_err(|_| BoltError::Protocol("tx_timeout must be a non-negative integer".to_string()))?,

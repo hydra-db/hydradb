@@ -78,7 +78,7 @@ if ! "$PYTHON" -c 'import neo4j' >/dev/null 2>&1; then
 fi
 GRAPH_RUNTIME_SMOKE_TOKEN="$TOKEN" "$PYTHON" - <<'PY'
 import os
-from neo4j import GraphDatabase
+from neo4j import GraphDatabase, Query
 from neo4j.exceptions import ClientError, DatabaseError
 
 with GraphDatabase.driver(
@@ -145,6 +145,17 @@ with GraphDatabase.driver(
             assert error.code == "Neo.DatabaseError.Transaction.TransactionRollbackFailed", error
         finally:
             tx.close()
+
+        # A timeout of 0 asks for no client timeout. The server's runtime
+        # limit applies, in a transaction and in an auto-commit RUN.
+        tx = session.begin_transaction(timeout=0)
+        rows = list(tx.run("MATCH (a {id: 1})-[:FOLLOWS]->(b) RETURN b.id AS id"))
+        tx.commit()
+        assert [record["id"] for record in rows] == [2], rows
+        row = session.run(
+            Query("MATCH (a {id: 1})-[:FOLLOWS]->(b) RETURN b.id AS id", timeout=0)
+        ).single(strict=True)
+        assert row["id"] == 2, row
 
         # ROLLBACK after a read has nothing to undo.
         tx = session.begin_transaction()
