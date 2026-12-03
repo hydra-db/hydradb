@@ -11,6 +11,7 @@ use boltr::types::{BoltDict, BoltValue};
 use hydradb_bolt_server::{
     run_session, ConnectionGate, ConnectionPermit, Credentials, Interrupted, Outcome, SessionHandler, SessionIo, SessionLimits,
 };
+use hydradb_protocol::codes;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
@@ -37,9 +38,7 @@ mod routing;
 mod values;
 use routing::validate_bolt_routing_table;
 pub use routing::{BoltReadRouting, BoltRoutingServer, BoltRoutingTable, BoltRoutingTableProvider, ObjectStoreBoltRoutingTableProvider};
-use values::{
-    bolt_parameter_to_query_value, explicit_transactions_unsupported, graph_error_to_bolt, highest_matching_bookmark, query_value_to_bolt,
-};
+use values::{bolt_parameter_to_query_value, graph_error_to_bolt, highest_matching_bookmark, query_value_to_bolt};
 
 const DEFAULT_BOLT_MAX_CONNECTIONS: usize = 1024;
 const DEFAULT_BOLT_GRACEFUL_SHUTDOWN: Duration = Duration::from_secs(30);
@@ -487,6 +486,7 @@ struct BoltProtocolSession {
     database: Option<String>,
     next_query: u64,
     pending: Option<PendingBoltResult>,
+    transaction: Option<BoltTransaction>,
 }
 
 impl BoltProtocolSession {
@@ -497,6 +497,7 @@ impl BoltProtocolSession {
             database: None,
             next_query: 1,
             pending: None,
+            transaction: None,
         }
     }
 
@@ -542,6 +543,30 @@ struct PendingBoltResult {
     statuses: Vec<GqlStatusReport>,
 }
 
+/// An explicit transaction, served as one auto-commit statement.
+///
+/// No transaction is held open. BEGIN is answered at once and its extra (mode,
+/// db, bookmarks, tx_metadata, tx_timeout) is kept. The transaction's RUN takes
+/// that extra, since inside a transaction BEGIN is what carries it, and runs as
+/// an ordinary auto-commit RUN. The statement commits when its result ends, so
+/// COMMIT only hands back the statement's bookmark.
+///
+/// That serves a client whose transactions hold one statement, such as a
+/// driver's `execute_query`, `execute_read` or `execute_write`. What would need
+/// a real transaction is refused rather than served with other semantics: a
+/// second statement, and a ROLLBACK after a write, which cannot undo what
+/// already committed. This is the rule the turbolay proxy applies in
+/// `crates/proxy/bolt/src/transaction.rs`, so a client sees the same behavior
+/// through the proxy and on a direct connection.
+enum BoltTransaction {
+    /// BEGIN was answered. Its extra waits for the transaction's RUN.
+    Begun(BoltDict),
+    /// The transaction's RUN was accepted. `read` is the statement's own
+    /// access, as the final summary's `type` reports it, not the mode the
+    /// client declared. `bookmark` is set when the result ends.
+    Ran { read: bool, bookmark: Option<ClientBookmark> },
+}
+
 type PageAwaitResult = Interrupted<Result<Box<ClientQueryPage>>>;
 
 #[derive(Clone, Copy)]
@@ -551,7 +576,8 @@ enum BoltRecordDisposition {
 }
 
 /// graph-node's half of one Bolt connection: authentication against the
-/// query service, and RUN, PULL, DISCARD and ROUTE.
+/// query service, RUN, PULL, DISCARD and ROUTE, and single-statement
+/// transactions (see [`BoltTransaction`]).
 struct BoltConnectionHandler {
     context: Arc<BoltConnectionContext>,
     session: BoltProtocolSession,
@@ -591,6 +617,8 @@ impl SessionHandler for BoltConnectionHandler {
     }
 
     async fn clear_pending_result(&mut self) {
+        // RESET, LOGOFF and GOODBYE end an open transaction too.
+        self.session.transaction = None;
         clear_pending_result(&self.context, &mut self.session).await;
     }
 
@@ -599,20 +627,94 @@ impl SessionHandler for BoltConnectionHandler {
         W: AsyncWrite + Unpin + Send,
     {
         match message {
-            ClientMessage::Run { query, parameters, extra } => self.run(query, parameters, extra, io).await,
+            ClientMessage::Run { query, parameters, extra } => match self.session.transaction.take() {
+                None => self.run(query, parameters, extra, io).await,
+                Some(BoltTransaction::Begun(begin)) => {
+                    // BEGIN's keys win: a transaction's database, mode and
+                    // bookmarks are fixed when it begins.
+                    let mut extra = extra;
+                    extra.extend(begin);
+                    // Counted as a write until the statement is prepared, so
+                    // a ROLLBACK can never undo a write it did not see.
+                    self.session.transaction = Some(BoltTransaction::Ran {
+                        read: false,
+                        bookmark: None,
+                    });
+                    self.run(query, parameters, extra, io).await
+                }
+                Some(ran @ BoltTransaction::Ran { .. }) => {
+                    self.session.transaction = Some(ran);
+                    io.failure(&BoltError::Query {
+                        code: codes::REQUEST_INVALID.to_string(),
+                        message: "only single-statement transactions are supported; \
+                                  commit this transaction and run the next statement in a new one"
+                            .to_string(),
+                    })
+                    .await?;
+                    Ok(Outcome::Failed)
+                }
+            },
             ClientMessage::Pull { extra } => self.consume(&extra, "PULL", BoltRecordDisposition::Send, io).await,
             ClientMessage::Discard { extra } => self.consume(&extra, "DISCARD", BoltRecordDisposition::Discard, io).await,
-            ClientMessage::Route { bookmarks, extra, .. } => self.route(bookmarks, extra, io).await,
-            // BEGIN, COMMIT and ROLLBACK: the session hands over nothing else.
-            // Production clients reach graph-node through the turbolay proxy,
-            // which serves a single-statement transaction as an auto-commit
-            // RUN, so no transaction arrives here from it.
-            _ => {
-                io.failure(&explicit_transactions_unsupported()).await?;
-                Ok(Outcome::Failed)
+            ClientMessage::Route { .. } | ClientMessage::Begin { .. } if self.session.transaction.is_some() => {
+                invalid_in_transaction_state(io).await
             }
+            ClientMessage::Route { bookmarks, extra, .. } => self.route(bookmarks, extra, io).await,
+            ClientMessage::Begin { extra } => {
+                self.session.transaction = Some(BoltTransaction::Begun(extra));
+                io.success(BoltDict::new()).await?;
+                Ok(Outcome::Ready)
+            }
+            ClientMessage::Commit => match self.session.transaction.take() {
+                // Nothing ran, so there is nothing to commit.
+                Some(BoltTransaction::Begun(_)) => {
+                    io.success(BoltDict::new()).await?;
+                    Ok(Outcome::Ready)
+                }
+                // The statement committed when its result ended.
+                Some(BoltTransaction::Ran { bookmark, .. }) => {
+                    let metadata = match bookmark {
+                        Some(bookmark) => BoltDict::from([("bookmark".to_string(), BoltValue::String(bookmark.encode()))]),
+                        None => BoltDict::new(),
+                    };
+                    io.success(metadata).await?;
+                    Ok(Outcome::Ready)
+                }
+                None => invalid_in_transaction_state(io).await,
+            },
+            ClientMessage::Rollback => match self.session.transaction.take() {
+                // Nothing ran, or only a read ran: there is nothing to undo.
+                Some(BoltTransaction::Begun(_) | BoltTransaction::Ran { read: true, .. }) => {
+                    io.success(BoltDict::new()).await?;
+                    Ok(Outcome::Ready)
+                }
+                Some(BoltTransaction::Ran { read: false, .. }) => {
+                    io.failure(&BoltError::Query {
+                        code: codes::TRANSACTION_ROLLBACK_FAILED.to_string(),
+                        message: "the transaction's write already committed and cannot be rolled back; \
+                                  each transaction runs its statement as an auto-commit unit"
+                            .to_string(),
+                    })
+                    .await?;
+                    Ok(Outcome::Failed)
+                }
+                None => invalid_in_transaction_state(io).await,
+            },
+            // The session hands over nothing else.
+            _ => invalid_in_transaction_state(io).await,
         }
     }
+}
+
+/// A transaction message that the session's transaction state does not allow:
+/// COMMIT or ROLLBACK with no transaction, or BEGIN or ROUTE inside one.
+async fn invalid_in_transaction_state<W>(io: &mut SessionIo<W>) -> std::result::Result<Outcome, BoltError>
+where
+    W: AsyncWrite + Unpin + Send,
+{
+    io.failure(&BoltError::Protocol("message is invalid in the current Bolt state".to_string()))
+        .await?;
+    Ok(Outcome::Failed)
 }
 
 impl BoltConnectionHandler {
@@ -694,6 +796,9 @@ impl BoltConnectionHandler {
                 return Ok(Outcome::Failed);
             }
         };
+        if let Some(BoltTransaction::Ran { read, .. }) = session.transaction.as_mut() {
+            *read = matches!(prepared.action, QueryTransportAction::Read);
+        }
         let query_deadline = Instant::now()
             + Duration::from_millis(
                 prepared
@@ -782,6 +887,9 @@ impl BoltConnectionHandler {
                 if has_more {
                     return Ok(Outcome::Streaming);
                 }
+                if let Some(BoltTransaction::Ran { bookmark, .. }) = session.transaction.as_mut() {
+                    bookmark.clone_from(&pending.bookmark);
+                }
                 clear_pending_result(context, session).await;
                 Ok(Outcome::Ready)
             }
@@ -791,6 +899,8 @@ impl BoltConnectionHandler {
                 Ok(Outcome::Failed)
             }
             Ok(PageAwaitResult::Reset) => {
+                // The session answered RESET while this page was awaited.
+                session.transaction = None;
                 clear_pending_result(context, session).await;
                 Ok(Outcome::Ready)
             }

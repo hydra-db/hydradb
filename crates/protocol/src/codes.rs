@@ -14,10 +14,8 @@ pub const DATABASE_UNAVAILABLE: &str = "Neo.TransientError.General.DatabaseUnava
 pub const UNAUTHORIZED: &str = "Neo.ClientError.Security.Unauthorized";
 /// A message that is invalid in the current state, or malformed.
 pub const REQUEST_INVALID: &str = "Neo.ClientError.Request.Invalid";
-/// BEGIN sent straight to a graph-node, which runs auto-commit units only.
-pub const TRANSACTION_START_FAILED: &str = "Neo.ClientError.Transaction.TransactionStartFailed";
-/// ROLLBACK of a transaction whose write already committed: the proxy runs a
-/// transaction's one statement as an auto-commit unit.
+/// ROLLBACK of a transaction whose write already committed: graph-node and the
+/// proxy run a transaction's one statement as an auto-commit unit.
 pub const TRANSACTION_ROLLBACK_FAILED: &str = "Neo.DatabaseError.Transaction.TransactionRollbackFailed";
 /// A syntax or argument problem with the statement.
 pub const STATEMENT_INVALID_SYNTAX: &str = "Neo.ClientError.Statement.InvalidSyntax";

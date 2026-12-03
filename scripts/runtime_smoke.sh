@@ -79,6 +79,7 @@ fi
 GRAPH_RUNTIME_SMOKE_TOKEN="$TOKEN" "$PYTHON" - <<'PY'
 import os
 from neo4j import GraphDatabase
+from neo4j.exceptions import ClientError, DatabaseError
 
 with GraphDatabase.driver(
     "bolt://127.0.0.1:17687",
@@ -91,6 +92,70 @@ with GraphDatabase.driver(
             "MATCH (a {id: 1})-[:FOLLOWS]->(b) RETURN b.id AS id"
         ).single(strict=True)
         assert row["id"] == 2, row
+
+    # The managed-transaction APIs send BEGIN, one RUN and COMMIT. graph-node
+    # runs the RUN as an auto-commit statement with BEGIN's metadata.
+    records, _, _ = driver.execute_query(
+        "MATCH (a {id: 1})-[:FOLLOWS]->(b) RETURN b.id AS id",
+        database_="default",
+        routing_="r",
+    )
+    assert [record["id"] for record in records] == [2], records
+    driver.execute_query(
+        "CREATE (a {id: 5})-[:FOLLOWS]->(b {id: 6})", database_="default"
+    )
+    with driver.session(database="default") as session:
+        session.execute_write(
+            lambda tx: tx.run("CREATE (a {id: 7})-[:FOLLOWS]->(b {id: 8})").consume()
+        )
+        # COMMIT hands back the statement's bookmark.
+        bookmarks = session.last_bookmarks()
+        assert list(bookmarks.raw_values), bookmarks
+    with driver.session(database="default", bookmarks=bookmarks) as session:
+        for source, destination in ((5, 6), (7, 8)):
+            ids = session.execute_read(
+                lambda tx: [
+                    record["id"]
+                    for record in tx.run(
+                        "MATCH (a {id: $source})-[:FOLLOWS]->(b) RETURN b.id AS id",
+                        source=source,
+                    )
+                ]
+            )
+            assert ids == [destination], (source, ids)
+
+        # A second statement needs a real transaction, so it is refused.
+        tx = session.begin_transaction()
+        tx.run("MATCH (a {id: 1})-[:FOLLOWS]->(b) RETURN b.id AS id").consume()
+        try:
+            tx.run("MATCH (a {id: 1})-[:FOLLOWS]->(b) RETURN b.id AS id").consume()
+            raise AssertionError("a second statement in a transaction was accepted")
+        except ClientError as error:
+            assert error.code == "Neo.ClientError.Request.Invalid", error
+        finally:
+            tx.close()
+
+        # ROLLBACK cannot undo a write that already committed.
+        tx = session.begin_transaction()
+        tx.run("CREATE (a {id: 9})-[:FOLLOWS]->(b {id: 10})").consume()
+        try:
+            tx.rollback()
+            raise AssertionError("ROLLBACK after a write was accepted")
+        except DatabaseError as error:
+            assert error.code == "Neo.DatabaseError.Transaction.TransactionRollbackFailed", error
+        finally:
+            tx.close()
+
+        # ROLLBACK after a read has nothing to undo.
+        tx = session.begin_transaction()
+        tx.run("MATCH (a {id: 1})-[:FOLLOWS]->(b) RETURN b.id AS id").consume()
+        tx.rollback()
+
+        # The session still serves auto-commit queries after each refusal.
+        row = session.run(
+            "MATCH (a {id: 9})-[:FOLLOWS]->(b) RETURN b.id AS id"
+        ).single(strict=True)
+        assert row["id"] == 10, row
 
     scoped = {
         "default.scope1.dGVuYW50LWE.Y29sbGVjdGlvbi1h": 3,
