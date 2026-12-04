@@ -25,7 +25,7 @@ use hydradb_scope::http::{http_graph_scope, HttpScopeError, GRAPH_NAMESPACE_HEAD
 use moka::sync::Cache;
 use pingora_core::upstreams::peer::HttpPeer;
 use pingora_error::{Error, ErrorType, Result};
-use pingora_http::ResponseHeader;
+use pingora_http::{Method, ResponseHeader};
 use pingora_proxy::{ProxyHttp, Session};
 use turbolay_proxy_core::{Permit, Placement, RendezvousPlacement, RetryClass, RouteOutcome, Router};
 use turbolay_proxy_types::{Access, NodeId, Operation, Outcome, Protocol, RetryDecision, RouteKey};
@@ -246,6 +246,13 @@ impl<P: Placement> ProxyHttp for HttpProxy<P> {
 
     async fn request_filter(&self, session: &mut Session, ctx: &mut RequestCtx) -> Result<bool> {
         let header = session.req_header();
+        // A CORS preflight names the headers the real request will send but
+        // carries none of them, so it has no namespace to route by, and it
+        // runs nothing. Any node answers it, from the same CORS settings, as
+        // for a path the proxy does not route.
+        if header.method == Method::OPTIONS {
+            return Ok(false);
+        }
         let (graph_id, cancel) = match parse_path(header.uri.path()) {
             Target::Query { graph_id } => (graph_id, false),
             Target::Cancel { graph_id } => (graph_id, true),
