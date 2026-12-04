@@ -3450,6 +3450,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tokio-rustls",
+ "tower-http",
  "tracing",
  "tracing-subscriber",
  "ulid",

@@ -123,6 +123,27 @@ Send `Accept: application/x-ndjson` to stream rows instead of buffering them.
 An `X-Graph-Namespace` header is accepted and required in some deployments; when
 the server is configured with a single namespace it is optional.
 
+#### From a browser
+
+By default the node sends no CORS headers, so a web page served from any other
+origin cannot call the API. To allow one, set `GRAPH_HTTP_CORS_ORIGINS` on the
+node to a comma-separated list of origins:
+
+```bash
+GRAPH_HTTP_CORS_ORIGINS=https://app.example.com,http://localhost:5173
+```
+
+Each entry is `scheme://host[:port]`, exactly what the browser puts in its
+`Origin` header. The node refuses to start on an entry with a path, a wildcard
+host, or anything other than `http` or `https`, since none of those can ever
+match. `*` on its own allows every origin. That is safe to use because the API
+authenticates with a bearer token the page has to supply itself, never a cookie.
+
+The page sends the token in `Authorization` like any other client. The node
+allows that header along with `Content-Type`, `Accept`, `X-Graph-Namespace`,
+`X-Graph-Access`, `X-HydraDB-Correlation-Id`, and `X-HydraDB-Caller-Step`, and
+lets the page read `WWW-Authenticate` and `X-Graph-Owner` from the response.
+
 ## Verify the connection before building anything
 
 Use ids you are willing to throw away, and clean up afterwards — a reachable

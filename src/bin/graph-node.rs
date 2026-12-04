@@ -382,7 +382,8 @@ async fn run_node(
 
     let mut http_config = HttpQueryServerConfig::default()
         .with_graceful_shutdown_timeout(config.graceful_shutdown_timeout)
-        .with_default_page_size(config.default_page_size);
+        .with_default_page_size(config.default_page_size)
+        .with_cors_origins(config.http_cors_origins.clone());
     if config.scope.is_default() {
         http_config = http_config.allow_default_namespace();
     }

@@ -30,7 +30,7 @@ pub use client::bolt::{
     ObjectStoreBoltRoutingTableProvider,
 };
 #[cfg(feature = "http-api")]
-pub use client::http::{ClientHttpServer, HttpQueryServerConfig, HttpQueryServerHandle};
+pub use client::http::{ClientHttpServer, HttpCorsOrigins, HttpQueryServerConfig, HttpQueryServerHandle, InvalidCorsOrigins};
 #[cfg(feature = "client-api")]
 pub use client::service::{
     ClientBookmark, ClientDatabaseResolver, ClientQueryCredentials, ClientQueryMetricsSnapshot, ClientQueryPage, ClientQueryRequest,
