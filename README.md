@@ -14,6 +14,12 @@ S3-compatible storage is the source of truth; query nodes and indexers hold
 only disposable cache in memory and on local SSD, so they scale and restart
 without moving the graph.
 
+> **Looking for the HydraDB API?** This repository is the open-source graph
+> database engine. The hosted HydraDB platform — the `api.hydradb.com` context
+> API and the official SDKs — builds on this engine and adds a managed context
+> layer that is not part of this repository. For API keys, SDKs, and endpoint
+> docs, see [docs.hydradb.com](https://docs.hydradb.com).
+
 Join the community on [Discord](https://discord.gg/HcBKJHXmnu). Contributions
 start with an approved issue; see [CONTRIBUTING.md](CONTRIBUTING.md).
 

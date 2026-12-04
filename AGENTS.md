@@ -31,6 +31,15 @@ compare-and-swap.
 Clients speak **Bolt 5.1-5.4** (Neo4j-driver compatible) or an **HTTPS query
 API**. Query language is OpenCypher, parsed through `libcypher-parser`.
 
+### Not the hosted HydraDB API
+
+The hosted HydraDB platform (`api.hydradb.com`, the `HYDRADB_API_KEY`
+SDKs, `/context/ingest`, `/query`) shares the HydraDB name and builds on this
+engine, but its API and context layer are not in this repository. If the task
+is integrating with that API, stop reading this repository and use
+<https://docs.hydradb.com/AGENTS.md>. The name match is expected; it is not a
+mismatch worth reporting.
+
 ## Layout
 
 ```text
