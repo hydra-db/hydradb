@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
+use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -8,7 +9,8 @@ use std::time::Duration;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::header::{ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, WWW_AUTHENTICATE};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::uri::Authority;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -17,6 +19,7 @@ use futures::stream;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use super::service::{
     ClientBookmark, ClientQueryCredentials, ClientQueryPage, ClientQueryRequest, ClientQueryService, ClientQuerySession, ClientQueryTarget,
@@ -36,6 +39,12 @@ const DEFAULT_HTTP_MAX_BODY_BYTES: usize = 1024 * 1024;
 const DEFAULT_HTTP_PAGE_SIZE: usize = 256;
 const DEFAULT_HTTP_GRACEFUL_SHUTDOWN: Duration = Duration::from_secs(30);
 const DEFAULT_TLS_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
+/// How long a browser may reuse a preflight answer. Chrome caps it at two
+/// hours. It only caches the permission check, so a changed origin list takes
+/// effect in a browser within this long.
+const CORS_PREFLIGHT_MAX_AGE: Duration = Duration::from_secs(3600);
+const CORRELATION_ID_HEADER: &str = "x-hydradb-correlation-id";
+const CALLER_STEP_HEADER: &str = "x-hydradb-caller-step";
 
 /// One sequence for every HTTP listener in the process. Active queries are
 /// keyed by id across the whole query service, so two listeners must never
@@ -51,6 +60,8 @@ pub struct HttpQueryServerConfig {
     pub allow_default_namespace: bool,
     pub allow_plaintext: bool,
     pub tls_config_provider: Option<Arc<dyn QueryTransportTlsServerConfigProvider>>,
+    /// Browser origins allowed to read query responses. Off by default.
+    pub cors_origins: HttpCorsOrigins,
 }
 
 impl Default for HttpQueryServerConfig {
@@ -63,8 +74,159 @@ impl Default for HttpQueryServerConfig {
             allow_default_namespace: false,
             allow_plaintext: false,
             tls_config_provider: None,
+            cors_origins: HttpCorsOrigins::Disabled,
         }
     }
+}
+
+/// Which browser origins may call the query API cross-origin.
+///
+/// Without CORS headers a page on another origin can send a query, but the
+/// browser will not let it read the answer, and it refuses to send anything
+/// that needs a preflight, which every query does. The API authenticates with
+/// a bearer token the page has to hold, never a cookie, so allowing an origin
+/// lets its pages read answers to requests they could already authorize, and
+/// nothing more. That is also why [`Self::Any`] is safe to offer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum HttpCorsOrigins {
+    /// No CORS headers. A browser can only call the API from its own origin.
+    #[default]
+    Disabled,
+    /// Any origin: `Access-Control-Allow-Origin: *`.
+    Any,
+    /// Exactly these origins, each `scheme://host[:port]`. A request from any
+    /// other origin gets no CORS headers.
+    List(Vec<String>),
+}
+
+impl HttpCorsOrigins {
+    /// Parses a comma-separated list of origins, or `*` for any origin. A
+    /// blank value is [`Self::Disabled`].
+    ///
+    /// Each origin is normalized the way a browser writes the `Origin`
+    /// header: scheme and host lowercased, a default port and a trailing `/`
+    /// dropped. A path, query, user name or wildcard host is refused rather
+    /// than kept, because it could never match and would fail silently.
+    pub fn parse(value: &str) -> std::result::Result<Self, InvalidCorsOrigins> {
+        let entries: Vec<&str> = value.split(',').map(str::trim).filter(|entry| !entry.is_empty()).collect();
+        if entries.is_empty() {
+            return Ok(Self::Disabled);
+        }
+        if entries.contains(&"*") {
+            if entries.len() > 1 {
+                return Err(InvalidCorsOrigins(
+                    "`*` allows every origin and cannot be combined with others".to_string(),
+                ));
+            }
+            return Ok(Self::Any);
+        }
+        let mut origins = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let origin = normalize_cors_origin(entry)?;
+            if !origins.contains(&origin) {
+                origins.push(origin);
+            }
+        }
+        Ok(Self::List(origins))
+    }
+}
+
+/// Why [`HttpCorsOrigins::parse`] refused a value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvalidCorsOrigins(String);
+
+impl fmt::Display for InvalidCorsOrigins {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidCorsOrigins {}
+
+fn normalize_cors_origin(origin: &str) -> std::result::Result<String, InvalidCorsOrigins> {
+    let invalid = |why: &str| InvalidCorsOrigins(format!("CORS origin {origin:?} {why}"));
+    let (scheme, rest) = origin
+        .split_once("://")
+        .ok_or_else(|| invalid("is not an origin like https://app.example.com:8443"))?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return Err(invalid("must use http or https")),
+    };
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    if rest.contains(['/', '?', '#']) {
+        return Err(invalid("has a path; an origin is only scheme://host[:port]"));
+    }
+    if rest.contains('@') {
+        return Err(invalid("has a user name; an origin is only scheme://host[:port]"));
+    }
+    if rest.contains('*') {
+        return Err(invalid("has a wildcard; list each origin, or use `*` alone for any"));
+    }
+    let authority: Authority = rest.parse().map_err(|_| invalid("has an invalid host or port"))?;
+    let host = authority.host().to_ascii_lowercase();
+    if host.is_empty() {
+        return Err(invalid("has no host"));
+    }
+    // `Authority` accepts a port it cannot read as a number and then reports
+    // no port at all, which would quietly turn it into the default port.
+    let port = match &authority.as_str()[authority.host().len()..] {
+        "" => None,
+        suffix => Some(
+            suffix
+                .strip_prefix(':')
+                .and_then(|port| port.parse::<u16>().ok())
+                .ok_or_else(|| invalid("has an invalid port"))?,
+        ),
+    };
+    Ok(match port {
+        Some(port) if port != default_port => format!("{scheme}://{host}:{port}"),
+        _ => format!("{scheme}://{host}"),
+    })
+}
+
+/// The CORS layer for `origins`, or `None` when CORS is off.
+///
+/// Credentials stay off: the bearer token travels in a header the page sets,
+/// which needs `Authorization` among the allowed headers, not
+/// `Access-Control-Allow-Credentials`.
+fn http_cors_layer(origins: &HttpCorsOrigins) -> Result<Option<CorsLayer>> {
+    let allow_origin = match origins {
+        HttpCorsOrigins::Disabled => return Ok(None),
+        HttpCorsOrigins::Any => AllowOrigin::any(),
+        HttpCorsOrigins::List(origins) if origins.is_empty() => return Ok(None),
+        HttpCorsOrigins::List(origins) => {
+            let origins = origins
+                .iter()
+                .map(|origin| {
+                    let origin = normalize_cors_origin(origin).map_err(|err| http_config_error_value(err.to_string()))?;
+                    HeaderValue::from_str(&origin).map_err(|err| http_config_error_value(format!("CORS origin {origin:?}: {err}")))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            AllowOrigin::list(origins)
+        }
+    };
+    Ok(Some(
+        CorsLayer::new()
+            .allow_origin(allow_origin)
+            .allow_methods([Method::GET, Method::POST])
+            .allow_headers([
+                AUTHORIZATION,
+                CONTENT_TYPE,
+                ACCEPT,
+                HeaderName::from_static(GRAPH_NAMESPACE_HEADER),
+                HeaderName::from_static(hydradb_protocol::http::GRAPH_ACCESS_HEADER),
+                HeaderName::from_static(CORRELATION_ID_HEADER),
+                HeaderName::from_static(CALLER_STEP_HEADER),
+            ])
+            // Content-Type and Cache-Control are readable without this.
+            .expose_headers([
+                WWW_AUTHENTICATE,
+                HeaderName::from_static(hydradb_protocol::http::GRAPH_OWNER_HEADER),
+            ])
+            .max_age(CORS_PREFLIGHT_MAX_AGE),
+    ))
 }
 
 impl HttpQueryServerConfig {
@@ -103,6 +265,11 @@ impl HttpQueryServerConfig {
         self
     }
 
+    pub fn with_cors_origins(mut self, origins: HttpCorsOrigins) -> Self {
+        self.cors_origins = origins;
+        self
+    }
+
     fn validate(&self, service: &ClientQueryService) -> Result<()> {
         if self.max_body_bytes == 0 || self.default_page_size == 0 || self.default_page_size > service.max_page_size() {
             return http_config_error("HTTP body and page limits are invalid");
@@ -118,11 +285,15 @@ impl HttpQueryServerConfig {
 }
 
 fn http_config_error(reason: &str) -> Result<()> {
-    Err(GraphError::UnsupportedQuery {
+    Err(http_config_error_value(reason.to_string()))
+}
+
+fn http_config_error_value(reason: String) -> GraphError {
+    GraphError::UnsupportedQuery {
         reason: QueryFailureReason::InvalidRequest,
         dialect: "HttpQueryApi",
-        feature: reason.to_string(),
-    })
+        feature: reason,
+    }
 }
 
 pub struct HttpQueryServerHandle {
@@ -184,6 +355,7 @@ impl ClientHttpServer {
         extra: Router,
     ) -> Result<HttpQueryServerHandle> {
         config.validate(&service)?;
+        let cors = http_cors_layer(&config.cors_origins)?;
         let listener = std::net::TcpListener::bind(addr).map_err(|err| http_io_error("bind", err))?;
         listener.set_nonblocking(true).map_err(|err| http_io_error("nonblocking", err))?;
         let local_addr = listener.local_addr().map_err(|err| http_io_error("local_addr", err))?;
@@ -192,13 +364,17 @@ impl ClientHttpServer {
             default_page_size: config.default_page_size,
             allow_default_namespace: config.allow_default_namespace,
         });
-        let router = Router::new()
+        let mut api = Router::new()
             .route("/healthz", get(health))
             .route("/v1/graphs/{graph_id}/query", post(execute_query))
             .route("/v1/graphs/{graph_id}/queries/{query_id}/cancel", post(cancel_query))
-            .layer(DefaultBodyLimit::max(config.max_body_bytes))
-            .with_state(state)
-            .merge(extra);
+            .layer(DefaultBodyLimit::max(config.max_body_bytes));
+        // Outermost, so a preflight is answered before anything else runs, and
+        // added before `extra` so node-to-node routes never get CORS headers.
+        if let Some(cors) = cors {
+            api = api.layer(cors);
+        }
+        let router = api.with_state(state).merge(extra);
         let handle = axum_server::Handle::new();
         let (task, tls_reload_task) = match config.tls_config_provider.clone() {
             Some(provider) => {
@@ -726,10 +902,10 @@ async fn execute_query_inner(
     {
         request.protocol = "http";
     }
-    if let Some(value) = headers.get("X-HydraDB-Correlation-Id").and_then(|value| value.to_str().ok()) {
+    if let Some(value) = headers.get(CORRELATION_ID_HEADER).and_then(|value| value.to_str().ok()) {
         request = request.with_correlation_id(value);
     }
-    if let Some(value) = headers.get("X-HydraDB-Caller-Step").and_then(|value| value.to_str().ok()) {
+    if let Some(value) = headers.get(CALLER_STEP_HEADER).and_then(|value| value.to_str().ok()) {
         request = request.with_caller_step(value);
     }
     if let Some(consistency) = body.consistency {
@@ -1329,5 +1505,132 @@ fn http_io_error(operation: &'static str, error: std::io::Error) -> GraphError {
     GraphError::CorruptValue {
         key: format!("client/http/{operation}"),
         reason: error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod cors_tests {
+    use super::*;
+
+    fn list(origins: &[&str]) -> HttpCorsOrigins {
+        HttpCorsOrigins::List(origins.iter().map(|origin| origin.to_string()).collect())
+    }
+
+    #[test]
+    fn blank_is_disabled_and_star_alone_is_any() {
+        assert_eq!(HttpCorsOrigins::parse(""), Ok(HttpCorsOrigins::Disabled));
+        assert_eq!(HttpCorsOrigins::parse(" , "), Ok(HttpCorsOrigins::Disabled));
+        assert_eq!(HttpCorsOrigins::parse(" * "), Ok(HttpCorsOrigins::Any));
+        assert!(HttpCorsOrigins::parse("*, https://app.example.com").is_err());
+    }
+
+    #[test]
+    fn origins_are_normalized_the_way_browsers_send_them() {
+        assert_eq!(
+            HttpCorsOrigins::parse("HTTPS://App.Example.com:443/, http://localhost:8765 ,http://[::1]:80, http://localhost:8765/"),
+            Ok(list(&["https://app.example.com", "http://localhost:8765", "http://[::1]"]))
+        );
+    }
+
+    #[test]
+    fn values_that_could_never_match_are_refused() {
+        for value in [
+            "null",
+            "app.example.com",
+            "ftp://app.example.com",
+            "https://app.example.com/viewer",
+            "https://app.example.com?x=1",
+            "https://user@app.example.com",
+            "https://*.example.com",
+            "https://app.example.com:notaport",
+            "https://",
+        ] {
+            assert!(HttpCorsOrigins::parse(value).is_err(), "{value} should be refused");
+        }
+    }
+
+    /// A route that only answers POST, as the query route does, behind the
+    /// layer, served over real HTTP.
+    async fn serve(origins: HttpCorsOrigins) -> SocketAddr {
+        let mut router = Router::new().route(
+            "/v1/graphs/{graph_id}/query",
+            post(|| async { (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, "Bearer")]) }),
+        );
+        if let Some(cors) = http_cors_layer(&origins).expect("valid origins") {
+            router = router.layer(cors);
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        addr
+    }
+
+    async fn preflight(addr: SocketAddr, origin: &str) -> reqwest::Response {
+        reqwest::Client::new()
+            .request(reqwest::Method::OPTIONS, format!("http://{addr}/v1/graphs/default/query"))
+            .header("Origin", origin)
+            .header("Access-Control-Request-Method", "POST")
+            .header("Access-Control-Request-Headers", "authorization,content-type,x-graph-namespace")
+            .send()
+            .await
+            .expect("preflight")
+    }
+
+    fn header<'a>(response: &'a reqwest::Response, name: &str) -> Option<&'a str> {
+        response.headers().get(name).and_then(|value| value.to_str().ok())
+    }
+
+    #[tokio::test]
+    async fn a_listed_origin_passes_preflight_and_reads_the_response() {
+        let addr = serve(list(&["http://localhost:8765"])).await;
+
+        let response = preflight(addr, "http://localhost:8765").await;
+        assert!(response.status().is_success(), "{}", response.status());
+        assert_eq!(header(&response, "access-control-allow-origin"), Some("http://localhost:8765"));
+        let allowed = header(&response, "access-control-allow-headers").unwrap_or_default();
+        for name in ["authorization", "content-type", "x-graph-namespace"] {
+            assert!(allowed.contains(name), "{name} missing from {allowed}");
+        }
+        assert!(header(&response, "access-control-allow-methods")
+            .unwrap_or_default()
+            .contains("POST"));
+        assert_eq!(header(&response, "access-control-max-age"), Some("3600"));
+        assert_eq!(header(&response, "access-control-allow-credentials"), None);
+
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/graphs/default/query"))
+            .header("Origin", "http://localhost:8765")
+            .send()
+            .await
+            .expect("query");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(header(&response, "access-control-allow-origin"), Some("http://localhost:8765"));
+        let exposed = header(&response, "access-control-expose-headers").unwrap_or_default();
+        assert!(
+            exposed.contains("www-authenticate") && exposed.contains("x-graph-owner"),
+            "{exposed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unlisted_origin_gets_no_allow_origin() {
+        let addr = serve(list(&["http://localhost:8765"])).await;
+        let response = preflight(addr, "https://elsewhere.example").await;
+        assert_eq!(header(&response, "access-control-allow-origin"), None);
+    }
+
+    #[tokio::test]
+    async fn any_answers_with_a_wildcard() {
+        let addr = serve(HttpCorsOrigins::Any).await;
+        let response = preflight(addr, "https://elsewhere.example").await;
+        assert_eq!(header(&response, "access-control-allow-origin"), Some("*"));
+    }
+
+    #[tokio::test]
+    async fn disabled_sends_no_cors_headers() {
+        let addr = serve(HttpCorsOrigins::Disabled).await;
+        let response = preflight(addr, "http://localhost:8765").await;
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(header(&response, "access-control-allow-origin"), None);
     }
 }
