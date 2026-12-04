@@ -145,6 +145,7 @@ tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = "0.26"
+tower-http = { version = "0.6.11", default-features = false, features = ["cors"] }
 tracing = "0.1"
 tracing-opentelemetry = "0.33"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
@@ -188,7 +189,7 @@ query-service-discovery = ["query-transport", "dep:reqwest"]
 client-api = ["query-transport", "hydradb-graph-slate/client-api"]
 query-telemetry = ["client-api", "dep:hydradb-query-telemetry"]
 bolt-server = ["client-api", "query-transport-tls", "dep:boltr", "dep:hydradb-bolt-server", "hydradb-protocol/bolt"]
-http-api = ["client-api", "query-transport-tls", "dep:axum", "dep:axum-server"]
+http-api = ["client-api", "query-transport-tls", "dep:axum", "dep:axum-server", "dep:tower-http"]
 public-client-protocols = ["bolt-server", "http-api"]
 server-runtime = [
     "public-client-protocols",
@@ -325,6 +326,7 @@ datafusion = { workspace = true, optional = true }
 hydradb-cypher-ast = { path = "crates/cypher-ast" }
 axum = { workspace = true, optional = true }
 axum-server = { workspace = true, optional = true }
+tower-http = { workspace = true, optional = true }
 boltr = { workspace = true, optional = true }
 bytes = { workspace = true }
 base64 = { workspace = true }
