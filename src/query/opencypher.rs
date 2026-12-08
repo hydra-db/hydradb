@@ -1204,90 +1204,151 @@ fn push_elided_literal(shape: &mut String) {
     shape.push('?');
 }
 
-const MAX_QUERY_NESTING_DEPTH: usize = 64;
+// libcypher-parser 0.6.2 backtracks, so its parse time about doubles with each
+// level of expression nesting: a 22-level `NOT NOT ... x` takes 8 s, and the
+// parse runs on the caller's thread (issue #153). Brackets, function calls,
+// CASE, NOT and unary + / - all nest, and a mixed chain costs the sum of its
+// parts. At 16 levels most shapes parse in about 0.2 s; the slowest of 15,000
+// random mixed shapes took 0.8 s.
+const MAX_QUERY_NESTING_DEPTH: usize = 16;
 
-fn ensure_query_nesting_depth(query: &str) -> Result<()> {
-    let mut depth = 0_usize;
-    let mut in_single_quote = false;
-    let mut in_double_quote = false;
-    let mut in_backtick = false;
-    let mut in_line_comment = false;
-    let mut in_block_comment = false;
-    let mut chars = query.chars().peekable();
+// Above this depth a parse takes milliseconds or more, so it leaves the async
+// worker (see `parse_off_async_worker`). Shallower parses stay inline.
+const OFFLOAD_PARSE_DEPTH: usize = 8;
 
-    while let Some(ch) = chars.next() {
-        if in_line_comment {
-            if ch == '\n' {
-                in_line_comment = false;
+/// The deepest expression nesting in `query`, as libcypher-parser pays for it.
+///
+/// Each open bracket and each CASE is one level until it closes. Each NOT and
+/// unary + / - is one level until the operand chain it starts ends: at AND,
+/// OR, XOR, WHEN or a comma, and for + / - also at a symbolic binary operator
+/// (`-1 * -1` does not nest, `NOT a = NOT b` and `-1 IN -1` do). Text in
+/// strings, backtick names and comments does not count.
+fn query_nesting_depth(query: &str) -> usize {
+    #[derive(Default)]
+    struct Level {
+        case: bool,
+        nots: usize,
+        signs: usize,
+    }
+    let bytes = query.as_bytes();
+    let mut levels = vec![Level::default()];
+    let (mut depth, mut max_depth) = (0_usize, 0_usize);
+    let mut after_operand = false;
+    let mut previous = 0_u8;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        let mut next = index + 1;
+        let mut operand = false;
+        let level = levels.last_mut().expect("the root level is never popped");
+        match byte {
+            b'\'' | b'"' | b'`' => {
+                next = skip_quoted_cypher_token(bytes, index);
+                operand = true;
             }
-            continue;
-        }
-        if in_block_comment {
-            if ch == '*' && chars.peek() == Some(&'/') {
-                chars.next();
-                in_block_comment = false;
-            }
-            continue;
-        }
-        if in_single_quote {
-            if ch == '\\' {
-                chars.next();
-            } else if ch == '\'' {
-                in_single_quote = false;
-            }
-            continue;
-        }
-        if in_double_quote {
-            if ch == '\\' {
-                chars.next();
-            } else if ch == '"' {
-                in_double_quote = false;
-            }
-            continue;
-        }
-        if in_backtick {
-            if ch == '\\' {
-                chars.next();
-            } else if ch == '`' {
-                if chars.peek() == Some(&'`') {
-                    chars.next();
+            b'/' if matches!(bytes.get(index + 1), Some(b'/' | b'*')) => {
+                next = if bytes[index + 1] == b'/' {
+                    skip_line_comment(bytes, index + 2)
                 } else {
-                    in_backtick = false;
+                    skip_block_comment(bytes, index + 2)
+                };
+                index = next;
+                continue;
+            }
+            _ if byte.is_ascii_whitespace() => {
+                index = next;
+                continue;
+            }
+            b'(' | b'[' | b'{' => {
+                levels.push(Level::default());
+                depth += 1;
+            }
+            b')' | b']' | b'}' => {
+                // Also closes any CASE left open inside the bracket.
+                while levels.len() > 1 {
+                    let closed = levels.pop().expect("more than the root level is open");
+                    depth -= 1 + closed.nots + closed.signs;
+                    if !closed.case {
+                        break;
+                    }
+                }
+                operand = true;
+            }
+            b'-' | b'+' if !after_operand => {
+                level.signs += 1;
+                depth += 1;
+            }
+            b'=' if bytes.get(index + 1) == Some(&b'~') => next = index + 2,
+            b'=' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'%' | b'^' => {
+                depth -= level.signs;
+                level.signs = 0;
+            }
+            b',' => {
+                depth -= level.nots + level.signs;
+                (level.nots, level.signs) = (0, 0);
+            }
+            _ if is_cypher_identifier_continue(byte) => {
+                next = scan_cypher_identifier(bytes, index);
+                let word = &query[index..next];
+                let keyword = |name: &str| word.eq_ignore_ascii_case(name);
+                operand = true;
+                if matches!(previous, b'.' | b'$') || byte.is_ascii_digit() {
+                    // A property key, a parameter name or a number.
+                } else if keyword("NOT") {
+                    level.nots += 1;
+                    depth += 1;
+                    operand = false;
+                } else if ["AND", "OR", "XOR", "WHEN"].into_iter().any(keyword) {
+                    depth -= level.nots + level.signs;
+                    (level.nots, level.signs) = (0, 0);
+                    operand = false;
+                } else if keyword("CASE") {
+                    levels.push(Level {
+                        case: true,
+                        ..Level::default()
+                    });
+                    depth += 1;
+                    operand = false;
+                } else if keyword("END") {
+                    if level.case {
+                        let closed = levels.pop().expect("a CASE level is open");
+                        depth -= 1 + closed.nots + closed.signs;
+                    }
+                } else if ["IN", "IS", "CONTAINS", "STARTS", "ENDS", "WITH", "THEN", "ELSE", "WHERE", "RETURN"]
+                    .into_iter()
+                    .any(keyword)
+                {
+                    operand = false;
                 }
             }
-            continue;
+            _ => {}
         }
-
-        if ch == '/' {
-            if chars.peek() == Some(&'/') {
-                chars.next();
-                in_line_comment = true;
-                continue;
-            } else if chars.peek() == Some(&'*') {
-                chars.next();
-                in_block_comment = true;
-                continue;
-            }
-        }
-
-        if ch == '\'' {
-            in_single_quote = true;
-        } else if ch == '"' {
-            in_double_quote = true;
-        } else if ch == '`' {
-            in_backtick = true;
-        } else if matches!(ch, '(' | '[' | '{') {
-            depth = depth.saturating_add(1);
-            if depth > MAX_QUERY_NESTING_DEPTH {
-                return Err(parse_error(format!(
-                    "query exceeds maximum expression nesting depth limit of {MAX_QUERY_NESTING_DEPTH}"
-                )));
-            }
-        } else if matches!(ch, ')' | ']' | '}') {
-            depth = depth.saturating_sub(1);
-        }
+        max_depth = max_depth.max(depth);
+        after_operand = operand;
+        previous = byte;
+        index = next;
     }
-    Ok(())
+    max_depth
+}
+
+/// Runs a slow parse without stalling the async runtime.
+///
+/// Every caller of `ParsedCypher::parse` is synchronous and keeps the result
+/// in a thread-local cache, so the parse can not move to `spawn_blocking`.
+/// `block_in_place` gives the async worker's other tasks (health checks,
+/// other queries) to a new worker while this thread parses. The lock lets
+/// one deep parse run at a time, so many deep queries can not take every CPU.
+fn parse_off_async_worker<T>(parse: impl FnOnce() -> T) -> T {
+    static DEEP_PARSE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let run = || {
+        let _slot = DEEP_PARSE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        parse()
+    };
+    match tokio::runtime::Handle::try_current() {
+        // `block_in_place` panics on a current-thread runtime.
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(run),
+        _ => run(),
+    }
 }
 
 struct ParsedCypher {
@@ -1295,6 +1356,20 @@ struct ParsedCypher {
 }
 
 impl ParsedCypher {
+    fn parse(query: &str) -> Result<Self> {
+        let depth = query_nesting_depth(query);
+        if depth > MAX_QUERY_NESTING_DEPTH {
+            return Err(parse_error(format!(
+                "query expressions nest {depth} levels deep, above the limit of {MAX_QUERY_NESTING_DEPTH}; \
+                 brackets, function calls, CASE, NOT and unary + or - each add a level"
+            )));
+        }
+        if depth > OFFLOAD_PARSE_DEPTH {
+            return parse_off_async_worker(|| Self::parse_unchecked(query));
+        }
+        Self::parse_unchecked(query)
+    }
+
     // Parse through an in-memory FILE* rather than `cypher_uparse`.
     //
     // `cypher_uparse` feeds the parser through a refill callback,
@@ -1349,8 +1424,7 @@ impl ParsedCypher {
     // justfile's RUST_MIN_STACK=33554432 covers the depths seen in practice
     // (200 terms is fine); without it a deep chain aborts the process rather
     // than returning an error.
-    fn parse(query: &str) -> Result<Self> {
-        ensure_query_nesting_depth(query)?;
+    fn parse_unchecked(query: &str) -> Result<Self> {
         let c_query = CString::new(query).map_err(|_| parse_error("query contains an embedded NUL byte"))?;
 
         unsafe {
@@ -5525,5 +5599,58 @@ fn parse_error(reason: impl Into<String>) -> GraphError {
     GraphError::QueryParse {
         dialect: "OpenCypher",
         reason: reason.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_nesting_adds_up_and_is_rejected_before_the_parser_runs() {
+        // 10 brackets, 10 NOTs and 10 unary minus signs: no single kind is near
+        // the limit, but together they would keep libcypher-parser busy for hours.
+        let query = format!(
+            "MATCH (n) WHERE {}n.id = {}1{} RETURN n",
+            "(NOT ".repeat(10),
+            "-".repeat(10),
+            ")".repeat(10)
+        );
+        assert_eq!(query_nesting_depth(&query), 30);
+        let started = std::time::Instant::now();
+        let error = validate_opencypher_syntax(&query).expect_err("too deep");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(matches!(error, GraphError::QueryParse { .. }));
+        assert!(error.to_string().contains("above the limit of 16"), "{error}");
+    }
+
+    #[test]
+    fn realistic_nested_query_still_parses() {
+        let query = "MATCH (a:Person {name: $name})-[:KNOWS*1..3]->(b) \
+             WHERE NOT (b.age < 18 OR b.blocked) AND NOT b.name STARTS WITH '((((((((((((((((((((' \
+               AND any(tag IN b.tags WHERE toLower(trim(tag)) IN ['x', 'y']) \
+             // NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT
+             WITH b, CASE WHEN b.score > -1 THEN coalesce(b.nick, b.`(((((((((((((((((`) ELSE 'n/a' END AS label \
+             RETURN label, [x IN range(-10, -1) WHERE NOT x % 2 = 0 | -abs(-x * -2)] AS odd, \
+               {total: count(*), worst: min(-b.score)} AS stats \
+             ORDER BY -b.score DESC LIMIT 10";
+        assert!(query_nesting_depth(query) <= OFFLOAD_PARSE_DEPTH, "{}", query_nesting_depth(query));
+        validate_opencypher_syntax(query).expect("a normal nested query parses");
+
+        // Between the offload depth and the limit: parsed off the async worker
+        // on a multi-thread runtime, inline on a current-thread one.
+        let deep = format!("RETURN {}1{}", "abs(".repeat(12), ")".repeat(12));
+        for mut runtime in [
+            tokio::runtime::Builder::new_multi_thread(),
+            tokio::runtime::Builder::new_current_thread(),
+        ] {
+            let deep = deep.clone();
+            runtime.build().expect("runtime").block_on(async move {
+                tokio::spawn(async move { validate_opencypher_syntax(&deep) })
+                    .await
+                    .expect("task")
+                    .expect("parses")
+            });
+        }
     }
 }
