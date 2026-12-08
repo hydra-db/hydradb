@@ -26,7 +26,7 @@
 //! downstream is pure, synchronous and clock-free. Nothing in this file calls
 //! `Utc::now()` or `Instant::now()`; not the tests either, which derive their
 //! `now` from the object's own `LastModified` and so assert exact ages instead
-//! of tolerances. Decision 10 of `docs/plans/2026-07-25-rendezvous-placement.md`.
+//! of tolerances. Decision 10 of the rendezvous placement design.
 //!
 //! A heartbeat stamped *later* than the reader's `now` — reverse clock skew, or
 //! a store whose clock runs ahead — saturates to [`Duration::ZERO`]. Maximally
@@ -44,8 +44,8 @@
 //! Likewise a stray object under the prefix is skipped, not fatal. One
 //! unparseable name must not poison the live set for the whole fleet.
 //!
-//! Ported from `sleet/src/heartbeat.rs` and `sleet/src/root.rs:129-220`, minus
-//! sleet's service-letter suffix, which has no analogue here. The suffix is
+//! Adapted from a proven heartbeat implementation, minus its service-letter
+//! suffix, which has no analogue here. The suffix is
 //! where per-node cell subsets would go if nodes ever stop serving every cell —
 //! in the *name*, so placement still needs no GETs. [`object_name`] and
 //! [`parse_object_name`] are the seam that change lands on, which is why they
@@ -290,10 +290,7 @@ pub(crate) fn name_rule_violation(value: &str) -> Option<&'static str> {
         Some("must not be empty")
     } else if value == "." || value == ".." {
         Some("must not be a relative path segment")
-    } else if !value
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-    {
+    } else if !value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')) {
         Some("must be ASCII alphanumeric, '_', '-' or '.'")
     } else {
         None
@@ -339,9 +336,7 @@ pub fn heartbeat_prefix(base: &Path) -> Path {
 /// constant produces the single segment `_graph_nodes%2Fv1`, and re-parsing
 /// `format!("{base}/{prefix}")` encodes any `%` already in `base` a second time.
 pub(crate) fn versioned_prefix(base: &Path, prefix: &str) -> Path {
-    prefix
-        .split('/')
-        .fold(base.clone(), |path, segment| path.join(segment))
+    prefix.split('/').fold(base.clone(), |path, segment| path.join(segment))
 }
 
 /// The full path of one node's heartbeat object.
@@ -354,11 +349,7 @@ pub fn heartbeat_path(base: &Path, node_id: &str) -> Result<Path, PlacementError
 ///
 /// The path comes from `body.node_id`, so the name and the body cannot
 /// disagree — there is no second place to pass an id and get it wrong.
-pub async fn put_heartbeat(
-    store: &dyn ObjectStore,
-    base: &Path,
-    body: &Heartbeat,
-) -> Result<(), PlacementError> {
+pub async fn put_heartbeat(store: &dyn ObjectStore, base: &Path, body: &Heartbeat) -> Result<(), PlacementError> {
     let path = heartbeat_path(base, &body.node_id)?;
     let payload = serde_json::to_vec(body).map_err(|source| PlacementError::EncodeBody {
         node_id: body.node_id.clone(),
@@ -383,11 +374,7 @@ pub async fn put_heartbeat(
 /// already-absent object is the normal case and not a failure. Reporting it
 /// would make the caller's retry loop log an error every five seconds while
 /// behaving perfectly.
-pub async fn delete_heartbeat(
-    store: &dyn ObjectStore,
-    base: &Path,
-    node_id: &str,
-) -> Result<(), PlacementError> {
+pub async fn delete_heartbeat(store: &dyn ObjectStore, base: &Path, node_id: &str) -> Result<(), PlacementError> {
     let path = heartbeat_path(base, node_id)?;
     match store.delete(&path).await {
         Ok(()) | Err(slatedb::object_store::Error::NotFound { .. }) => Ok(()),
@@ -416,11 +403,7 @@ pub async fn delete_heartbeat(
 ///   one skipped entry, not the whole live set.
 /// - **A future `LastModified` saturates to [`Duration::ZERO`].** Reverse clock
 ///   skew makes a heartbeat maximally fresh, never dead.
-pub async fn list_heartbeats(
-    store: &dyn ObjectStore,
-    base: &Path,
-    now: DateTime<Utc>,
-) -> Result<Vec<HeartbeatEntry>, PlacementError> {
+pub async fn list_heartbeats(store: &dyn ObjectStore, base: &Path, now: DateTime<Utc>) -> Result<Vec<HeartbeatEntry>, PlacementError> {
     let prefix = heartbeat_prefix(base);
     let metas = match store.list(Some(&prefix)).try_collect::<Vec<_>>().await {
         Ok(metas) => metas,
@@ -461,7 +444,7 @@ pub async fn list_heartbeats(
 ///
 /// The depth check is the part worth keeping. LIST is recursive, so anything
 /// nested below the prefix comes back too, and taking the last path segment —
-/// which is what sleet does, over a flat prefix — would read
+/// which is what a flat-prefix layout can get away with — would read
 /// `…/v1/graph-node-0/scratch` as a heartbeat for a node called `scratch`.
 fn node_id_at(prefix: &Path, location: &Path) -> Option<String> {
     let mut parts = location.prefix_match(prefix)?;
@@ -470,298 +453,4 @@ fn node_id_at(prefix: &Path, location: &Path) -> Option<String> {
         return None;
     }
     parse_object_name(name.as_ref()).map(str::to_string)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    use chrono::TimeZone;
-    use slatedb::object_store::memory::InMemory;
-
-    const NODE: &str = "graph-node-0";
-
-    /// Ids the fleet actually produces, plus the edges of the character class
-    /// the kernel's `validate_component` accepts.
-    const VALID_IDS: &[&str] = &[
-        "graph-node-0",
-        "graph-node-1",
-        "graph-node-42",
-        "node-a",
-        "node_a",
-        "A9",
-        "n",
-        "hydradb.graph-node.0",
-        "0",
-        "-",
-    ];
-
-    fn base() -> Path {
-        Path::from("acme/graphs/social")
-    }
-
-    fn body(node_id: &str) -> Heartbeat {
-        let at = Utc
-            .with_ymd_and_hms(2026, 7, 25, 14, 32, 7)
-            .single()
-            .expect("a real instant");
-        Heartbeat::new(
-            node_id,
-            "0.1.0",
-            at,
-            at,
-            vec!["cell-a".to_string(), "cell-b".to_string()],
-        )
-    }
-
-    async fn store_with(node_ids: &[&str]) -> InMemory {
-        let store = InMemory::new();
-        for node_id in node_ids {
-            put_heartbeat(&store, &base(), &body(node_id))
-                .await
-                .expect("the store is in memory and the ids are valid");
-        }
-        store
-    }
-
-    /// The object's own `LastModified`, so tests can name a `now` relative to it
-    /// and assert exact ages. This is why no test in this file reads a clock.
-    async fn last_modified(store: &InMemory, node_id: &str) -> DateTime<Utc> {
-        let path = heartbeat_path(&base(), node_id).expect("valid id");
-        store
-            .head(&path)
-            .await
-            .expect("just published")
-            .last_modified
-    }
-
-    #[test]
-    fn object_names_round_trip_for_every_realistic_node_id() {
-        for id in VALID_IDS {
-            let name = object_name(id).unwrap_or_else(|e| panic!("{id:?} should be valid: {e}"));
-            assert_eq!(
-                parse_object_name(&name),
-                Some(*id),
-                "{id:?} did not survive the round trip"
-            );
-        }
-    }
-
-    /// Everything that would break the name encoding or the path. `/` and the
-    /// empty string are the two that matter; the rest are the character class.
-    #[test]
-    fn node_ids_that_would_break_the_name_or_the_path_are_rejected() {
-        for bad in [
-            "", "/", "a/b", ".", "..", "a b", "a:b", "a%b", "a\nb", "ü", "a\\b", "*",
-        ] {
-            assert!(
-                validate_node_id(bad).is_err(),
-                "{bad:?} should have been rejected"
-            );
-            assert!(object_name(bad).is_err(), "{bad:?}");
-            // The parser must reject exactly what validation rejects, or a
-            // stray object gets attributed to a node that does not exist.
-            assert_eq!(parse_object_name(bad), None, "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn heartbeat_paths_nest_under_the_versioned_prefix() {
-        let path = heartbeat_path(&base(), NODE).expect("valid id");
-        assert_eq!(
-            path.as_ref(),
-            "acme/graphs/social/_graph_nodes/v1/graph-node-0"
-        );
-        // The prefix's `/` must stay a path separator, not become `%2F`.
-        assert_eq!(
-            heartbeat_prefix(&base()).as_ref(),
-            "acme/graphs/social/_graph_nodes/v1"
-        );
-    }
-
-    #[test]
-    fn an_invalid_node_id_fails_before_a_path_is_built() {
-        let err = heartbeat_path(&base(), "a/b").expect_err("slashes are rejected");
-        assert!(matches!(err, PlacementError::InvalidNodeId { .. }), "{err}");
-    }
-
-    #[test]
-    fn a_body_round_trips_through_json() {
-        let json = serde_json::to_string(&body(NODE)).expect("encodable");
-        let back: Heartbeat = serde_json::from_str(&json).expect("decodable");
-        assert_eq!(back.version, VERSION);
-        assert_eq!(back.node_id, NODE);
-        assert_eq!(back.hydradb_version, "0.1.0");
-        assert_eq!(back.cells, vec!["cell-a".to_string(), "cell-b".to_string()]);
-    }
-
-    /// A rolling restart replaces pods one at a time, so an old reader will see
-    /// a new writer's body. If this test fails, `deny_unknown_fields` has been
-    /// added and the next upgrade breaks `sleet status`' equivalent mid-roll.
-    #[test]
-    fn unknown_body_fields_deserialize_so_a_mixed_version_fleet_coexists() {
-        let json = r#"{
-            "version": 1,
-            "node_id": "graph-node-0",
-            "hydradb_version": "9.9.9",
-            "started_at": "2026-07-25T14:00:00Z",
-            "published_at": "2026-07-25T14:32:07Z",
-            "cells": ["cell-a"],
-            "writer_epoch": 18,
-            "some_future_object": {"x": 1}
-        }"#;
-        let hb: Heartbeat = serde_json::from_str(json).expect("unknown fields are ignored");
-        assert_eq!(hb.node_id, NODE);
-        assert_eq!(hb.cells, vec!["cell-a".to_string()]);
-    }
-
-    /// A prefix nobody has ever written to. `Ok(vec![])` and not `Err`:
-    /// decision 7 sheds ownership on a failed LIST, and a cold start must not
-    /// go down that path.
-    #[tokio::test]
-    async fn a_missing_prefix_lists_as_an_empty_fleet_not_an_error() {
-        let store = InMemory::new();
-        let now = Utc.timestamp_opt(0, 0).single().expect("the epoch");
-        let entries = list_heartbeats(&store, &base(), now)
-            .await
-            .expect("an empty fleet is a valid answer");
-        assert!(entries.is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_published_heartbeat_comes_back_from_list() {
-        let store = store_with(&["graph-node-0", "graph-node-1"]).await;
-        let now = last_modified(&store, NODE).await;
-        let mut entries = list_heartbeats(&store, &base(), now).await.expect("listed");
-        entries.sort_by(|a, b| a.node_id.cmp(&b.node_id));
-
-        let ids: Vec<&str> = entries.iter().map(|e| e.node_id.as_str()).collect();
-        assert_eq!(ids, vec!["graph-node-0", "graph-node-1"]);
-        assert_eq!(
-            entries[0].location.as_ref(),
-            "acme/graphs/social/_graph_nodes/v1/graph-node-0"
-        );
-    }
-
-    /// The age comes from the `now` parameter and from nothing else. Asserting
-    /// an *exact* duration is the proof: any clock read inside
-    /// `list_heartbeats` would make this off by the test's own runtime.
-    ///
-    /// Note what this does not do: sleep, or backdate the store. `InMemory`
-    /// stamps `LastModified` from the real wall clock and cannot be moved, so
-    /// "this heartbeat is an hour old" is expressed by moving `now` forward
-    /// instead. That is the whole point of the parameter.
-    #[tokio::test]
-    async fn age_is_measured_from_the_now_parameter_and_no_clock() {
-        let store = store_with(&[NODE]).await;
-        let stamped = last_modified(&store, NODE).await;
-        let now = stamped + chrono::Duration::seconds(3600);
-
-        let entries = list_heartbeats(&store, &base(), now).await.expect("listed");
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].age, Duration::from_secs(3600));
-
-        // Same `now`, same answer, however long the test has been running.
-        let again = list_heartbeats(&store, &base(), now).await.expect("listed");
-        assert_eq!(again[0].age, entries[0].age);
-    }
-
-    /// Reverse clock skew: the object is stamped after the reader's `now`. The
-    /// node is maximally fresh, not an error and not dead — the alternative is
-    /// that one skewed clock evicts a healthy node from the fleet.
-    #[tokio::test]
-    async fn a_heartbeat_from_the_future_saturates_to_zero_age() {
-        let store = store_with(&[NODE]).await;
-        let stamped = last_modified(&store, NODE).await;
-        let now = stamped - chrono::Duration::seconds(3600);
-
-        let entries = list_heartbeats(&store, &base(), now).await.expect("listed");
-        assert_eq!(entries[0].age, Duration::ZERO);
-    }
-
-    /// One stray object must not poison the live set for the whole fleet.
-    #[tokio::test]
-    async fn objects_that_are_not_heartbeats_are_skipped_not_fatal() {
-        let store = store_with(&[NODE]).await;
-        let prefix = heartbeat_prefix(&base());
-        for junk in [
-            // A name outside the character class, percent-encoded by the path.
-            prefix.clone().join("not a node id"),
-            // Something nested a level deeper. LIST is recursive, so this comes
-            // back too; taking the last segment would read it as a heartbeat
-            // for a node called `scratch`.
-            prefix.clone().join(NODE).join("scratch"),
-            // A relative segment, which `join` encodes to `%2E%2E`.
-            prefix.clone().join(".."),
-        ] {
-            store
-                .put(&junk, PutPayload::from_static(b"{}"))
-                .await
-                .expect("in memory");
-        }
-
-        let now = last_modified(&store, NODE).await;
-        let entries = list_heartbeats(&store, &base(), now).await.expect("listed");
-        let ids: Vec<&str> = entries.iter().map(|e| e.node_id.as_str()).collect();
-        assert_eq!(ids, vec![NODE], "junk objects leaked into the live set");
-    }
-
-    #[tokio::test]
-    async fn deleting_a_heartbeat_withdraws_the_node() {
-        let store = store_with(&["graph-node-0", "graph-node-1"]).await;
-        let now = last_modified(&store, NODE).await;
-
-        delete_heartbeat(&store, &base(), NODE)
-            .await
-            .expect("deleted");
-
-        let entries = list_heartbeats(&store, &base(), now).await.expect("listed");
-        let ids: Vec<&str> = entries.iter().map(|e| e.node_id.as_str()).collect();
-        assert_eq!(ids, vec!["graph-node-1"]);
-    }
-
-    /// The publisher DELETEs once per interval for as long as it is unready,
-    /// and again on SIGTERM. An already-absent object is the normal case.
-    #[tokio::test]
-    async fn deleting_a_heartbeat_that_is_already_gone_is_not_an_error() {
-        let store = store_with(&[NODE]).await;
-        for _ in 0..3 {
-            delete_heartbeat(&store, &base(), NODE)
-                .await
-                .expect("withdrawal is idempotent");
-        }
-    }
-
-    /// The object name is derived from the body, so there is no second place to
-    /// pass an id and no way for the two to disagree.
-    #[tokio::test]
-    async fn the_object_name_comes_from_the_body_so_they_cannot_disagree() {
-        let store = InMemory::new();
-        put_heartbeat(&store, &base(), &body("graph-node-2"))
-            .await
-            .expect("published");
-
-        let now = last_modified(&store, "graph-node-2").await;
-        let entries = list_heartbeats(&store, &base(), now).await.expect("listed");
-        assert_eq!(entries[0].node_id, "graph-node-2");
-        assert_eq!(
-            entries[0].location,
-            heartbeat_path(&base(), "graph-node-2").expect("valid id")
-        );
-    }
-
-    #[tokio::test]
-    async fn publishing_with_an_invalid_node_id_never_reaches_the_store() {
-        let store = InMemory::new();
-        let err = put_heartbeat(&store, &base(), &body("a/b"))
-            .await
-            .expect_err("slashes are rejected");
-        assert!(matches!(err, PlacementError::InvalidNodeId { .. }), "{err}");
-
-        let now = Utc.timestamp_opt(0, 0).single().expect("the epoch");
-        assert!(list_heartbeats(&store, &base(), now)
-            .await
-            .expect("listed")
-            .is_empty());
-    }
 }

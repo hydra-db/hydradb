@@ -10,12 +10,12 @@ spec:
     - secret:
         name: {{ default (include "hydradb.publicTlsSecretName" .) .Values.tls.public.trustBundle.sourceSecretName }}
         key: {{ .Values.tls.public.trustBundle.sourceSecretKey }}
+    {{- with .Values.tls.public.trustBundle.additionalSources }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
   target:
     configMap:
       key: ca.crt
-      metadata:
-        labels:
-          app.kubernetes.io/component: hydradb-client-trust
     namespaceSelector:
       {{- toYaml .Values.tls.public.trustBundle.namespaceSelector | nindent 6 }}
 {{- end }}

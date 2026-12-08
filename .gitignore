@@ -1,6 +1,9 @@
 # Build artifacts
 /target/
+/crates/pg-hydradb/target/
 /_apalache-out/
+__pycache__/
+*.py[cod]
 
 # Generated benchmark and stress outputs
 /bench-results/
@@ -23,10 +26,6 @@
 .vscode/
 *.iml
 
-# Python bytecode caches
-__pycache__/
-*.pyc
-
 # OS files
 .DS_Store
 Thumbs.db
@@ -38,3 +37,7 @@ docs/formal-methods-docs/
 docs/formal-methods/distributed-protocol-testing/
 # Generated PDFs (book builds, exports)
 *.pdf
+.optmem/
+
+# Generated experiment results stay local.
+/docs/experiments/**/results/

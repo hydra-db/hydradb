@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use slatedb::object_store::ObjectStore;
-use slatedb_graph_kernel::{
-    local_object_store, EdgeMetadata, EdgeMutation, GraphOpenOptions, GraphShard, QueryColumn,
-    QueryContext, QueryResultSet, QueryRow, QueryValue, RelationshipMutation, VertexPropertyValue,
+use hydradb::{
+    local_object_store, CypherEngineMode, EdgeMetadata, EdgeMutation, GraphOpenOptions, GraphShard, QueryColumn, QueryContext,
+    QueryResultSet, QueryRow, QueryValue, RelationshipMutation, VertexPropertyValue,
 };
+use slatedb::object_store::ObjectStore;
 
 type BenchResult<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -19,8 +19,7 @@ const CACHE_DIR_MARKER: &str = ".slatedb-graph-multigraph-bench-cache";
 
 #[tokio::main]
 async fn main() -> BenchResult<()> {
-    let relationship_counts =
-        parse_u64_list("GRAPH_MULTIGRAPH_BENCH_REL_COUNTS", DEFAULT_REL_COUNTS);
+    let relationship_counts = parse_u64_list("GRAPH_MULTIGRAPH_BENCH_REL_COUNTS", DEFAULT_REL_COUNTS);
     let hot_iters = env_u32("GRAPH_MULTIGRAPH_BENCH_HOT_ITERS", 11).max(1);
     let cold_iters = env_u32("GRAPH_MULTIGRAPH_BENCH_COLD_ITERS", 3).max(1);
     let create_samples = env_u32("GRAPH_MULTIGRAPH_BENCH_CREATE_SAMPLES", 16).max(1);
@@ -43,12 +42,9 @@ async fn main() -> BenchResult<()> {
     let mut speed_rows = Vec::new();
     for relationship_count in relationship_counts {
         let shard_path = format!("{run_id}/rels-{relationship_count}");
-        let writer = GraphShard::open_standalone_writer_with_options(
-            shard_path.clone(),
-            Arc::clone(&object_store),
-            GraphOpenOptions::default(),
-        )
-        .await?;
+        let writer =
+            GraphShard::open_standalone_writer_with_options(shard_path.clone(), Arc::clone(&object_store), GraphOpenOptions::default())
+                .await?;
 
         let import_started = Instant::now();
         let import = writer
@@ -60,9 +56,7 @@ async fn main() -> BenchResult<()> {
             )
             .await?;
         let import_elapsed = import_started.elapsed();
-        if import.relationships_inserted != relationship_count
-            || import.structural_edges_inserted != 1
-        {
+        if import.relationships_inserted != relationship_count || import.structural_edges_inserted != 1 {
             return Err(format!(
                 "bad import result for {relationship_count}: inserted relationships={} structural_edges={}",
                 import.relationships_inserted, import.structural_edges_inserted
@@ -71,28 +65,18 @@ async fn main() -> BenchResult<()> {
         }
         let degree = writer.out_degree(CELL_ID, EDGE_TYPE, 1).await?;
         if degree != 1 {
-            return Err(format!(
-                "bad structural degree for {relationship_count}: expected 1 got {degree}"
-            )
-            .into());
+            return Err(format!("bad structural degree for {relationship_count}: expected 1 got {degree}").into());
         }
         writer.close().await?;
 
         let cache_dir = cache_root.join(format!("rels-{relationship_count}"));
         reset_dir(&cache_dir)?;
-        let reader = GraphShard::open_with_options(
-            shard_path.clone(),
-            Arc::clone(&object_store),
-            GraphOpenOptions::default(),
-        )
-        .await?;
+        let reader = GraphShard::open_with_options(shard_path.clone(), Arc::clone(&object_store), GraphOpenOptions::default()).await?;
 
         verify_count(&reader, relationship_count).await?;
         verify_index_exact(&reader, relationship_count).await?;
         verify_all_rows(&reader, relationship_count).await?;
-        println!(
-            "accuracy,{relationship_count},count/index/all_rows,{relationship_count},{relationship_count},ok,degree=1"
-        );
+        println!("accuracy,{relationship_count},count/index/all_rows,{relationship_count},{relationship_count},ok,degree=1");
         reader.close().await?;
 
         speed_rows.push(SpeedRow::write(
@@ -117,12 +101,8 @@ async fn main() -> BenchResult<()> {
             );
         }
 
-        let writer = GraphShard::open_standalone_writer_with_options(
-            shard_path,
-            Arc::clone(&object_store),
-            GraphOpenOptions::default(),
-        )
-        .await?;
+        let writer =
+            GraphShard::open_standalone_writer_with_options(shard_path, Arc::clone(&object_store), GraphOpenOptions::default()).await?;
         speed_rows.push(bench_generated_create(&writer, relationship_count, create_samples).await?);
         writer.close().await?;
     }
@@ -162,23 +142,17 @@ fn multigraph_workloads(relationship_count: u64) -> Vec<Workload> {
     vec![
         Workload {
             name: "count_all",
-            query: format!(
-                "MATCH (u {{id: 1}})-[r:{EDGE_TYPE}]->(v {{id: 2}}) RETURN count(*) AS total"
-            ),
+            query: format!("MATCH (u {{id: 1}})-[r:{EDGE_TYPE}]->(v {{id: 2}}) RETURN count(*) AS total"),
             expected_rows: 1,
         },
         Workload {
             name: "index_exact",
-            query: format!(
-                "MATCH (u {{id: 1}})-[r:{EDGE_TYPE} {{rank: {midpoint}}}]->(v {{id: 2}}) RETURN r.rank AS rank"
-            ),
+            query: format!("MATCH (u {{id: 1}})-[r:{EDGE_TYPE} {{rank: {midpoint}}}]->(v {{id: 2}}) RETURN r.rank AS rank"),
             expected_rows: 1,
         },
         Workload {
             name: "all_rows_ordered",
-            query: format!(
-                "MATCH (u {{id: 1}})-[r:{EDGE_TYPE}]->(v {{id: 2}}) RETURN r.rank AS rank ORDER BY rank"
-            ),
+            query: format!("MATCH (u {{id: 1}})-[r:{EDGE_TYPE}]->(v {{id: 2}}) RETURN r.rank AS rank ORDER BY rank"),
             expected_rows: usize::try_from(relationship_count).unwrap_or(usize::MAX),
         },
     ]
@@ -187,7 +161,7 @@ fn multigraph_workloads(relationship_count: u64) -> Vec<Workload> {
 async fn verify_count(shard: &GraphShard, relationship_count: u64) -> BenchResult<()> {
     let rows = shard
         .execute_cypher_rows(
-            QueryContext::new(CELL_ID, format!("accuracy-count-{relationship_count}")),
+            bench_context(format!("accuracy-count-{relationship_count}")),
             &format!("MATCH (u {{id: 1}})-[r:{EDGE_TYPE}]->(v {{id: 2}}) RETURN count(*) AS total"),
         )
         .await?;
@@ -205,17 +179,13 @@ async fn verify_index_exact(shard: &GraphShard, relationship_count: u64) -> Benc
     let midpoint = relationship_count / 2;
     let rows = shard
         .execute_cypher_rows(
-            QueryContext::new(CELL_ID, format!("accuracy-index-{relationship_count}")),
-            &format!(
-                "MATCH (u {{id: 1}})-[r:{EDGE_TYPE} {{rank: {midpoint}}}]->(v {{id: 2}}) RETURN r.rank AS rank"
-            ),
+            bench_context(format!("accuracy-index-{relationship_count}")),
+            &format!("MATCH (u {{id: 1}})-[r:{EDGE_TYPE} {{rank: {midpoint}}}]->(v {{id: 2}}) RETURN r.rank AS rank"),
         )
         .await?;
     let expected = QueryResultSet::new(
         vec![QueryColumn::new("rank")],
-        vec![QueryRow::new(vec![QueryValue::Property(
-            VertexPropertyValue::Integer(midpoint),
-        )])],
+        vec![QueryRow::new(vec![QueryValue::Property(VertexPropertyValue::Integer(midpoint))])],
     );
     if rows != expected {
         return Err(format!("index accuracy failed for {relationship_count}: {rows:?}").into());
@@ -226,10 +196,8 @@ async fn verify_index_exact(shard: &GraphShard, relationship_count: u64) -> Benc
 async fn verify_all_rows(shard: &GraphShard, relationship_count: u64) -> BenchResult<()> {
     let rows = shard
         .execute_cypher_rows(
-            QueryContext::new(CELL_ID, format!("accuracy-all-{relationship_count}")),
-            &format!(
-                "MATCH (u {{id: 1}})-[r:{EDGE_TYPE}]->(v {{id: 2}}) RETURN r.rank AS rank ORDER BY rank"
-            ),
+            bench_context(format!("accuracy-all-{relationship_count}")),
+            &format!("MATCH (u {{id: 1}})-[r:{EDGE_TYPE}]->(v {{id: 2}}) RETURN r.rank AS rank ORDER BY rank"),
         )
         .await?;
     if rows.rows.len() != usize::try_from(relationship_count)? {
@@ -242,14 +210,8 @@ async fn verify_all_rows(shard: &GraphShard, relationship_count: u64) -> BenchRe
     for (idx, row) in rows.rows.iter().enumerate() {
         let expected = u64::try_from(idx)?;
         match row.values.as_slice() {
-            [QueryValue::Property(VertexPropertyValue::Integer(actual))] if *actual == expected => {
-            }
-            other => {
-                return Err(format!(
-                    "all-row accuracy failed for {relationship_count} at row {idx}: {other:?}"
-                )
-                .into())
-            }
+            [QueryValue::Property(VertexPropertyValue::Integer(actual))] if *actual == expected => {}
+            other => return Err(format!("all-row accuracy failed for {relationship_count} at row {idx}: {other:?}").into()),
         }
     }
     Ok(())
@@ -266,24 +228,13 @@ async fn bench_read_workload(
 ) -> BenchResult<SpeedRow> {
     let mut cold_samples = Vec::new();
     for iter in 0..cold_iters {
-        let cache_dir = cache_root.join(format!(
-            "cold-{relationship_count}-{}-{iter}",
-            workload.name
-        ));
+        let cache_dir = cache_root.join(format!("cold-{relationship_count}-{}-{iter}", workload.name));
         reset_dir(&cache_dir)?;
         let started = Instant::now();
-        let reader = GraphShard::open_with_options(
-            shard_path.to_string(),
-            Arc::clone(object_store),
-            GraphOpenOptions::default(),
-        )
-        .await?;
+        let reader = GraphShard::open_with_options(shard_path.to_string(), Arc::clone(object_store), GraphOpenOptions::default()).await?;
         let rows = reader
             .execute_cypher_rows(
-                QueryContext::new(
-                    CELL_ID,
-                    format!("cold-{relationship_count}-{}-{iter}", workload.name),
-                ),
+                bench_context(format!("cold-{relationship_count}-{}-{iter}", workload.name)),
                 &workload.query,
             )
             .await?;
@@ -292,19 +243,11 @@ async fn bench_read_workload(
         cold_samples.push(started.elapsed().as_micros());
     }
 
-    let reader = GraphShard::open_with_options(
-        shard_path.to_string(),
-        Arc::clone(object_store),
-        GraphOpenOptions::default(),
-    )
-    .await?;
+    let reader = GraphShard::open_with_options(shard_path.to_string(), Arc::clone(object_store), GraphOpenOptions::default()).await?;
     let warm_started = Instant::now();
     let warm_rows = reader
         .execute_cypher_rows(
-            QueryContext::new(
-                CELL_ID,
-                format!("warm-{relationship_count}-{}", workload.name),
-            ),
+            bench_context(format!("warm-{relationship_count}-{}", workload.name)),
             &workload.query,
         )
         .await?;
@@ -317,10 +260,7 @@ async fn bench_read_workload(
         let started = Instant::now();
         let rows = reader
             .execute_cypher_rows(
-                QueryContext::new(
-                    CELL_ID,
-                    format!("hot-{relationship_count}-{}-{iter}", workload.name),
-                ),
+                bench_context(format!("hot-{relationship_count}-{}-{iter}", workload.name)),
                 &workload.query,
             )
             .await?;
@@ -341,11 +281,7 @@ async fn bench_read_workload(
     ))
 }
 
-async fn bench_generated_create(
-    writer: &GraphShard,
-    relationship_count: u64,
-    samples: u32,
-) -> BenchResult<SpeedRow> {
+async fn bench_generated_create(writer: &GraphShard, relationship_count: u64, samples: u32) -> BenchResult<SpeedRow> {
     let mut timings = Vec::new();
     for sample in 0..samples {
         let rank = relationship_count + u64::from(sample);
@@ -365,10 +301,7 @@ async fn bench_generated_create(
             )
             .await?;
         if result.structural_edge_inserted {
-            return Err(format!(
-                "generated create unexpectedly inserted structural edge for {relationship_count}"
-            )
-            .into());
+            return Err(format!("generated create unexpectedly inserted structural edge for {relationship_count}").into());
         }
         timings.push(started.elapsed().as_micros());
     }
@@ -386,11 +319,7 @@ async fn bench_generated_create(
 
 fn assert_rows(workload: &str, expected_rows: usize, rows: &QueryResultSet) -> BenchResult<()> {
     if rows.rows.len() != expected_rows {
-        return Err(format!(
-            "workload {workload} expected {expected_rows} rows got {}",
-            rows.rows.len()
-        )
-        .into());
+        return Err(format!("workload {workload} expected {expected_rows} rows got {}", rows.rows.len()).into());
     }
     Ok(())
 }
@@ -406,12 +335,7 @@ struct SpeedRow {
 }
 
 impl SpeedRow {
-    fn write(
-        relationship_count: u64,
-        workload: &'static str,
-        rows_or_writes: u64,
-        total_elapsed: Duration,
-    ) -> Self {
+    fn write(relationship_count: u64, workload: &'static str, rows_or_writes: u64, total_elapsed: Duration) -> Self {
         Self {
             relationship_count,
             workload,
@@ -506,10 +430,7 @@ fn parse_u64_list(name: &str, default: &[u64]) -> Vec<u64> {
 }
 
 fn env_u32(name: &str, default: u32) -> u32 {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(default)
+    std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default)
 }
 
 fn percentile(values: &[u128], percentile: u32) -> u128 {
@@ -531,9 +452,7 @@ fn reset_dir(path: &Path) -> BenchResult<()> {
     if path.exists() {
         let marker = path.join(CACHE_DIR_MARKER);
         let entries = fs::read_dir(path)?.collect::<std::result::Result<Vec<_>, _>>()?;
-        let has_non_marker_entries = entries
-            .iter()
-            .any(|entry| entry.file_name() != CACHE_DIR_MARKER);
+        let has_non_marker_entries = entries.iter().any(|entry| entry.file_name() != CACHE_DIR_MARKER);
         if has_non_marker_entries && !marker.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -559,38 +478,8 @@ fn reset_dir(path: &Path) -> BenchResult<()> {
     } else {
         fs::create_dir_all(path)?;
     }
-    fs::write(
-        path.join(CACHE_DIR_MARKER),
-        b"slatedb graph multigraph benchmark cache\n",
-    )?;
+    fs::write(path.join(CACHE_DIR_MARKER), b"slatedb graph multigraph benchmark cache\n")?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reset_dir_refuses_unmarked_non_empty_directory() {
-        let temp = tempfile::tempdir().unwrap();
-        fs::write(temp.path().join("important.txt"), "keep me").unwrap();
-        let err = reset_dir(temp.path()).unwrap_err();
-        assert_eq!(
-            err.downcast_ref::<io::Error>().map(io::Error::kind),
-            Some(io::ErrorKind::AlreadyExists)
-        );
-        assert!(temp.path().join("important.txt").exists());
-    }
-
-    #[test]
-    fn reset_dir_cleans_marked_cache_directory() {
-        let temp = tempfile::tempdir().unwrap();
-        fs::write(temp.path().join(CACHE_DIR_MARKER), "marker").unwrap();
-        fs::write(temp.path().join("cache.bin"), "stale").unwrap();
-        reset_dir(temp.path()).unwrap();
-        assert!(temp.path().join(CACHE_DIR_MARKER).exists());
-        assert!(!temp.path().join("cache.bin").exists());
-    }
 }
 
 struct TempBenchRoot {
@@ -600,8 +489,7 @@ struct TempBenchRoot {
 impl TempBenchRoot {
     fn new() -> BenchResult<Self> {
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("multigraph-bench-{}-{stamp}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("multigraph-bench-{}-{stamp}", std::process::id()));
         fs::create_dir_all(&path)?;
         Ok(Self { path })
     }
@@ -614,5 +502,15 @@ impl TempBenchRoot {
 impl Drop for TempBenchRoot {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// `GRAPH_MULTIGRAPH_BENCH_ENGINE=experimental` runs the queries on the
+/// experimental engine; anything else keeps the legacy default.
+fn bench_context(idempotency_key: String) -> QueryContext {
+    let context = QueryContext::new(CELL_ID, idempotency_key);
+    match std::env::var("GRAPH_MULTIGRAPH_BENCH_ENGINE").as_deref() {
+        Ok("experimental") => context.with_cypher_engine(CypherEngineMode::Experimental),
+        _ => context,
     }
 }

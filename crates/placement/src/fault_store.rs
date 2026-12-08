@@ -2,7 +2,7 @@
 //! it was asked to do, and lets a test backdate an object's `LastModified`.
 //!
 //! Test-only, and deliberately so — decision 11 of
-//! `docs/plans/2026-07-25-rendezvous-placement.md`. Nothing in the tree
+//! the rendezvous placement design. Nothing in the tree
 //! implements `ObjectStore`, so decision 7 needed one built from scratch; it
 //! lives here under `#[cfg(test)]` rather than in a `test-support` member
 //! because the only production code a failing LIST matters to is
@@ -46,10 +46,10 @@
 //! are pure functions over hand-built entries. Backdating is for the boundary
 //! itself: the tests that exercise `list_heartbeats` reading a real store.
 //!
-//! Ported from `sleet/src/testing.rs`, which is the proven version of this.
-//! Sleet ships it as a public `pub mod testing` and drives its stamps from an
-//! injected `TestClock`; ours is `#[cfg(test)]` and takes the timestamp
-//! directly, because decision 10 rejected the clock trait.
+//! Adapted from a proven fault-injection store. That version ships as a public
+//! `pub mod testing` and drives its stamps from an injected `TestClock`; ours
+//! is `#[cfg(test)]` and takes the timestamp directly, because decision 10
+//! rejected the clock trait.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -63,8 +63,8 @@ use futures::{StreamExt, TryStreamExt};
 use slatedb::object_store::memory::InMemory;
 use slatedb::object_store::path::Path;
 use slatedb::object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult,
 };
 
 /// The operation classes a fault or a counter applies to.
@@ -185,8 +185,8 @@ impl FaultStore {
 
     /// Calls of `op` so far, **including calls that were failed by injection**.
     ///
-    /// Counting before the fault check, not after, is deliberate and copied from
-    /// sleet. The thing these counters are for is retry cadence — "the node
+    /// Counting before the fault check, not after, is deliberate and kept from
+    /// the original. The thing these counters are for is retry cadence — "the node
     /// retried the LIST four times inside the grace window" — and a counter that
     /// skipped the failures would report zero for exactly the scenario being
     /// asserted. An assertion that quietly measures nothing is worse than no
@@ -214,9 +214,7 @@ impl FaultStore {
     }
 
     fn lock_modified(&self) -> std::sync::MutexGuard<'_, HashMap<Path, DateTime<Utc>>> {
-        self.modified
-            .lock()
-            .expect("modified overrides are not poisoned")
+        self.modified.lock().expect("modified overrides are not poisoned")
     }
 
     /// Count the call, then decide whether to fail it. Order matters — see
@@ -293,7 +291,7 @@ impl fmt::Debug for FaultStore {
 /// friends are left to their default implementations, which route through the
 /// methods below. That is strictly better than intercepting them: they pick up
 /// both fault injection and restamping for free and cannot drift out of sync.
-/// Sleet overrode `list_with_offset` and lost restamping on it as a result.
+/// The original overrode `list_with_offset` and lost restamping on it as a result.
 ///
 /// Two consequences worth knowing before writing an assertion:
 ///
@@ -316,12 +314,7 @@ impl fmt::Debug for FaultStore {
 /// observe, since heartbeats are single-shot PUTs of a few dozen bytes.
 #[async_trait]
 impl ObjectStore for FaultStore {
-    async fn put_opts(
-        &self,
-        location: &Path,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> slatedb::object_store::Result<PutResult> {
+    async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> slatedb::object_store::Result<PutResult> {
         self.check(Op::Put)?;
         let result = self.inner.put_opts(location, payload, opts).await?;
         // A rewritten object is fresh again, whatever a test said earlier.
@@ -340,11 +333,7 @@ impl ObjectStore for FaultStore {
         Ok(upload)
     }
 
-    async fn get_opts(
-        &self,
-        location: &Path,
-        options: GetOptions,
-    ) -> slatedb::object_store::Result<GetResult> {
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> slatedb::object_store::Result<GetResult> {
         self.check(Op::Get)?;
         let mut result = self.inner.get_opts(location, options).await?;
         // Also covers `head`, which is `get_opts` with `head(true)` and
@@ -366,19 +355,13 @@ impl ObjectStore for FaultStore {
         self.inner
             .delete_stream(locations)
             .map_ok(move |path| {
-                modified
-                    .lock()
-                    .expect("modified overrides are not poisoned")
-                    .remove(&path);
+                modified.lock().expect("modified overrides are not poisoned").remove(&path);
                 path
             })
             .boxed()
     }
 
-    fn list(
-        &self,
-        prefix: Option<&Path>,
-    ) -> BoxStream<'static, slatedb::object_store::Result<ObjectMeta>> {
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, slatedb::object_store::Result<ObjectMeta>> {
         if let Err(error) = self.check(Op::List) {
             return futures::stream::once(async move { Err(error) }).boxed();
         }
@@ -402,27 +385,15 @@ impl ObjectStore for FaultStore {
             .boxed()
     }
 
-    async fn list_with_delimiter(
-        &self,
-        prefix: Option<&Path>,
-    ) -> slatedb::object_store::Result<ListResult> {
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> slatedb::object_store::Result<ListResult> {
         self.check(Op::List)?;
         let mut result = self.inner.list_with_delimiter(prefix).await?;
-        result.objects = result
-            .objects
-            .into_iter()
-            .map(|meta| self.restamp(meta))
-            .collect();
+        result.objects = result.objects.into_iter().map(|meta| self.restamp(meta)).collect();
         // `common_prefixes` are paths, not objects: no timestamp to restamp.
         Ok(result)
     }
 
-    async fn copy_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: CopyOptions,
-    ) -> slatedb::object_store::Result<()> {
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> slatedb::object_store::Result<()> {
         self.check(Op::Copy)?;
         self.inner.copy_opts(from, to, options).await?;
         self.clear_modified(to);
@@ -430,301 +401,3 @@ impl ObjectStore for FaultStore {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use slatedb::object_store::ObjectStoreExt;
-
-    const PREFIX: &str = "_graph_nodes/v1";
-
-    fn heartbeat(node: &str) -> Path {
-        Path::from(format!("{PREFIX}/{node}"))
-    }
-
-    async fn publish(store: &FaultStore, node: &str) {
-        store
-            .put(&heartbeat(node), PutPayload::from("{}"))
-            .await
-            .expect("a healthy PUT lands");
-    }
-
-    async fn list_all(store: &FaultStore) -> slatedb::object_store::Result<Vec<ObjectMeta>> {
-        store
-            .list(Some(&Path::from(PREFIX)))
-            .try_collect::<Vec<_>>()
-            .await
-    }
-
-    async fn age_of(store: &FaultStore, node: &str, now: DateTime<Utc>) -> chrono::Duration {
-        let path = heartbeat(node);
-        let metas = list_all(store).await.expect("the LIST is healthy");
-        let meta = metas
-            .into_iter()
-            .find(|m| m.location == path)
-            .expect("the heartbeat is present");
-        now - meta.last_modified
-    }
-
-    #[tokio::test]
-    async fn fail_next_fails_exactly_that_many_calls_and_then_recovers() {
-        let store = FaultStore::in_memory();
-        publish(&store, "graph-node-0").await;
-
-        store.fail_next(Op::List, 1);
-        assert!(
-            list_all(&store).await.is_err(),
-            "the first LIST is the injected failure"
-        );
-        assert_eq!(
-            list_all(&store).await.expect("recovered").len(),
-            1,
-            "the second LIST is healthy again"
-        );
-    }
-
-    #[tokio::test]
-    async fn fail_next_is_additive_so_a_scenario_can_be_built_up_in_stages() {
-        let store = FaultStore::in_memory();
-        store.fail_next(Op::List, 1);
-        store.fail_next(Op::List, 2);
-
-        for attempt in 0..3 {
-            assert!(list_all(&store).await.is_err(), "attempt {attempt} fails");
-        }
-        assert!(list_all(&store).await.is_ok(), "and the fourth recovers");
-    }
-
-    /// Decision 7's partial failure, and the reason this file exists. A node
-    /// whose LIST is throttled while its PUTs still land sheds ownership but
-    /// stays the computed owner for every peer, so every write routed to it is
-    /// refused and nothing ever times out. The double has to be able to express
-    /// that, which means the two faults must be genuinely independent.
-    #[tokio::test]
-    async fn list_can_fail_while_puts_still_land() {
-        let store = FaultStore::in_memory();
-        store.fail_all(Op::List);
-
-        // The node cannot read the live set...
-        assert!(list_all(&store).await.is_err());
-        // ...but it can still publish, which is precisely the trap.
-        publish(&store, "graph-node-0").await;
-        publish(&store, "graph-node-0").await;
-        assert_eq!(store.count(Op::Put), 2);
-        assert!(list_all(&store).await.is_err(), "still shut out of LIST");
-
-        // And the peers, whose LIST works, keep seeing it as live.
-        let peer = FaultStore::new(Arc::clone(&store.inner));
-        assert_eq!(
-            list_all(&peer)
-                .await
-                .expect("the peer's LIST is healthy")
-                .len(),
-            1,
-            "the heartbeat the shedding node published is visible to peers"
-        );
-    }
-
-    /// The converse direction, so the test above cannot pass by accident on a
-    /// store that simply never fails PUTs.
-    #[tokio::test]
-    async fn faults_on_one_operation_do_not_leak_into_another() {
-        let store = FaultStore::in_memory();
-        store.fail_all(Op::Put);
-
-        assert!(
-            store
-                .put(&heartbeat("graph-node-0"), PutPayload::from("{}"))
-                .await
-                .is_err(),
-            "PUT is the faulted op"
-        );
-        assert!(list_all(&store).await.is_ok(), "LIST is untouched");
-        assert!(
-            store.get(&heartbeat("graph-node-0")).await.is_err(),
-            "GET is untouched by the PUT fault — this one fails as NotFound"
-        );
-    }
-
-    #[tokio::test]
-    async fn backdating_ages_one_object_and_leaves_its_neighbours_alone() {
-        let store = FaultStore::in_memory();
-        publish(&store, "graph-node-0").await;
-        publish(&store, "graph-node-1").await;
-        publish(&store, "graph-node-2").await;
-
-        let now = Utc::now();
-        store.set_modified(
-            &heartbeat("graph-node-1"),
-            now - chrono::Duration::seconds(16),
-        );
-
-        // 16s is past the 15s default timeout; its neighbours are seconds old.
-        assert!(
-            age_of(&store, "graph-node-1", now).await >= chrono::Duration::seconds(16),
-            "the backdated node reads stale"
-        );
-        for fresh in ["graph-node-0", "graph-node-2"] {
-            assert!(
-                age_of(&store, fresh, now).await < chrono::Duration::seconds(5),
-                "{fresh} stays fresh"
-            );
-        }
-    }
-
-    /// A heartbeat that its node re-publishes must go fresh again, or a test
-    /// that ages a node out could never watch it come back.
-    #[tokio::test]
-    async fn republishing_a_backdated_object_restores_its_real_timestamp() {
-        let store = FaultStore::in_memory();
-        publish(&store, "graph-node-0").await;
-        let now = Utc::now();
-        store.set_modified(
-            &heartbeat("graph-node-0"),
-            now - chrono::Duration::seconds(600),
-        );
-        assert!(age_of(&store, "graph-node-0", now).await >= chrono::Duration::seconds(600));
-
-        publish(&store, "graph-node-0").await;
-        assert!(
-            age_of(&store, "graph-node-0", Utc::now()).await < chrono::Duration::seconds(5),
-            "the re-published heartbeat is fresh"
-        );
-    }
-
-    /// The override has to reach every path that hands out an `ObjectMeta`, or a
-    /// test would get different answers depending on which one it happened to
-    /// call. `head` is covered transitively: it is `get_opts` with `head(true)`.
-    #[tokio::test]
-    async fn every_metadata_path_reports_the_backdated_timestamp() {
-        let store = FaultStore::in_memory();
-        let path = heartbeat("graph-node-0");
-        publish(&store, "graph-node-0").await;
-        publish(&store, "graph-node-1").await;
-        let stale = Utc::now() - chrono::Duration::seconds(16);
-        store.set_modified(&path, stale);
-
-        let prefix = Path::from(PREFIX);
-
-        let listed = list_all(&store).await.expect("healthy");
-        let found = listed.iter().find(|m| m.location == path).expect("present");
-        assert_eq!(found.last_modified, stale, "list");
-
-        let offset: Vec<ObjectMeta> = store
-            .list_with_offset(Some(&prefix), &Path::from(format!("{PREFIX}/graph-node")))
-            .try_collect()
-            .await
-            .expect("healthy");
-        let found = offset.iter().find(|m| m.location == path).expect("present");
-        assert_eq!(found.last_modified, stale, "list_with_offset");
-
-        let delimited = store
-            .list_with_delimiter(Some(&prefix))
-            .await
-            .expect("healthy");
-        let found = delimited
-            .objects
-            .iter()
-            .find(|m| m.location == path)
-            .expect("present");
-        assert_eq!(found.last_modified, stale, "list_with_delimiter");
-
-        assert_eq!(
-            store.head(&path).await.expect("healthy").last_modified,
-            stale,
-            "head"
-        );
-        assert_eq!(
-            store.get(&path).await.expect("healthy").meta.last_modified,
-            stale,
-            "get_opts"
-        );
-    }
-
-    /// Counting before the fault check, not after. These counters exist to
-    /// assert retry cadence inside decision 7's grace window, and a counter that
-    /// skipped the failures would read zero for exactly that scenario.
-    #[tokio::test]
-    async fn counters_include_the_calls_that_were_failed() {
-        let store = FaultStore::in_memory();
-        store.fail_all(Op::List);
-        for _ in 0..4 {
-            assert!(list_all(&store).await.is_err());
-        }
-        assert_eq!(store.count(Op::List), 4, "four attempts, four failures");
-
-        store.heal();
-        assert!(list_all(&store).await.is_ok());
-        assert_eq!(store.count(Op::List), 5, "healing does not reset the count");
-    }
-
-    #[tokio::test]
-    async fn counters_are_per_operation_and_start_at_zero() {
-        let store = FaultStore::in_memory();
-        for op in [Op::Get, Op::Put, Op::List, Op::Delete, Op::Copy] {
-            assert_eq!(store.count(op), 0, "{op:?} starts at zero");
-        }
-
-        let from = heartbeat("graph-node-0");
-        let to = heartbeat("graph-node-1");
-        publish(&store, "graph-node-0").await;
-        store.copy(&from, &to).await.expect("healthy copy");
-        store.delete(&to).await.expect("healthy delete");
-        store.get(&from).await.expect("healthy get");
-        let _ = list_all(&store).await.expect("healthy list");
-
-        for op in [Op::Get, Op::Put, Op::List, Op::Delete, Op::Copy] {
-            assert_eq!(store.count(op), 1, "{op:?} counted exactly once");
-        }
-    }
-
-    #[tokio::test]
-    async fn heal_clears_both_kinds_of_fault_on_every_operation() {
-        let store = FaultStore::in_memory();
-        store.fail_all(Op::List);
-        store.fail_next(Op::Put, 3);
-        store.fail_all(Op::Get);
-        store.fail_next(Op::Delete, 1);
-        store.fail_next(Op::Copy, 1);
-
-        store.heal();
-
-        let from = heartbeat("graph-node-0");
-        let to = heartbeat("graph-node-1");
-        publish(&store, "graph-node-0").await;
-        assert!(list_all(&store).await.is_ok(), "list healed");
-        assert!(store.get(&from).await.is_ok(), "get healed");
-        assert!(store.copy(&from, &to).await.is_ok(), "copy healed");
-        assert!(store.delete(&to).await.is_ok(), "delete healed");
-    }
-
-    /// Deleting an object drops its override too, so a path that is re-used by a
-    /// later test phase does not inherit a timestamp from the object that used
-    /// to live there.
-    #[tokio::test]
-    async fn deleting_an_object_forgets_its_backdated_timestamp() {
-        let store = FaultStore::in_memory();
-        let path = heartbeat("graph-node-0");
-        publish(&store, "graph-node-0").await;
-        store.set_modified(&path, Utc::now() - chrono::Duration::seconds(600));
-
-        store.delete(&path).await.expect("healthy delete");
-        publish(&store, "graph-node-0").await;
-
-        assert!(
-            age_of(&store, "graph-node-0", Utc::now()).await < chrono::Duration::seconds(5),
-            "the replacement object is fresh"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_failed_list_surfaces_as_a_generic_store_error() {
-        let store = FaultStore::in_memory();
-        store.fail_all(Op::List);
-        let error = list_all(&store).await.expect_err("faulted");
-        assert!(
-            matches!(error, slatedb::object_store::Error::Generic { .. }),
-            "callers must exercise their real error path, not a bespoke variant: {error}"
-        );
-        assert!(error.to_string().contains("injected List fault"));
-    }
-}

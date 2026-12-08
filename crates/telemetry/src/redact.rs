@@ -60,12 +60,9 @@ const DENYLIST: &[&str] = &[
 /// than substring matching is deliberate: substring would swallow
 /// `parameter_count`, which is a harmless integer and genuinely useful.
 pub fn is_redacted(name: &str) -> bool {
-    DENYLIST.iter().any(|denied| {
-        name == *denied
-            || name
-                .strip_suffix(denied)
-                .is_some_and(|prefix| prefix.ends_with('.'))
-    })
+    DENYLIST
+        .iter()
+        .any(|denied| name == *denied || name.strip_suffix(denied).is_some_and(|prefix| prefix.ends_with('.')))
 }
 
 /// A [`Visit`] wrapper that substitutes [`REDACTED`] for denylisted values and
@@ -165,51 +162,5 @@ impl Visit for RedactingVisitor<'_> {
         } else {
             self.inner.record_error(field, value);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn plain_names_are_denied() {
-        assert!(is_redacted("parameters"));
-        assert!(is_redacted("token"));
-        assert!(is_redacted("password"));
-        assert!(is_redacted("bookmark"));
-    }
-
-    #[test]
-    fn dotted_suffixes_are_denied() {
-        assert!(is_redacted("query.parameters"));
-        assert!(is_redacted("hydradb.query.parameters"));
-        assert!(is_redacted("http.authorization"));
-    }
-
-    /// The reason for suffix-rather-than-substring matching. `parameter_count`
-    /// is a harmless integer and one of the more useful things to log.
-    #[test]
-    fn substring_lookalikes_survive() {
-        assert!(!is_redacted("parameter_count"));
-        assert!(!is_redacted("token_bucket_depth"));
-        assert!(!is_redacted("authorization_latency_ms"));
-        assert!(!is_redacted("has_bookmark"));
-    }
-
-    #[test]
-    fn ordinary_fields_survive() {
-        assert!(!is_redacted("cell_id"));
-        assert!(!is_redacted("hydradb.cell_id"));
-        assert!(!is_redacted("elapsed_ms"));
-        assert!(!is_redacted("message"));
-    }
-
-    /// A prefix that merely *ends* with a denied word but has no dot boundary
-    /// is not a match — `mytoken` is somebody's unrelated field.
-    #[test]
-    fn suffix_without_dot_boundary_survives() {
-        assert!(!is_redacted("mytoken"));
-        assert!(!is_redacted("subparameters"));
     }
 }

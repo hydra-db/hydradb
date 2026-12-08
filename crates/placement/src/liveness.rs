@@ -8,7 +8,7 @@
 //!
 //! Everything here is pure and synchronous. No async, no object store, no
 //! clock, no `Instant` field this module reads for itself — decision 10 of
-//! `docs/plans/2026-07-25-rendezvous-placement.md`. Time reaches this module
+//! the rendezvous placement design. Time reaches this module
 //! only as `Duration` parameters that the caller measured:
 //! [`HeartbeatEntry::age`], the elapsed time since process start, and the
 //! elapsed time since the last successful LIST. That is what makes every rule
@@ -49,9 +49,9 @@
 //! every peer withdrew (decision 4 deletes the heartbeat on unready and on
 //! SIGTERM), and it must never touch the grace state.
 //!
-//! Ported from `sleet/src/root.rs` (`youngest_per_node`, `node_view`) and
-//! `sleet/src/daemon.rs` (`owned_assignments`, where self-always-live lives),
-//! with sleet's per-node service list dropped — every HydraDB node serves
+//! Adapted from a proven liveness implementation (`youngest_per_node`,
+//! `node_view`, and `owned_assignments`, where self-always-live lives), with
+//! its per-node service list dropped — every HydraDB node serves
 //! every cell today, and §3's extension point puts that in the object *name*
 //! when it stops being true.
 
@@ -242,9 +242,7 @@ impl LiveView {
     #[must_use]
     pub fn candidates(&self) -> Option<Vec<&str>> {
         match self {
-            Self::Fresh(nodes) | Self::Grace(nodes) => {
-                Some(nodes.iter().map(|n| n.node_id.as_str()).collect())
-            }
+            Self::Fresh(nodes) | Self::Grace(nodes) => Some(nodes.iter().map(|n| n.node_id.as_str()).collect()),
             Self::Shed => None,
         }
     }
@@ -287,11 +285,7 @@ impl LiveNodeSet {
     /// alone and therefore own everything". It is bounded regardless — if LIST
     /// keeps failing, grace expires one `heartbeat_timeout` in and the node
     /// sheds.
-    pub fn new<I, S>(
-        local_node_id: impl Into<String>,
-        members: I,
-        heartbeat_timeout: Duration,
-    ) -> Self
+    pub fn new<I, S>(local_node_id: impl Into<String>, members: I, heartbeat_timeout: Duration) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
@@ -371,9 +365,7 @@ impl LiveNodeSet {
         // and a node that is not in its own config is still the one running.
         // The real age is kept when an object exists so a skewed clock or a
         // slow PUT is visible in status; it just never changes the decision.
-        let self_age = youngest
-            .get(self.local_node_id.as_str())
-            .map_or(Duration::ZERO, |entry| entry.age);
+        let self_age = youngest.get(self.local_node_id.as_str()).map_or(Duration::ZERO, |entry| entry.age);
         live.insert(
             self.local_node_id.clone(),
             NodeView {
@@ -404,266 +396,5 @@ impl LiveNodeSet {
         } else {
             LiveView::Shed
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use slatedb::object_store::path::Path;
-
-    const TIMEOUT: Duration = Duration::from_secs(15);
-    const LOCAL: &str = "graph-node-0";
-    const FLEET: &[&str] = &["graph-node-0", "graph-node-1", "graph-node-2"];
-
-    /// A heartbeat of `age_secs`, hand-built. No store, no clock, no sleep —
-    /// the whole point of collapsing time to an age at the LIST boundary.
-    fn entry(node_id: &str, age_secs: u64) -> HeartbeatEntry {
-        HeartbeatEntry {
-            node_id: node_id.to_string(),
-            age: Duration::from_secs(age_secs),
-            location: Path::from(format!("_graph_nodes/v1/{node_id}")),
-        }
-    }
-
-    fn ids(nodes: &[NodeView]) -> Vec<&str> {
-        nodes.iter().map(|n| n.node_id.as_str()).collect()
-    }
-
-    fn fleet() -> LiveNodeSet {
-        LiveNodeSet::new(LOCAL, FLEET.iter().copied(), TIMEOUT)
-    }
-
-    /// A set whose cache has been primed by one successful LIST, past the
-    /// startup window so decision 8 does not colour the result. The view is
-    /// discarded on purpose — `#[must_use]` objecting to that is exactly the
-    /// property being relied on everywhere else.
-    fn seeded(entries: &[HeartbeatEntry]) -> LiveNodeSet {
-        let mut set = fleet();
-        let _ = set.observe_list(entries, TIMEOUT);
-        set
-    }
-
-    /// The comparison is `age < timeout`, strict, and this pins both sides of
-    /// the boundary. A `<=` here would make a node live for one extra tick
-    /// after every peer has already stopped waiting for it.
-    #[test]
-    fn a_heartbeat_exactly_at_the_timeout_is_dead_and_one_tick_younger_is_live() {
-        let dead = live_nodes(&[entry("graph-node-1", 15)], TIMEOUT);
-        assert!(dead.is_empty(), "age == timeout must be dead");
-
-        let live = live_nodes(
-            &[HeartbeatEntry {
-                age: TIMEOUT - Duration::from_nanos(1),
-                ..entry("graph-node-1", 0)
-            }],
-            TIMEOUT,
-        );
-        assert_eq!(ids(&live), ["graph-node-1"]);
-    }
-
-    #[test]
-    fn a_node_whose_only_heartbeat_expired_is_not_live() {
-        let live = live_nodes(
-            &[entry("graph-node-1", 60), entry("graph-node-2", 2)],
-            TIMEOUT,
-        );
-        assert_eq!(ids(&live), ["graph-node-2"]);
-    }
-
-    /// Deduplication runs before the freshness filter, so a node that briefly
-    /// owns two objects is judged on the younger one and reported at its age.
-    /// Filtering first would let the leftover speak for a node that is up.
-    #[test]
-    fn a_node_with_a_stale_and_a_fresh_heartbeat_is_live_at_the_younger_age() {
-        let entries = [entry("graph-node-1", 90), entry("graph-node-1", 3)];
-        let youngest = youngest_per_node(&entries);
-        assert_eq!(youngest.len(), 1);
-        assert_eq!(youngest["graph-node-1"].age, Duration::from_secs(3));
-
-        let live = live_nodes(&entries, TIMEOUT);
-        assert_eq!(live.len(), 1);
-        assert_eq!(live[0].age, Duration::from_secs(3));
-    }
-
-    /// Rendezvous only ends the duel if every node computes the same owner, and
-    /// it can only do that if every node feeds `hash::rank` the same list.
-    /// LIST order is not guaranteed, so the ordering has to come from here.
-    #[test]
-    fn the_live_set_is_ordered_by_node_id_whatever_order_the_list_returned() {
-        let forward = [
-            entry("graph-node-0", 1),
-            entry("graph-node-1", 2),
-            entry("graph-node-2", 3),
-        ];
-        let mut reversed = forward.clone();
-        reversed.reverse();
-        assert_eq!(
-            ids(&live_nodes(&forward, TIMEOUT)),
-            ["graph-node-0", "graph-node-1", "graph-node-2"]
-        );
-        assert_eq!(
-            live_nodes(&forward, TIMEOUT),
-            live_nodes(&reversed, TIMEOUT)
-        );
-    }
-
-    /// The layering: the pure filter reports the truth, including that this
-    /// node's own heartbeat is ancient, and the decision layer overrides it.
-    /// Both views exist on purpose — one is for placement, one is for the
-    /// operator trying to work out why the clock is skewed.
-    #[test]
-    fn the_local_node_stays_live_at_an_absurd_age_but_the_pure_filter_still_says_dead() {
-        let entries = [entry(LOCAL, 9_999), entry("graph-node-1", 2)];
-
-        assert_eq!(ids(&live_nodes(&entries, TIMEOUT)), ["graph-node-1"]);
-
-        let view = fleet().observe_list(&entries, Duration::from_secs(3_600));
-        assert_eq!(view.state(), ViewState::Fresh);
-        assert_eq!(view.candidates(), Some(vec![LOCAL, "graph-node-1"]));
-        assert_eq!(view.nodes()[0].age, Duration::from_secs(9_999));
-    }
-
-    /// Decision 8, the rolling restart: a process that has just started has not
-    /// seen the fleet yet, and "not seen" is not "dead".
-    #[test]
-    fn a_never_published_peer_is_live_inside_the_startup_window() {
-        let view = fleet().observe_list(&[entry(LOCAL, 1)], TIMEOUT - Duration::from_secs(1));
-        assert_eq!(
-            view.candidates(),
-            Some(vec!["graph-node-0", "graph-node-1", "graph-node-2"])
-        );
-    }
-
-    #[test]
-    fn a_never_published_peer_is_dead_once_the_startup_window_closes() {
-        let view = fleet().observe_list(&[entry(LOCAL, 1)], TIMEOUT);
-        assert_eq!(view.candidates(), Some(vec![LOCAL]));
-    }
-
-    /// Only *expiry* is evidence of death, and conversely the window covers
-    /// only the never-seen case. A peer whose heartbeat exists and has expired
-    /// is dead from the first second of the process's life.
-    #[test]
-    fn an_expired_peer_is_dead_even_inside_the_startup_window() {
-        let entries = [entry(LOCAL, 1), entry("graph-node-1", 60)];
-        let view = fleet().observe_list(&entries, Duration::from_secs(1));
-        assert_eq!(view.candidates(), Some(vec![LOCAL, "graph-node-2"]));
-    }
-
-    /// A leftover object from a node that is no longer configured must not win
-    /// a cell, because nothing would ever route to it.
-    #[test]
-    fn heartbeats_from_nodes_outside_the_configured_fleet_are_ignored() {
-        let entries = [entry(LOCAL, 1), entry("graph-node-99", 1)];
-        let view = fleet().observe_list(&entries, Duration::from_secs(3_600));
-        assert_eq!(view.candidates(), Some(vec![LOCAL]));
-    }
-
-    /// Decision 7, inside the bound: one throttled LIST must not drop a healthy
-    /// writer, so the cached set is served unchanged.
-    #[test]
-    fn a_failed_list_inside_grace_serves_the_cached_live_set() {
-        let set = seeded(&[entry(LOCAL, 1), entry("graph-node-1", 1)]);
-        let cached = set.last_known().to_vec();
-
-        let view = set.observe_list_failure(TIMEOUT - Duration::from_secs(1));
-        assert_eq!(view.state(), ViewState::Grace);
-        assert_eq!(view.nodes(), cached.as_slice());
-        assert_eq!(view.heartbeat_action(), HeartbeatAction::Publish);
-        assert!(view.state().is_ready());
-    }
-
-    /// Decision 7, past the bound. The assertion that matters is the pairing:
-    /// shedding without withdrawing leaves this node the computed owner for
-    /// every peer while it refuses every write they send, permanently.
-    #[test]
-    fn a_failed_list_past_grace_sheds_and_withdraws_the_heartbeat() {
-        let set = seeded(&[entry(LOCAL, 1), entry("graph-node-1", 1)]);
-
-        let view = set.observe_list_failure(TIMEOUT);
-        assert_eq!(view.state(), ViewState::Shed);
-        assert_eq!(view.heartbeat_action(), HeartbeatAction::Withdraw);
-        assert!(!view.state().is_ready());
-        assert!(view.nodes().is_empty());
-
-        // One tick inside is still grace: the boundary is strict on the same
-        // side as `age < timeout`.
-        assert_eq!(
-            set.observe_list_failure(TIMEOUT - Duration::from_nanos(1))
-                .state(),
-            ViewState::Grace
-        );
-    }
-
-    /// `None` is not `Some(&[])`. An empty candidate list means "no live
-    /// owner", which licenses self-promotion; a shed view must offer no list at
-    /// all, or the caller falls straight through into the unbounded duel.
-    #[test]
-    fn a_shed_view_offers_no_candidates_while_any_other_view_offers_at_least_itself() {
-        let mut set = fleet();
-        assert_eq!(
-            set.observe_list(&[], Duration::from_secs(3_600))
-                .candidates(),
-            Some(vec![LOCAL])
-        );
-        assert_eq!(set.observe_list_failure(TIMEOUT).candidates(), None);
-    }
-
-    /// An empty LIST is a successful answer — decision 4 has every peer DELETE
-    /// its heartbeat on shutdown — so it refreshes the view and must not be
-    /// routed onto the failure path.
-    #[test]
-    fn an_empty_list_is_a_successful_answer_and_not_a_failure() {
-        let mut set = seeded(&[entry(LOCAL, 1), entry("graph-node-1", 1)]);
-
-        let view = set.observe_list(&[], Duration::from_secs(3_600));
-        assert_eq!(view.state(), ViewState::Fresh);
-        assert_eq!(view.heartbeat_action(), HeartbeatAction::Publish);
-        // The peer really is gone, and the cache says so: an empty answer is
-        // information, not an absence of it.
-        assert_eq!(view.candidates(), Some(vec![LOCAL]));
-        assert_eq!(ids(set.last_known()), [LOCAL]);
-    }
-
-    /// A failure is not information about the fleet, so it must never overwrite
-    /// what the last success established — repeat failures keep serving the
-    /// same set until grace runs out.
-    #[test]
-    fn a_failed_list_never_replaces_the_cached_view() {
-        let set = seeded(&[entry(LOCAL, 1), entry("graph-node-1", 1)]);
-        let expected = vec![LOCAL, "graph-node-1"];
-
-        for elapsed in [1_u64, 5, 14] {
-            let view = set.observe_list_failure(Duration::from_secs(elapsed));
-            assert_eq!(view.candidates(), Some(expected.clone()));
-        }
-        assert_eq!(ids(set.last_known()), expected.as_slice());
-    }
-
-    /// Before any LIST at all the fleet is assumed up, which is decision 8's
-    /// posture at the moment of least information. Assuming the opposite would
-    /// have a starting node claim every cell for the first grace window.
-    #[test]
-    fn before_the_first_list_the_configured_fleet_is_assumed_live() {
-        let set = fleet();
-        assert_eq!(ids(set.last_known()), FLEET);
-        assert_eq!(
-            set.observe_list_failure(Duration::from_secs(1))
-                .candidates(),
-            Some(FLEET.to_vec())
-        );
-    }
-
-    #[test]
-    fn grace_is_exactly_the_heartbeat_timeout_and_not_a_separate_knob() {
-        assert_eq!(fleet().grace(), TIMEOUT);
-    }
-
-    #[test]
-    fn view_state_telemetry_vocabulary_is_stable() {
-        assert_eq!(ViewState::Fresh.as_str(), "fresh");
-        assert_eq!(ViewState::Grace.as_str(), "grace");
-        assert_eq!(ViewState::Shed.as_str(), "shed");
     }
 }

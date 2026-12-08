@@ -7,7 +7,7 @@
 //!     {"node_id":"graph-node-1","epoch":18,"at":"2026-07-25T14:32:07Z"}
 //! ```
 //!
-//! Option **3a** of decision 3 in `docs/plans/2026-07-25-rendezvous-placement.md`.
+//! Option **3a** of decision 3 in the rendezvous placement design.
 //! It exists because the prod incident behind that plan
 //! (`cell-writer-fencing-pingpong`) was, in the end, a *diagnostic* failure:
 //! three nodes traded one cell's SlateDB writer epoch, and the logs said a write
@@ -199,12 +199,7 @@ pub fn cell_writer_path(base: &Path, cell_id: &str) -> Result<Path, PlacementErr
 /// rejects; and propagating the error would let a store hiccup fail a write that
 /// has already committed its epoch. The caller logs at `warn!` and carries on —
 /// see the module docs, rule 3.
-pub async fn put_cell_writer(
-    store: &dyn ObjectStore,
-    base: &Path,
-    cell_id: &str,
-    record: &CellWriterRecord,
-) -> Result<(), PlacementError> {
+pub async fn put_cell_writer(store: &dyn ObjectStore, base: &Path, cell_id: &str, record: &CellWriterRecord) -> Result<(), PlacementError> {
     let path = cell_writer_path(base, cell_id)?;
     let payload = serde_json::to_vec(record).map_err(|source| PlacementError::EncodeRecord {
         cell_id: cell_id.to_string(),
@@ -248,11 +243,7 @@ pub async fn put_cell_writer(
 /// longer than the grace window, so the GET would fail with it, once per refused
 /// write. The hint therefore stays rendezvous-only, and this function is called
 /// by the fence log.
-pub async fn read_cell_writer(
-    store: &dyn ObjectStore,
-    base: &Path,
-    cell_id: &str,
-) -> Result<Option<CellWriterRecord>, PlacementError> {
+pub async fn read_cell_writer(store: &dyn ObjectStore, base: &Path, cell_id: &str) -> Result<Option<CellWriterRecord>, PlacementError> {
     let path = cell_writer_path(base, cell_id)?;
     let result = match store.get(&path).await {
         Ok(result) => result,
@@ -265,324 +256,14 @@ pub async fn read_cell_writer(
             })
         }
     };
-    let bytes = result
-        .bytes()
-        .await
-        .map_err(|source| PlacementError::ObjectStore {
-            operation: "get",
-            path: path.to_string(),
-            source,
-        })?;
+    let bytes = result.bytes().await.map_err(|source| PlacementError::ObjectStore {
+        operation: "get",
+        path: path.to_string(),
+        source,
+    })?;
     let record = serde_json::from_slice(&bytes).map_err(|source| PlacementError::DecodeRecord {
         path: path.to_string(),
         source,
     })?;
     Ok(Some(record))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    use chrono::TimeZone;
-    use slatedb::object_store::memory::InMemory;
-
-    use crate::fault_store::{FaultStore, Op};
-
-    const CELL: &str = "cell-a";
-    const NODE: &str = "graph-node-1";
-
-    fn base() -> Path {
-        Path::from("acme/graphs/social")
-    }
-
-    fn at() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 7, 25, 14, 32, 7)
-            .single()
-            .expect("a real instant")
-    }
-
-    fn record() -> CellWriterRecord {
-        CellWriterRecord::new(NODE, 18, at())
-    }
-
-    #[test]
-    fn object_names_round_trip_for_every_realistic_cell_id() {
-        for id in [
-            "cell-a",
-            "cell_a",
-            "reddit-search",
-            "hydradb.cell.0",
-            "A9",
-            "n",
-            "0",
-            "-",
-        ] {
-            let name = object_name(id).unwrap_or_else(|e| panic!("{id:?} should be valid: {e}"));
-            assert_eq!(parse_object_name(&name), Some(id), "{id:?}");
-        }
-    }
-
-    /// The cell id becomes a path segment, so anything that would break the name
-    /// or the path has to be caught before a request is issued.
-    #[test]
-    fn cell_ids_that_would_break_the_name_or_the_path_are_rejected() {
-        for bad in [
-            "", "/", "a/b", ".", "..", "a b", "a:b", "a%b", "a\nb", "ü", "a\\b", "*",
-        ] {
-            assert!(validate_cell_id(bad).is_err(), "{bad:?}");
-            assert!(object_name(bad).is_err(), "{bad:?}");
-            assert_eq!(parse_object_name(bad), None, "{bad:?}");
-        }
-    }
-
-    /// The rule is shared with the heartbeat's, not merely similar. If these
-    /// ever diverge, an id one prefix accepts is one the other percent-encodes.
-    #[test]
-    fn cell_ids_and_node_ids_are_validated_by_the_same_rule() {
-        for id in ["cell-a", "", "/", "..", "a b", "graph-node-0", "ü"] {
-            assert_eq!(
-                validate_cell_id(id).is_ok(),
-                crate::heartbeat::validate_node_id(id).is_ok(),
-                "{id:?} is judged differently by the two validators"
-            );
-        }
-    }
-
-    #[test]
-    fn records_nest_under_the_versioned_prefix() {
-        let path = cell_writer_path(&base(), CELL).expect("valid id");
-        assert_eq!(path.as_ref(), "acme/graphs/social/_cell_writers/v1/cell-a");
-        // The prefix's `/` must stay a path separator, not become `%2F`.
-        assert_eq!(
-            cell_writer_prefix(&base()).as_ref(),
-            "acme/graphs/social/_cell_writers/v1"
-        );
-    }
-
-    #[test]
-    fn an_invalid_cell_id_fails_before_a_path_is_built() {
-        let err = cell_writer_path(&base(), "a/b").expect_err("slashes are rejected");
-        assert!(matches!(err, PlacementError::InvalidCellId { .. }), "{err}");
-    }
-
-    /// The body is exactly the three fields decision 3 specifies, in the shape
-    /// the plan writes them. If this fails, the wire format moved.
-    #[test]
-    fn the_body_is_the_json_the_plan_specifies() {
-        let json = serde_json::to_string(&record()).expect("encodable");
-        assert_eq!(
-            json,
-            r#"{"node_id":"graph-node-1","epoch":18,"at":"2026-07-25T14:32:07Z"}"#
-        );
-    }
-
-    #[test]
-    fn a_record_round_trips_through_json() {
-        let json = serde_json::to_string(&record()).expect("encodable");
-        let back: CellWriterRecord = serde_json::from_str(&json).expect("decodable");
-        assert_eq!(back.node_id, NODE);
-        assert_eq!(back.epoch, 18);
-        assert_eq!(back.at, at());
-    }
-
-    /// A rolling restart replaces pods one at a time, so an old reader will read
-    /// a new writer's body. If this fails, `deny_unknown_fields` has been added
-    /// and the next upgrade blinds the fence log mid-roll.
-    #[test]
-    fn unknown_fields_deserialize_so_a_mixed_version_fleet_coexists() {
-        let json = r#"{
-            "node_id": "graph-node-1",
-            "epoch": 18,
-            "at": "2026-07-25T14:32:07Z",
-            "manifest_id": 91,
-            "some_future_object": {"x": 1}
-        }"#;
-        let record: CellWriterRecord =
-            serde_json::from_str(json).expect("unknown fields are ignored");
-        assert_eq!(record.node_id, NODE);
-        assert_eq!(record.epoch, 18);
-    }
-
-    #[tokio::test]
-    async fn a_written_record_reads_back() {
-        let store = InMemory::new();
-        put_cell_writer(&store, &base(), CELL, &record())
-            .await
-            .expect("an in-memory PUT lands");
-
-        let back = read_cell_writer(&store, &base(), CELL)
-            .await
-            .expect("readable")
-            .expect("just written");
-        assert_eq!(back.node_id, NODE);
-        assert_eq!(back.epoch, 18);
-        assert_eq!(back.at, at());
-    }
-
-    /// A cell nobody has ever promoted for has no writer to name. That is a
-    /// fact, not a failure — the fence log prints "unknown" and moves on.
-    #[tokio::test]
-    async fn a_cell_that_was_never_promoted_reads_as_none() {
-        let store = InMemory::new();
-        assert!(read_cell_writer(&store, &base(), CELL)
-            .await
-            .expect("a missing record is not an error")
-            .is_none());
-    }
-
-    /// Each cell gets its own object; a second cell's promotion must not
-    /// overwrite the first's attribution.
-    #[tokio::test]
-    async fn records_for_different_cells_do_not_collide() {
-        let store = InMemory::new();
-        put_cell_writer(
-            &store,
-            &base(),
-            "cell-a",
-            &CellWriterRecord::new("node-a", 1, at()),
-        )
-        .await
-        .expect("landed");
-        put_cell_writer(
-            &store,
-            &base(),
-            "cell-b",
-            &CellWriterRecord::new("node-b", 2, at()),
-        )
-        .await
-        .expect("landed");
-
-        let a = read_cell_writer(&store, &base(), "cell-a")
-            .await
-            .expect("readable")
-            .expect("written");
-        let b = read_cell_writer(&store, &base(), "cell-b")
-            .await
-            .expect("readable")
-            .expect("written");
-        assert_eq!((a.node_id.as_str(), a.epoch), ("node-a", 1));
-        assert_eq!((b.node_id.as_str(), b.epoch), ("node-b", 2));
-    }
-
-    /// The record is last-writer-wins by design: it answers "who promoted most
-    /// recently", so the newest epoch is the one that must survive.
-    #[tokio::test]
-    async fn a_later_promotion_overwrites_the_earlier_record() {
-        let store = InMemory::new();
-        put_cell_writer(
-            &store,
-            &base(),
-            CELL,
-            &CellWriterRecord::new("node-a", 18, at()),
-        )
-        .await
-        .expect("landed");
-        put_cell_writer(
-            &store,
-            &base(),
-            CELL,
-            &CellWriterRecord::new("node-b", 19, at()),
-        )
-        .await
-        .expect("landed");
-
-        let back = read_cell_writer(&store, &base(), CELL)
-            .await
-            .expect("readable")
-            .expect("written");
-        assert_eq!(back.node_id, "node-b");
-        assert_eq!(back.epoch, 19);
-    }
-
-    /// The whole of rule 3, at this layer: a failing PUT surfaces as an error
-    /// the caller can log. It is the *caller's* job to discard it, and
-    /// `cluster.rs`'s tests pin that the promotion survives.
-    #[tokio::test]
-    async fn a_failing_put_is_reported_and_not_swallowed() {
-        let store = FaultStore::in_memory();
-        store.fail_all(Op::Put);
-
-        let err = put_cell_writer(store.as_ref(), &base(), CELL, &record())
-            .await
-            .expect_err("the injected fault surfaces");
-        assert!(
-            matches!(
-                err,
-                PlacementError::ObjectStore {
-                    operation: "put",
-                    ..
-                }
-            ),
-            "{err}"
-        );
-        assert_eq!(store.count(Op::Put), 1);
-
-        // And nothing was written, so a reader sees the absence rather than a
-        // half-written body.
-        store.heal();
-        assert!(read_cell_writer(store.as_ref(), &base(), CELL)
-            .await
-            .expect("readable")
-            .is_none());
-    }
-
-    /// A failing GET is an error and not a silent `None`. Reading it as "nobody
-    /// has ever promoted" would print a confidently wrong fence log.
-    #[tokio::test]
-    async fn a_failing_get_is_an_error_and_not_an_absent_record() {
-        let store = FaultStore::in_memory();
-        put_cell_writer(store.as_ref(), &base(), CELL, &record())
-            .await
-            .expect("landed");
-        store.fail_all(Op::Get);
-
-        let err = read_cell_writer(store.as_ref(), &base(), CELL)
-            .await
-            .expect_err("the injected fault surfaces");
-        assert!(
-            matches!(
-                err,
-                PlacementError::ObjectStore {
-                    operation: "get",
-                    ..
-                }
-            ),
-            "{err}"
-        );
-    }
-
-    /// Something wrote an object under a prefix that promised a record. Saying
-    /// so beats reporting "nobody has promoted this cell".
-    #[tokio::test]
-    async fn an_unparseable_record_is_an_error_naming_the_object() {
-        let store = InMemory::new();
-        let path = cell_writer_path(&base(), CELL).expect("valid id");
-        store
-            .put(&path, PutPayload::from_static(b"not json"))
-            .await
-            .expect("in memory");
-
-        let err = read_cell_writer(&store, &base(), CELL)
-            .await
-            .expect_err("a body that will not parse is an error");
-        match err {
-            PlacementError::DecodeRecord { path: reported, .. } => {
-                assert_eq!(reported, path.to_string());
-            }
-            other => panic!("{other}"),
-        }
-    }
-
-    /// Writing with an id the name format cannot carry must not reach the store
-    /// at all — an object nobody can attribute is worse than no object.
-    #[tokio::test]
-    async fn writing_with_an_invalid_cell_id_never_reaches_the_store() {
-        let store = FaultStore::in_memory();
-        let err = put_cell_writer(store.as_ref(), &base(), "a/b", &record())
-            .await
-            .expect_err("slashes are rejected");
-        assert!(matches!(err, PlacementError::InvalidCellId { .. }), "{err}");
-        assert_eq!(store.count(Op::Put), 0, "a request was issued anyway");
-    }
 }

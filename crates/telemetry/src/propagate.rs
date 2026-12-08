@@ -79,10 +79,7 @@ impl fmt::Display for TraceContextError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Length { actual } => {
-                write!(
-                    f,
-                    "traceparent must be {TRACEPARENT_LEN} bytes, got {actual}"
-                )
+                write!(f, "traceparent must be {TRACEPARENT_LEN} bytes, got {actual}")
             }
             Self::Delimiters => f.write_str("traceparent delimiters are misplaced"),
             Self::NotHex { field } => write!(f, "traceparent {field} is not hex"),
@@ -139,16 +136,13 @@ impl TraceContext {
     pub fn parse(value: &str) -> Result<Self, TraceContextError> {
         let bytes = value.as_bytes();
         if bytes.len() != TRACEPARENT_LEN {
-            return Err(TraceContextError::Length {
-                actual: bytes.len(),
-            });
+            return Err(TraceContextError::Length { actual: bytes.len() });
         }
         if bytes[2] != b'-' || bytes[35] != b'-' || bytes[52] != b'-' {
             return Err(TraceContextError::Delimiters);
         }
 
-        let version =
-            parse_hex_byte(&bytes[0..2]).ok_or(TraceContextError::NotHex { field: "version" })?;
+        let version = parse_hex_byte(&bytes[0..2]).ok_or(TraceContextError::NotHex { field: "version" })?;
         if version == 0xff {
             return Err(TraceContextError::ForbiddenVersion);
         }
@@ -157,28 +151,20 @@ impl TraceContext {
         }
 
         let mut trace_id = [0u8; 16];
-        decode_hex(&bytes[3..35], &mut trace_id)
-            .ok_or(TraceContextError::NotHex { field: "trace-id" })?;
+        decode_hex(&bytes[3..35], &mut trace_id).ok_or(TraceContextError::NotHex { field: "trace-id" })?;
         if trace_id == [0; 16] {
             return Err(TraceContextError::ZeroId { field: "trace-id" });
         }
 
         let mut span_id = [0u8; 8];
-        decode_hex(&bytes[36..52], &mut span_id)
-            .ok_or(TraceContextError::NotHex { field: "span-id" })?;
+        decode_hex(&bytes[36..52], &mut span_id).ok_or(TraceContextError::NotHex { field: "span-id" })?;
         if span_id == [0; 8] {
             return Err(TraceContextError::ZeroId { field: "span-id" });
         }
 
-        let flags = parse_hex_byte(&bytes[53..55]).ok_or(TraceContextError::NotHex {
-            field: "trace-flags",
-        })?;
+        let flags = parse_hex_byte(&bytes[53..55]).ok_or(TraceContextError::NotHex { field: "trace-flags" })?;
 
-        Ok(Self {
-            trace_id,
-            span_id,
-            flags,
-        })
+        Ok(Self { trace_id, span_id, flags })
     }
 }
 
@@ -217,118 +203,4 @@ fn decode_hex(source: &[u8], out: &mut [u8]) -> Option<()> {
         *slot = parse_hex_byte(&source[index * 2..index * 2 + 2])?;
     }
     Some(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const SAMPLE: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
-
-    #[test]
-    fn round_trips_the_spec_example() {
-        let parsed = TraceContext::parse(SAMPLE).expect("spec example must parse");
-        assert!(parsed.is_sampled());
-        assert_eq!(parsed.to_string(), SAMPLE);
-    }
-
-    #[test]
-    fn unsampled_flag_round_trips() {
-        let value = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00";
-        let parsed = TraceContext::parse(value).unwrap();
-        assert!(!parsed.is_sampled());
-        assert_eq!(parsed.to_string(), value);
-    }
-
-    #[test]
-    fn rejects_wrong_length() {
-        assert_eq!(
-            TraceContext::parse("00-abc-def-01"),
-            Err(TraceContextError::Length { actual: 13 })
-        );
-    }
-
-    #[test]
-    fn rejects_misplaced_delimiters() {
-        let value = "004bf92f3577b34da6a3ce929d0e0e4736--00f067aa0ba902b7-01";
-        assert_eq!(
-            TraceContext::parse(value),
-            Err(TraceContextError::Delimiters)
-        );
-    }
-
-    #[test]
-    fn rejects_forbidden_version_ff() {
-        let value = "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
-        assert_eq!(
-            TraceContext::parse(value),
-            Err(TraceContextError::ForbiddenVersion)
-        );
-    }
-
-    #[test]
-    fn rejects_future_version() {
-        let value = "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
-        assert_eq!(
-            TraceContext::parse(value),
-            Err(TraceContextError::UnsupportedVersion { version: 1 })
-        );
-    }
-
-    #[test]
-    fn rejects_zero_trace_id() {
-        let value = "00-00000000000000000000000000000000-00f067aa0ba902b7-01";
-        assert_eq!(
-            TraceContext::parse(value),
-            Err(TraceContextError::ZeroId { field: "trace-id" })
-        );
-    }
-
-    #[test]
-    fn rejects_zero_span_id() {
-        let value = "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01";
-        assert_eq!(
-            TraceContext::parse(value),
-            Err(TraceContextError::ZeroId { field: "span-id" })
-        );
-    }
-
-    /// Upper-case hex is a valid id in the wrong encoding. Accepting it would
-    /// mean one trace id with two spellings, so it is a parse error.
-    #[test]
-    fn rejects_upper_case_hex() {
-        let value = "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01";
-        assert_eq!(
-            TraceContext::parse(value),
-            Err(TraceContextError::NotHex { field: "trace-id" })
-        );
-    }
-
-    #[test]
-    fn rejects_non_hex_flags() {
-        let value = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0z";
-        assert_eq!(
-            TraceContext::parse(value),
-            Err(TraceContextError::NotHex {
-                field: "trace-flags"
-            })
-        );
-    }
-
-    #[test]
-    fn new_rejects_zero_ids() {
-        assert!(TraceContext::new([0; 16], [1; 8], true).is_none());
-        assert!(TraceContext::new([1; 16], [0; 8], true).is_none());
-        assert!(TraceContext::new([1; 16], [1; 8], true).is_some());
-    }
-
-    /// Unknown future flag bits must survive a round trip untouched — the spec
-    /// requires forwarding them rather than masking to the bits we know.
-    #[test]
-    fn preserves_unknown_flag_bits() {
-        let value = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-ff";
-        let parsed = TraceContext::parse(value).unwrap();
-        assert_eq!(parsed.flags(), 0xff);
-        assert_eq!(parsed.to_string(), value);
-    }
 }

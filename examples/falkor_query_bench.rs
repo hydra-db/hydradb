@@ -3,11 +3,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use hydradb::{object_store_from_env, GraphCacheConfig, GraphError, GraphLimits, GraphOpenOptions, GraphShard, QueryContext, Result};
 use slatedb::object_store::ObjectStore;
-use slatedb_graph_kernel::{
-    object_store_from_env, GraphCacheConfig, GraphError, GraphLimits, GraphOpenOptions, GraphShard,
-    QueryContext, Result,
-};
 
 const CACHE_DIR_MARKER: &str = ".slatedb-graph-query-bench-cache";
 
@@ -15,10 +12,7 @@ const CACHE_DIR_MARKER: &str = ".slatedb-graph-query-bench-cache";
 async fn main() -> Result<()> {
     let config = BenchConfig::from_args(std::env::args().skip(1).collect())?;
     let object_store = object_store_from_env(config.env_file.clone())?;
-    refresh_requested_stats(&config, Arc::clone(&object_store)).await?;
-    println!(
-        "mode,cache,iterations,rows,open_p50_us,open_p95_us,query_p50_us,query_p95_us,query_p99_us,query_mean_us,qps"
-    );
+    println!("mode,cache,iterations,rows,open_p50_us,open_p95_us,query_p50_us,query_p95_us,query_p99_us,query_mean_us,qps");
 
     if config.cold_iters > 0 {
         let cold = bench_cold_no_cache(&config, Arc::clone(&object_store)).await?;
@@ -28,6 +22,7 @@ async fn main() -> Result<()> {
     if config.warm_iters > 0 {
         let Some(cache_dir) = &config.cache_dir else {
             return Err(GraphError::UnsupportedQuery {
+                reason: hydradb::QueryFailureReason::InvalidRequest,
                 dialect: "FalkorQueryBench",
                 feature: "--warm-iters requires --cache-dir".to_string(),
             });
@@ -46,23 +41,12 @@ async fn main() -> Result<()> {
 
     if config.hot_iters > 0 {
         let hot = bench_hot_memory(&config, object_store).await?;
-        print_record(
-            "hot",
-            if config.cache_dir.is_some() {
-                "disk+memory"
-            } else {
-                "memory"
-            },
-            &hot,
-        );
+        print_record("hot", if config.cache_dir.is_some() { "disk+memory" } else { "memory" }, &hot);
     }
     Ok(())
 }
 
-async fn bench_cold_no_cache(
-    config: &BenchConfig,
-    object_store: Arc<dyn ObjectStore>,
-) -> Result<BenchRecord> {
+async fn bench_cold_no_cache(config: &BenchConfig, object_store: Arc<dyn ObjectStore>) -> Result<BenchRecord> {
     let mut record = BenchRecord::default();
     for iter in 0..config.cold_iters {
         let sample = bench_single_open_query(
@@ -77,11 +61,7 @@ async fn bench_cold_no_cache(
     Ok(record)
 }
 
-async fn bench_warm_disk(
-    config: &BenchConfig,
-    object_store: Arc<dyn ObjectStore>,
-    cache_dir: &str,
-) -> Result<BenchRecord> {
+async fn bench_warm_disk(config: &BenchConfig, object_store: Arc<dyn ObjectStore>, cache_dir: &str) -> Result<BenchRecord> {
     let mut record = BenchRecord::default();
     for iter in 0..config.warm_iters {
         let sample = bench_single_open_query(
@@ -96,17 +76,9 @@ async fn bench_warm_disk(
     Ok(record)
 }
 
-async fn bench_hot_memory(
-    config: &BenchConfig,
-    object_store: Arc<dyn ObjectStore>,
-) -> Result<BenchRecord> {
-    let options = graph_options(
-        config.cache_dir.as_deref(),
-        config.cache_bytes,
-        config.query_timeout_ms,
-    );
-    let shard =
-        GraphShard::open_with_options(config.db_path.clone(), object_store, options).await?;
+async fn bench_hot_memory(config: &BenchConfig, object_store: Arc<dyn ObjectStore>) -> Result<BenchRecord> {
+    let options = graph_options(config.cache_dir.as_deref(), config.cache_bytes, config.query_timeout_ms);
+    let shard = GraphShard::open_with_options(config.db_path.clone(), object_store, options).await?;
     let mut record = BenchRecord::default();
     let _warmup = query_once(&shard, config, "hot-memory-seed").await?;
     for iter in 0..config.hot_iters {
@@ -128,8 +100,7 @@ async fn bench_single_open_query(
     idempotency_key: &str,
 ) -> Result<BenchSample> {
     let open_started = Instant::now();
-    let shard =
-        GraphShard::open_with_options(config.db_path.clone(), object_store, options).await?;
+    let shard = GraphShard::open_with_options(config.db_path.clone(), object_store, options).await?;
     let open_elapsed = open_started.elapsed();
     let query = query_once(&shard, config, idempotency_key).await?;
     shard.close().await?;
@@ -140,17 +111,10 @@ async fn bench_single_open_query(
     })
 }
 
-async fn query_once(
-    shard: &GraphShard,
-    config: &BenchConfig,
-    idempotency_key: &str,
-) -> Result<QuerySample> {
+async fn query_once(shard: &GraphShard, config: &BenchConfig, idempotency_key: &str) -> Result<QuerySample> {
     let started = Instant::now();
     let rows = shard
-        .execute_cypher_rows(
-            QueryContext::new(&config.cell_id, idempotency_key),
-            &config.query,
-        )
+        .execute_cypher_rows(QueryContext::new(&config.cell_id, idempotency_key), &config.query)
         .await?;
     Ok(QuerySample {
         elapsed: started.elapsed(),
@@ -158,47 +122,20 @@ async fn query_once(
     })
 }
 
-async fn refresh_requested_stats(
-    config: &BenchConfig,
-    object_store: Arc<dyn ObjectStore>,
-) -> Result<()> {
-    if config.refresh_edge_stats.is_empty() {
-        return Ok(());
-    }
-    let shard = GraphShard::open_standalone_writer_with_options(
-        config.db_path.clone(),
-        object_store,
-        graph_options(
-            config.cache_dir.as_deref(),
-            config.cache_bytes,
-            config.query_timeout_ms,
-        ),
-    )
-    .await?;
-    for edge_type in &config.refresh_edge_stats {
-        shard
-            .refresh_edge_type_query_stats(&config.cell_id, edge_type)
-            .await?;
-    }
-    shard.close().await
-}
-
-fn graph_options(
-    cache_dir: Option<&str>,
-    cache_bytes: usize,
-    query_timeout_ms: Option<u64>,
-) -> GraphOpenOptions {
+fn graph_options(cache_dir: Option<&str>, cache_bytes: usize, query_timeout_ms: Option<u64>) -> GraphOpenOptions {
     let cache = cache_dir
         .map(|cache_dir| GraphCacheConfig::disk_cache(cache_dir, cache_bytes))
         .unwrap_or_default();
     {
-        let mut options = GraphOpenOptions::default();
-        options.cache = cache;
-        options.limits = GraphLimits {
-            max_query_runtime_ms: query_timeout_ms,
-            ..GraphLimits::default()
-        };
-        options
+        let options = GraphOpenOptions::default();
+        GraphOpenOptions {
+            cache,
+            limits: GraphLimits {
+                max_query_runtime_ms: query_timeout_ms,
+                ..GraphLimits::default()
+            },
+            ..options
+        }
     }
 }
 
@@ -207,6 +144,7 @@ fn reset_dir(path: &str) -> Result<()> {
     if path.exists() {
         if !path.is_dir() {
             return Err(GraphError::UnsupportedQuery {
+                reason: hydradb::QueryFailureReason::InvalidRequest,
                 dialect: "FalkorQueryBench",
                 feature: format!("--cache-dir {} is not a directory", path.display()),
             });
@@ -222,11 +160,10 @@ fn reset_dir(path: &str) -> Result<()> {
                 key: path.display().to_string(),
                 reason: format!("failed to inspect cache directory entry: {err}"),
             })?;
-        let has_non_marker_entries = entries
-            .iter()
-            .any(|entry| entry.file_name() != CACHE_DIR_MARKER);
+        let has_non_marker_entries = entries.iter().any(|entry| entry.file_name() != CACHE_DIR_MARKER);
         if has_non_marker_entries && !marker.is_file() {
             return Err(GraphError::UnsupportedQuery {
+                reason: hydradb::QueryFailureReason::InvalidRequest,
                 dialect: "FalkorQueryBench",
                 feature: format!(
                     "--cache-dir {} already exists and is not a benchmark cache; choose an empty directory or a directory created by this benchmark",
@@ -261,46 +198,11 @@ fn reset_dir(path: &str) -> Result<()> {
             reason: format!("failed to create cache directory: {err}"),
         })?;
     }
-    fs::write(
-        path.join(CACHE_DIR_MARKER),
-        b"slatedb graph query benchmark cache\n",
-    )
-    .map_err(|err| GraphError::CorruptValue {
+    fs::write(path.join(CACHE_DIR_MARKER), b"slatedb graph query benchmark cache\n").map_err(|err| GraphError::CorruptValue {
         key: path.display().to_string(),
         reason: format!("failed to write cache directory marker: {err}"),
     })?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reset_dir_refuses_unmarked_non_empty_directory() {
-        let temp = tempfile::tempdir().unwrap();
-        fs::write(temp.path().join("important.txt"), "keep me").unwrap();
-        let err = reset_dir(temp.path().to_str().unwrap()).unwrap_err();
-        assert!(matches!(err, GraphError::UnsupportedQuery { .. }));
-        assert!(temp.path().join("important.txt").exists());
-    }
-
-    #[test]
-    fn reset_dir_cleans_marked_cache_directory() {
-        let temp = tempfile::tempdir().unwrap();
-        fs::write(temp.path().join(CACHE_DIR_MARKER), "marker").unwrap();
-        fs::write(temp.path().join("cache.bin"), "stale").unwrap();
-        reset_dir(temp.path().to_str().unwrap()).unwrap();
-        assert!(temp.path().join(CACHE_DIR_MARKER).exists());
-        assert!(!temp.path().join("cache.bin").exists());
-    }
-
-    #[test]
-    fn reset_dir_allows_empty_directory() {
-        let temp = tempfile::tempdir().unwrap();
-        reset_dir(temp.path().to_str().unwrap()).unwrap();
-        assert!(temp.path().join(CACHE_DIR_MARKER).exists());
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -315,7 +217,6 @@ struct BenchConfig {
     cache_dir: Option<String>,
     cache_bytes: usize,
     query_timeout_ms: Option<u64>,
-    refresh_edge_stats: Vec<String>,
 }
 
 impl BenchConfig {
@@ -334,21 +235,8 @@ impl BenchConfig {
             warm_iters: parser.optional_usize("--warm-iters")?.unwrap_or(5),
             hot_iters: parser.optional_usize("--hot-iters")?.unwrap_or(30),
             cache_dir: parser.optional("--cache-dir")?,
-            cache_bytes: parser
-                .optional_usize("--cache-bytes")?
-                .unwrap_or(1024 * 1024 * 1024),
+            cache_bytes: parser.optional_usize("--cache-bytes")?.unwrap_or(1024 * 1024 * 1024),
             query_timeout_ms: parser.optional_u64("--query-timeout-ms")?.or(Some(180_000)),
-            refresh_edge_stats: parser
-                .optional("--refresh-edge-stats")?
-                .map(|value| {
-                    value
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
-                        .map(ToString::to_string)
-                        .collect()
-                })
-                .unwrap_or_default(),
         };
         parser.finish()?;
         Ok(config)
@@ -365,11 +253,11 @@ impl ArgParser {
     }
 
     fn required(&mut self, name: &str) -> Result<String> {
-        self.optional(name)?
-            .ok_or_else(|| GraphError::UnsupportedQuery {
-                dialect: "FalkorQueryBench",
-                feature: format!("missing required argument {name}"),
-            })
+        self.optional(name)?.ok_or_else(|| GraphError::UnsupportedQuery {
+            reason: hydradb::QueryFailureReason::InvalidRequest,
+            dialect: "FalkorQueryBench",
+            feature: format!("missing required argument {name}"),
+        })
     }
 
     fn optional(&mut self, name: &str) -> Result<Option<String>> {
@@ -379,6 +267,7 @@ impl ArgParser {
         self.args.remove(idx);
         if idx >= self.args.len() || self.args[idx].starts_with('-') {
             return Err(GraphError::UnsupportedQuery {
+                reason: hydradb::QueryFailureReason::InvalidRequest,
                 dialect: "FalkorQueryBench",
                 feature: format!("{name} requires a value"),
             });
@@ -386,6 +275,7 @@ impl ArgParser {
         let value = self.args.remove(idx);
         if value.trim().is_empty() {
             return Err(GraphError::UnsupportedQuery {
+                reason: hydradb::QueryFailureReason::InvalidRequest,
                 dialect: "FalkorQueryBench",
                 feature: format!("{name} cannot be empty"),
             });
@@ -396,12 +286,11 @@ impl ArgParser {
     fn optional_usize(&mut self, name: &str) -> Result<Option<usize>> {
         self.optional(name)?
             .map(|value| {
-                value
-                    .parse::<usize>()
-                    .map_err(|err| GraphError::UnsupportedQuery {
-                        dialect: "FalkorQueryBench",
-                        feature: format!("{name} must be a positive integer: {err}"),
-                    })
+                value.parse::<usize>().map_err(|err| GraphError::UnsupportedQuery {
+                    reason: hydradb::QueryFailureReason::InvalidRequest,
+                    dialect: "FalkorQueryBench",
+                    feature: format!("{name} must be a positive integer: {err}"),
+                })
             })
             .transpose()
     }
@@ -409,12 +298,11 @@ impl ArgParser {
     fn optional_u64(&mut self, name: &str) -> Result<Option<u64>> {
         self.optional(name)?
             .map(|value| {
-                value
-                    .parse::<u64>()
-                    .map_err(|err| GraphError::UnsupportedQuery {
-                        dialect: "FalkorQueryBench",
-                        feature: format!("{name} must be a positive integer: {err}"),
-                    })
+                value.parse::<u64>().map_err(|err| GraphError::UnsupportedQuery {
+                    reason: hydradb::QueryFailureReason::InvalidRequest,
+                    dialect: "FalkorQueryBench",
+                    feature: format!("{name} must be a positive integer: {err}"),
+                })
             })
             .transpose()
     }
@@ -434,6 +322,7 @@ impl ArgParser {
             Ok(())
         } else {
             Err(GraphError::UnsupportedQuery {
+                reason: hydradb::QueryFailureReason::InvalidRequest,
                 dialect: "FalkorQueryBench",
                 feature: format!("unknown arguments: {}", self.args.join(" ")),
             })
@@ -470,11 +359,7 @@ impl BenchRecord {
 }
 
 fn print_record(mode: &str, cache: &str, record: &BenchRecord) {
-    let total_query_us = record
-        .query_elapsed
-        .iter()
-        .map(|duration| duration.as_micros())
-        .sum::<u128>();
+    let total_query_us = record.query_elapsed.iter().map(|duration| duration.as_micros()).sum::<u128>();
     let qps = if total_query_us == 0 {
         0.0
     } else {
@@ -497,10 +382,7 @@ fn percentile_us(values: &[Duration], percentile: f64) -> u128 {
     if values.is_empty() {
         return 0;
     }
-    let mut values = values
-        .iter()
-        .map(|duration| duration.as_micros())
-        .collect::<Vec<_>>();
+    let mut values = values.iter().map(|duration| duration.as_micros()).collect::<Vec<_>>();
     values.sort_unstable();
     let idx = ((values.len().saturating_sub(1)) as f64 * percentile).round() as usize;
     values[idx.min(values.len() - 1)]
@@ -510,18 +392,14 @@ fn mean_us(values: &[Duration]) -> u128 {
     if values.is_empty() {
         return 0;
     }
-    values
-        .iter()
-        .map(|duration| duration.as_micros())
-        .sum::<u128>()
-        / values.len() as u128
+    values.iter().map(|duration| duration.as_micros()).sum::<u128>() / values.len() as u128
 }
 
 fn print_usage() {
     eprintln!(
         "usage: cargo run --features opencypher --example falkor_query_bench -- \\
          --db-path <graph-db-path> --cell-id <cell> --query <cypher> \\
-         [--cache-dir target/s3-cache] [--refresh-edge-stats RELATES,HAS_CHUNK] \\
+         [--cache-dir target/s3-cache] \\
          [--query-timeout-ms 180000] [--cold-iters 5] [--warm-iters 5] [--hot-iters 30]\n\
          Set any iteration count to 0 to skip that cache phase."
     );

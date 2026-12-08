@@ -2,16 +2,16 @@
 name = "hydradb-telemetry"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.91"
+rust-version = "1.99"
 description = "OpenTelemetry logs and traces for the HydraDB graph-node and graph-indexer binaries"
 publish = false
 
-# No dependency on `slatedb-graph-kernel`, and the kernel must not gain one on
+# No dependency on `hydradb`, and the kernel must not gain one on
 # this crate. The kernel emits through the plain `tracing` facade, which is a
 # no-op with no subscriber installed; this crate owns only the *subscriber*
 # side. Keeping the arrow pointing this way is what lets OTel land without
 # touching a single `[features]` entry in the root manifest — see
-# `docs/plans/2026-07-26-otel-telemetry-crate.md` §1.
+# the telemetry crate design §1.
 #
 # `tracing` and `tracing-subscriber` are inherited from the root
 # `[workspace.dependencies]` so this crate cannot drift from the kernel.

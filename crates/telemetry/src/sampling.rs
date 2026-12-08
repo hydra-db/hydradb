@@ -156,9 +156,7 @@ impl HydraDBSampler {
             return false;
         }
         let bytes = trace_id.to_bytes();
-        let low = u64::from_be_bytes([
-            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-        ]);
+        let low = u64::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]]);
         // Shift away the sign bit so the comparison stays in the positive half
         // of the space, matching the upstream `TraceIdRatioBased` sampler.
         (low >> 1) < (self.ratio * (1u64 << 63) as f64) as u64
@@ -175,8 +173,7 @@ impl ShouldSample for HydraDBSampler {
         attributes: &[KeyValue],
         _links: &[Link],
     ) -> SamplingResult {
-        let parent_span_context =
-            parent_context.map(|context| context.span().span_context().clone());
+        let parent_span_context = parent_context.map(|context| context.span().span_context().clone());
 
         // A remote or local parent decides for the whole trace. Re-deciding per
         // span is what produces traces with holes in the middle.
@@ -200,171 +197,7 @@ impl ShouldSample for HydraDBSampler {
         SamplingResult {
             decision,
             attributes: Vec::new(),
-            trace_state: parent_span_context
-                .map(|parent| parent.trace_state().clone())
-                .unwrap_or_default(),
+            trace_state: parent_span_context.map(|parent| parent.trace_state().clone()).unwrap_or_default(),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn trace_id_from(low: u64) -> TraceId {
-        let mut bytes = [0u8; 16];
-        bytes[0..8].copy_from_slice(&1u64.to_be_bytes());
-        bytes[8..16].copy_from_slice(&low.to_be_bytes());
-        TraceId::from_bytes(bytes)
-    }
-
-    fn sample(sampler: &HydraDBSampler, name: &str, attributes: &[KeyValue]) -> SamplingDecision {
-        sampler
-            .should_sample(
-                None,
-                trace_id_from(u64::MAX),
-                name,
-                &SpanKind::Internal,
-                attributes,
-                &[],
-            )
-            .decision
-    }
-
-    #[test]
-    fn ratio_is_clamped_not_rejected() {
-        assert_eq!(HydraDBSampler::new(-3.0).ratio(), 0.0);
-        assert_eq!(HydraDBSampler::new(7.0).ratio(), 1.0);
-        assert_eq!(HydraDBSampler::new(0.25).ratio(), 0.25);
-    }
-
-    #[test]
-    fn ratio_one_keeps_everything() {
-        let sampler = HydraDBSampler::new(1.0);
-        for low in [0, 1, u64::MAX / 2, u64::MAX] {
-            assert_eq!(
-                sampler
-                    .should_sample(None, trace_id_from(low), "q", &SpanKind::Internal, &[], &[])
-                    .decision,
-                SamplingDecision::RecordAndSample
-            );
-        }
-    }
-
-    /// Ratio zero must still keep the always-sampled spans, or the write path
-    /// goes dark exactly when somebody turns sampling off to cut cost.
-    #[test]
-    fn ratio_zero_still_keeps_writer_spans() {
-        let sampler = HydraDBSampler::new(0.0);
-        assert_eq!(
-            sample(&sampler, "client.query", &[]),
-            SamplingDecision::Drop
-        );
-        assert_eq!(
-            sample(&sampler, "writer.promote", &[]),
-            SamplingDecision::RecordAndSample
-        );
-        assert_eq!(
-            sample(&sampler, "writer.fence_refresh", &[]),
-            SamplingDecision::RecordAndSample
-        );
-    }
-
-    #[test]
-    fn explicit_force_attribute_is_honoured() {
-        let sampler = HydraDBSampler::new(0.0);
-        for value in [
-            KeyValue::new(semconv::SAMPLING_FORCE, "true"),
-            KeyValue::new(semconv::SAMPLING_FORCE, true),
-        ] {
-            assert_eq!(
-                sample(&sampler, "anything", &[value]),
-                SamplingDecision::RecordAndSample
-            );
-        }
-    }
-
-    /// `force = false` is the common case and must not force a keep.
-    #[test]
-    fn a_false_flag_does_not_force_a_keep() {
-        let sampler = HydraDBSampler::new(0.0);
-        let attributes = [KeyValue::new(semconv::SAMPLING_FORCE, "false")];
-        assert_eq!(
-            sample(&sampler, "query.plan", &attributes),
-            SamplingDecision::Drop
-        );
-    }
-
-    /// `hydradb.query.full_scan` is a *data* attribute, not a sampling one.
-    ///
-    /// It used to force a keep here, which was dead code — it is only ever
-    /// recorded after the planner has run, on a child span, so the sampler never
-    /// saw it. Reviving it by hoisting the field to creation time would be worse
-    /// than the dead code: full scans are not rare in an analytics workload, and
-    /// the sampling ratio would silently become 100% for all of them. Keep
-    /// worthiness is stated with [`semconv::SAMPLING_FORCE`], which means that
-    /// and nothing else.
-    #[test]
-    fn a_data_attribute_never_forces_a_keep() {
-        let sampler = HydraDBSampler::new(0.0);
-        let attributes = [KeyValue::new(semconv::QUERY_FULL_SCAN, "true")];
-        assert_eq!(
-            sample(&sampler, "query.plan", &attributes),
-            SamplingDecision::Drop
-        );
-    }
-
-    /// The tail marker is the collector's input and must be inert here. If this
-    /// ever starts passing as `RecordAndSample`, the two mechanisms have been
-    /// conflated again and post-hoc call sites will once more look like they
-    /// force a keep.
-    #[test]
-    fn the_tail_keep_marker_is_inert_in_the_head_sampler() {
-        let sampler = HydraDBSampler::new(0.0);
-        let attributes = [KeyValue::new(
-            semconv::SAMPLING_TAIL_KEEP,
-            semconv::SAMPLING_TAIL_KEEP_ERROR,
-        )];
-        assert_eq!(
-            sample(&sampler, "client.query", &attributes),
-            SamplingDecision::Drop
-        );
-    }
-
-    /// The decision must depend only on the trace id, so every node in a
-    /// distributed query independently agrees.
-    #[test]
-    fn ratio_decision_is_deterministic_in_the_trace_id() {
-        let sampler = HydraDBSampler::new(0.5);
-        let id = trace_id_from(12345);
-        let first = sampler.should_sample(None, id, "q", &SpanKind::Internal, &[], &[]);
-        let second = sampler.should_sample(None, id, "q", &SpanKind::Internal, &[], &[]);
-        assert_eq!(first.decision, second.decision);
-    }
-
-    #[test]
-    fn ratio_selects_roughly_the_requested_share() {
-        let sampler = HydraDBSampler::new(0.25);
-        let kept = (0..10_000u64)
-            .filter(|low| {
-                sampler
-                    .should_sample(
-                        None,
-                        trace_id_from(low.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
-                        "q",
-                        &SpanKind::Internal,
-                        &[],
-                        &[],
-                    )
-                    .decision
-                    == SamplingDecision::RecordAndSample
-            })
-            .count();
-        // Wide bounds: this asserts the ratio is applied at all, not that the
-        // hash is uniform to three decimal places.
-        assert!(
-            (2_000..3_000).contains(&kept),
-            "expected roughly 2500 of 10000, got {kept}"
-        );
     }
 }

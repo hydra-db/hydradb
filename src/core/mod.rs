@@ -1,11 +1,19 @@
+pub(crate) mod available_memory;
 pub(crate) mod cache;
+pub(crate) mod cache_observe;
 pub(crate) mod config;
+pub(crate) mod create_only;
+pub(crate) mod db_cache;
 pub(crate) mod error;
 pub(crate) mod histogram;
+pub(crate) mod memory_diagnostics;
 pub(crate) mod metrics;
 pub(crate) mod model;
 pub(crate) mod namespace;
 pub(crate) mod snapshot;
+// Every caller is on the OpenCypher write path.
+#[cfg(feature = "opencypher")]
+pub(crate) mod stage_watch;
 pub(crate) mod state;
 pub(crate) mod trace_context;
 pub(crate) mod write_batch;
