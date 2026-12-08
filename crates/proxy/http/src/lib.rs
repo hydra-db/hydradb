@@ -28,7 +28,7 @@ use pingora_error::{Error, ErrorType, Result};
 use pingora_http::{Method, ResponseHeader};
 use pingora_proxy::{ProxyHttp, Session};
 use turbolay_proxy_core::{Permit, Placement, RendezvousPlacement, RetryClass, RouteOutcome, Router};
-use turbolay_proxy_types::{Access, NodeId, Operation, Outcome, Protocol, RetryDecision, RouteKey};
+use turbolay_proxy_types::{Access, NodeId, Operation, Outcome, Protocol, RetryDecision, RouteKey, RouteSnapshot};
 
 /// HTTP adapter settings.
 #[derive(Clone, Debug)]
@@ -170,6 +170,20 @@ fn parse_path(path: &str) -> Target<'_> {
     }
 }
 
+/// Where a request the proxy does not route goes: the first node with an HTTP
+/// address, or, once `tried` could not be reached, the next one after it.
+/// `None` when no node is left.
+///
+/// The snapshot's nodes are sorted by id, so the walk visits each node once
+/// and still finds its place if `tried` left the fleet in between.
+fn unrouted_target(snapshot: &RouteSnapshot, tried: Option<&NodeId>) -> Option<NodeId> {
+    let start = tried.map_or(0, |tried| snapshot.nodes.partition_point(|node| node.id.as_str() <= tried.as_str()));
+    snapshot.nodes[start..]
+        .iter()
+        .find(|node| node.http_addr.is_some())
+        .map(|node| node.id.clone())
+}
+
 fn error_body(code: &str, message: String) -> Bytes {
     let envelope = HttpErrorEnvelope {
         error: HttpErrorBody {
@@ -202,7 +216,9 @@ impl<P: Placement> HttpProxy<P> {
     /// Ask the retry policy about the attempt that just failed, and pick the
     /// next target. True when it is retried.
     fn decide(&self, ctx: &mut RequestCtx, outcome: Outcome) -> bool {
-        let Some(operation) = ctx.operation else { return false };
+        let Some(operation) = ctx.operation else {
+            return self.decide_unrouted(ctx, &outcome);
+        };
         let owner = match (&outcome, &ctx.key, &ctx.target) {
             (Outcome::RefusedNotOwner { owner }, Some(key), Some(target)) => {
                 self.router.learn_refusal(key, target, owner.as_ref().map(NodeId::as_str))
@@ -232,6 +248,18 @@ impl<P: Placement> HttpProxy<P> {
         };
         ctx.outcome = Some(outcome);
         ctx.next = next;
+        ctx.next.is_some()
+    }
+
+    /// The same question for a request the proxy does not route, such as a
+    /// CORS preflight. Any node answers it, so one that cannot be reached is
+    /// no reason to fail it: the next node gets it, within the retry budget.
+    /// Only a connect failure moves on, since nothing has been sent yet.
+    fn decide_unrouted(&self, ctx: &mut RequestCtx, outcome: &Outcome) -> bool {
+        if *outcome != Outcome::ConnectFailed || ctx.attempt >= self.router.config().retry.max_attempts {
+            return false;
+        }
+        ctx.next = unrouted_target(&self.router.snapshot(), ctx.target.as_ref());
         ctx.next.is_some()
     }
 }
@@ -327,10 +355,15 @@ impl<P: Placement> ProxyHttp for HttpProxy<P> {
             let target = match ctx.next.take() {
                 Some(next) => next,
                 None if ctx.attempt == 0 && !ctx.candidates.is_empty() => ctx.candidates[0].clone(),
-                None if ctx.attempt == 0 => match snapshot.nodes.first() {
-                    // A path the proxy does not route: any node answers it.
-                    Some(node) => node.id.clone(),
-                    None => return Err(Error::explain(ErrorType::ConnectNoRoute, "no graph node is configured")),
+                None if ctx.attempt == 0 => match unrouted_target(&snapshot, None) {
+                    // A request the proxy does not route: any node answers it.
+                    Some(node) => node,
+                    None => {
+                        return Err(Error::explain(
+                            ErrorType::ConnectNoRoute,
+                            "no graph node with an HTTP address is configured",
+                        ))
+                    }
                 },
                 None => return Err(Error::explain(ErrorType::ConnectNoRoute, "no retry target")),
             };
@@ -458,5 +491,56 @@ impl<P: Placement> ProxyHttp for HttpProxy<P> {
         let retry = self.decide(ctx, Outcome::LostAfterPull);
         error.set_retry(retry);
         error
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use turbolay_proxy_types::{NodeInfo, Roles};
+
+    use super::*;
+
+    /// A fleet of `(id, has an HTTP address)`, sorted by id as a snapshot is.
+    fn fleet(nodes: &[(&str, bool)]) -> RouteSnapshot {
+        RouteSnapshot {
+            nodes: nodes
+                .iter()
+                .map(|(id, http)| NodeInfo {
+                    id: NodeId::new(id),
+                    bolt_addr: format!("{id}:7687"),
+                    http_addr: http.then(|| format!("{id}:8443")),
+                    roles: Roles::default(),
+                })
+                .collect(),
+            proxies: Vec::new(),
+        }
+    }
+
+    fn target(snapshot: &RouteSnapshot, tried: Option<&str>) -> Option<String> {
+        unrouted_target(snapshot, tried.map(NodeId::new).as_ref()).map(|node| node.as_str().to_string())
+    }
+
+    #[test]
+    fn an_unrouted_request_falls_through_the_fleet_one_node_at_a_time() {
+        let snapshot = fleet(&[("node-0", true), ("node-1", true), ("node-2", true)]);
+        assert_eq!(target(&snapshot, None).as_deref(), Some("node-0"));
+        assert_eq!(target(&snapshot, Some("node-0")).as_deref(), Some("node-1"));
+        assert_eq!(target(&snapshot, Some("node-1")).as_deref(), Some("node-2"));
+        assert_eq!(target(&snapshot, Some("node-2")), None);
+    }
+
+    #[test]
+    fn an_unrouted_request_skips_nodes_without_an_http_address() {
+        let snapshot = fleet(&[("node-0", false), ("node-1", true), ("node-2", false), ("node-3", true)]);
+        assert_eq!(target(&snapshot, None).as_deref(), Some("node-1"));
+        assert_eq!(target(&snapshot, Some("node-1")).as_deref(), Some("node-3"));
+        assert_eq!(target(&fleet(&[("node-0", false)]), None), None);
+        assert_eq!(target(&fleet(&[]), None), None);
+    }
+
+    #[test]
+    fn an_unrouted_request_moves_on_from_a_node_that_left_the_fleet() {
+        let snapshot = fleet(&[("node-0", true), ("node-2", true)]);
+        assert_eq!(target(&snapshot, Some("node-1")).as_deref(), Some("node-2"));
     }
 }
