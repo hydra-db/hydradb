@@ -13,12 +13,17 @@
 //! with `LocalFileSystem`'s own atomic rename. The read and the rename run under
 //! two locks: a mutex for the tasks of this process, and on Unix an exclusive
 //! `flock` on the store's root directory for other processes that share the
-//! directory. Only conditional updates take the locks. An unconditional put,
-//! a create, a delete or a rename does not, exactly as on S3, where a
-//! conditional request does not order unconditional ones either.
+//! directory. If the directory cannot be locked, the update fails rather than
+//! run unprotected.
+//!
+//! Only conditional updates take the locks. An unconditional put, a create, a
+//! delete or a rename of the same object is not ordered against them, so do not
+//! mix the two on one object. No caller does: each object that is updated
+//! conditionally (writer leases, scope sequence records, index manifests,
+//! publication control records) is only ever created or conditionally updated.
+//! Locking every write instead would serialize all of SlateDB's writes.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -69,7 +74,7 @@ impl LocalConditionalStore {
         // ETag while the first rename is still pending.
         let task = tokio::spawn(async move {
             let _process = update.lock_owned().await;
-            let _processes = lock_directory(root).await;
+            let _processes = lock_directory(root).await?;
             let current = match inner.head(&location).await {
                 Ok(meta) => meta,
                 Err(Error::NotFound { .. }) => return Err(precondition(&location, "the object to update does not exist")),
@@ -99,14 +104,10 @@ fn precondition(location: &Path, reason: &str) -> Error {
 }
 
 /// Takes an exclusive `flock` on `root` and holds it until the returned file is
-/// dropped. A file system that cannot lock (some network and VM-shared mounts)
-/// still gets updates that are atomic within this process, which is all a
-/// single node needs; it is warned about once.
-async fn lock_directory(root: PathBuf) -> Option<std::fs::File> {
-    static WARNED: AtomicBool = AtomicBool::new(false);
-    if !cfg!(unix) {
-        return None;
-    }
+/// dropped. If the directory cannot be locked (a file system without `flock`,
+/// or a platform without directory handles), the update fails: without the
+/// lock, two processes on this directory could both pass the same ETag check.
+async fn lock_directory(root: PathBuf) -> Result<std::fs::File> {
     let locked = tokio::task::spawn_blocking(move || {
         let directory = std::fs::File::open(&root)?;
         directory.lock()?;
@@ -114,19 +115,16 @@ async fn lock_directory(root: PathBuf) -> Option<std::fs::File> {
     })
     .await;
     match locked {
-        Ok(Ok(directory)) => Some(directory),
-        Ok(Err(error)) => {
-            if !WARNED.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
-                    error = %error,
-                    "cannot lock the local store directory; conditional updates are atomic within this process only, \
-                     so do not let two processes write this store"
-                );
-            }
-            None
-        }
+        Ok(Ok(directory)) => Ok(directory),
+        Ok(Err(error)) => Err(Error::Generic {
+            store: "LocalConditionalStore",
+            source: format!("cannot lock the local store directory for a conditional update: {error}").into(),
+        }),
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-        Err(_) => None,
+        Err(error) => Err(Error::Generic {
+            store: "LocalConditionalStore",
+            source: Box::new(error),
+        }),
     }
 }
 
@@ -244,7 +242,7 @@ mod tests {
         store.put(&path, PutPayload::from("0")).await.unwrap();
         let read = version(store.as_ref(), &path).await;
 
-        let other_process = super::lock_directory(dir.path().to_path_buf()).await.expect("directory lock");
+        let other_process = super::lock_directory(dir.path().to_path_buf()).await.unwrap();
         let pending = tokio::spawn({
             let (store, path) = (Arc::clone(&store), path.clone());
             async move { store.put_opts(&path, PutPayload::from("1"), update(read)).await }
@@ -253,6 +251,21 @@ mod tests {
         assert!(!pending.is_finished(), "the update ran while another process held the lock");
         drop(other_process);
         pending.await.unwrap().unwrap();
+    }
+
+    /// Without the directory lock, the update fails and leaves the object as it was.
+    #[tokio::test]
+    async fn an_update_fails_when_the_directory_cannot_be_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = Arc::new(LocalFileSystem::new_with_prefix(dir.path()).unwrap()) as Arc<dyn ObjectStore>;
+        let store = super::LocalConditionalStore::new(local, dir.path().join("not-a-directory"));
+        let path = Path::from("record");
+        store.put(&path, PutPayload::from("41")).await.unwrap();
+        let read = version(&store, &path).await;
+
+        let result = store.put_opts(&path, PutPayload::from("42"), update(read)).await;
+        assert!(matches!(result, Err(Error::Generic { .. })), "{result:?}");
+        assert_eq!(store.get(&path).await.unwrap().bytes().await.unwrap().as_ref(), b"41");
     }
 
     /// Holds every write back, as a slow disk would.
