@@ -2,6 +2,8 @@ name: Contributors
 
 # Calls the shared contribution workflows in hydra-db/.github.
 # See https://github.com/hydra-db/.github for what each job does.
+# No release-credits job: release.yml creates releases with github.token,
+# and such releases do not start other workflows.
 
 on:
   pull_request_target:
@@ -10,8 +12,6 @@ on:
     types: [opened]
   issue_comment:
     types: [created]
-  release:
-    types: [published]
   schedule:
     - cron: "23 * * * *"
     - cron: "41 5 1 * *"
@@ -22,8 +22,9 @@ permissions: {}
 jobs:
   pr-gate:
     if: github.event_name == 'pull_request_target'
-    uses: hydra-db/.github/.github/workflows/pr-gate.yml@main
+    uses: hydra-db/.github/.github/workflows/pr-gate.yml@50607253a5c6a299d88ce8656d4bc852b5dd0f41 # main
     with:
+      tools-ref: 50607253a5c6a299d88ce8656d4bc852b5dd0f41
       gate-start: "2026-10-08T11:57:53Z"
     permissions:
       contents: read
@@ -33,8 +34,9 @@ jobs:
   pr-triage:
     needs: pr-gate
     if: ${{ !cancelled() && github.event_name == 'pull_request_target' && github.event.action == 'opened' && needs.pr-gate.outputs.open == 'true' }}
-    uses: hydra-db/.github/.github/workflows/triage.yml@main
+    uses: hydra-db/.github/.github/workflows/triage.yml@50607253a5c6a299d88ce8656d4bc852b5dd0f41 # main
     with:
+      tools-ref: 50607253a5c6a299d88ce8656d4bc852b5dd0f41
       hot-path-areas: "storage engine (WAL, pages, compaction, recovery) and query executor (planning, evaluation)"
       slack-mentions: "U0AQKN83T5K U0AGD80CPMK"
     permissions:
@@ -45,15 +47,18 @@ jobs:
 
   issue-welcome:
     if: github.event_name == 'issues'
-    uses: hydra-db/.github/.github/workflows/issue-welcome.yml@main
+    uses: hydra-db/.github/.github/workflows/issue-welcome.yml@50607253a5c6a299d88ce8656d4bc852b5dd0f41 # main
+    with:
+      tools-ref: 50607253a5c6a299d88ce8656d4bc852b5dd0f41
     permissions:
       contents: read
       issues: write
 
   issue-triage:
     if: github.event_name == 'issues'
-    uses: hydra-db/.github/.github/workflows/triage.yml@main
+    uses: hydra-db/.github/.github/workflows/triage.yml@50607253a5c6a299d88ce8656d4bc852b5dd0f41 # main
     with:
+      tools-ref: 50607253a5c6a299d88ce8656d4bc852b5dd0f41
       hot-path-areas: "storage engine (WAL, pages, compaction, recovery) and query executor (planning, evaluation)"
       slack-mentions: "U0AQKN83T5K U0AGD80CPMK"
     permissions:
@@ -64,21 +69,27 @@ jobs:
 
   approve-issue:
     if: github.event_name == 'issue_comment' && !github.event.issue.pull_request && startsWith(github.event.comment.body, '/approved')
-    uses: hydra-db/.github/.github/workflows/approve-issue.yml@main
+    uses: hydra-db/.github/.github/workflows/approve-issue.yml@50607253a5c6a299d88ce8656d4bc852b5dd0f41 # main
+    with:
+      tools-ref: 50607253a5c6a299d88ce8656d4bc852b5dd0f41
     permissions:
       contents: read
       issues: write
 
   self-assign:
     if: github.event_name == 'issue_comment' && !github.event.issue.pull_request && startsWith(github.event.comment.body, '/take')
-    uses: hydra-db/.github/.github/workflows/self-assign.yml@main
+    uses: hydra-db/.github/.github/workflows/self-assign.yml@50607253a5c6a299d88ce8656d4bc852b5dd0f41 # main
+    with:
+      tools-ref: 50607253a5c6a299d88ce8656d4bc852b5dd0f41
     permissions:
       contents: read
       issues: write
 
   stale:
     if: (github.event_name == 'schedule' && github.event.schedule == '23 * * * *') || github.event_name == 'workflow_dispatch'
-    uses: hydra-db/.github/.github/workflows/stale.yml@main
+    uses: hydra-db/.github/.github/workflows/stale.yml@50607253a5c6a299d88ce8656d4bc852b5dd0f41 # main
+    with:
+      tools-ref: 50607253a5c6a299d88ce8656d4bc852b5dd0f41
     permissions:
       contents: read
       issues: write
@@ -86,18 +97,10 @@ jobs:
 
   metrics:
     if: github.event_name == 'schedule' && github.event.schedule == '41 5 1 * *'
-    uses: hydra-db/.github/.github/workflows/metrics.yml@main
+    uses: hydra-db/.github/.github/workflows/metrics.yml@50607253a5c6a299d88ce8656d4bc852b5dd0f41 # main
     with:
       enabled: false
     permissions:
       contents: read
       issues: write
       pull-requests: read
-
-  release-credits:
-    if: github.event_name == 'release'
-    uses: hydra-db/.github/.github/workflows/release-credits.yml@main
-    permissions:
-      contents: write
-      pull-requests: read
-    secrets: inherit
