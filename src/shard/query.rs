@@ -10285,13 +10285,62 @@ enum RowScalarValue {
 }
 
 #[cfg(feature = "opencypher")]
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum AggregateAccumulator {
     CountAll(u64),
     CountExpression(u64),
-    Sum(u128),
-    Avg { sum: u128, count: u64 },
+    Sum(NumericSum),
+    Avg { sum: NumericSum, count: u64 },
     Collect(Vec<QueryValue>),
+}
+
+/// Running total for `sum` and `avg`. Integers are totalled exactly and apart
+/// from floats, so an all-integer total stays an integer.
+#[cfg(feature = "opencypher")]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct NumericSum {
+    integers: u128,
+    /// `None` until a float is added.
+    floats: Option<f64>,
+}
+
+#[cfg(feature = "opencypher")]
+impl NumericSum {
+    fn add(&mut self, value: &VertexPropertyValue, function: &str) -> Result<()> {
+        match value {
+            VertexPropertyValue::Integer(value) => {
+                self.integers = self
+                    .integers
+                    .checked_add(u128::from(*value))
+                    .ok_or_else(|| aggregate_evaluation_error(format!("{function} aggregate overflowed")))?;
+            }
+            VertexPropertyValue::Float(value) => {
+                self.floats = Some(self.floats.unwrap_or(0.0) + value.0);
+            }
+            _ => {
+                return Err(aggregate_evaluation_error(format!("{function} aggregate requires numeric values")));
+            }
+        }
+        Ok(())
+    }
+
+    fn to_float(self, function: &str) -> Result<f64> {
+        let total = self.integers as f64 + self.floats.unwrap_or(0.0);
+        if total.is_finite() {
+            Ok(total)
+        } else {
+            Err(aggregate_evaluation_error(format!("{function} aggregate overflowed")))
+        }
+    }
+}
+
+#[cfg(feature = "opencypher")]
+fn aggregate_evaluation_error(feature: String) -> GraphError {
+    GraphError::UnsupportedQuery {
+        reason: QueryFailureReason::Evaluation,
+        dialect: "OpenCypher",
+        feature,
+    }
 }
 
 #[cfg(feature = "opencypher")]
@@ -11387,8 +11436,11 @@ fn new_aggregate_accumulator(projection: &RowProjection) -> Result<AggregateAccu
         RowProjection::CountAll => AggregateAccumulator::CountAll(0),
         RowProjection::Aggregate { function, .. } => match function {
             RowAggregateFunction::Count => AggregateAccumulator::CountExpression(0),
-            RowAggregateFunction::Sum => AggregateAccumulator::Sum(0),
-            RowAggregateFunction::Avg => AggregateAccumulator::Avg { sum: 0, count: 0 },
+            RowAggregateFunction::Sum => AggregateAccumulator::Sum(NumericSum::default()),
+            RowAggregateFunction::Avg => AggregateAccumulator::Avg {
+                sum: NumericSum::default(),
+                count: 0,
+            },
             RowAggregateFunction::Collect => AggregateAccumulator::Collect(Vec::new()),
         },
         _ => {
@@ -11425,12 +11477,8 @@ fn apply_aggregate_projection(state: &mut AggregateAccumulator, projection: &Row
                 expression,
             },
         ) => {
-            if let Some(value) = aggregate_integer_value(row, expression, "sum")? {
-                *sum = sum.checked_add(u128::from(value)).ok_or_else(|| GraphError::UnsupportedQuery {
-                    reason: QueryFailureReason::Evaluation,
-                    dialect: "OpenCypher",
-                    feature: "sum aggregate overflowed".to_string(),
-                })?;
+            if let RowScalarValue::Value(value) = eval_row_expression(row, expression)? {
+                sum.add(&value, "sum")?;
             }
         }
         (
@@ -11440,12 +11488,8 @@ fn apply_aggregate_projection(state: &mut AggregateAccumulator, projection: &Row
                 expression,
             },
         ) => {
-            if let Some(value) = aggregate_integer_value(row, expression, "avg")? {
-                *sum = sum.checked_add(u128::from(value)).ok_or_else(|| GraphError::UnsupportedQuery {
-                    reason: QueryFailureReason::Evaluation,
-                    dialect: "OpenCypher",
-                    feature: "avg aggregate overflowed".to_string(),
-                })?;
+            if let RowScalarValue::Value(value) = eval_row_expression(row, expression)? {
+                sum.add(&value, "avg")?;
                 *count = count.saturating_add(1);
             }
         }
@@ -11472,31 +11516,19 @@ fn apply_aggregate_projection(state: &mut AggregateAccumulator, projection: &Row
 }
 
 #[cfg(feature = "opencypher")]
-fn aggregate_integer_value(row: &BindingRow, expression: &RowExpression, function: &str) -> Result<Option<u64>> {
-    match eval_row_expression(row, expression)? {
-        RowScalarValue::Missing => Ok(None),
-        RowScalarValue::Value(VertexPropertyValue::Integer(value)) => Ok(Some(value)),
-        RowScalarValue::Value(_) => Err(GraphError::UnsupportedQuery {
-            reason: QueryFailureReason::Evaluation,
-            dialect: "OpenCypher",
-            feature: format!("{function} aggregate requires integer values"),
-        }),
-    }
-}
-
-#[cfg(feature = "opencypher")]
 fn finalize_aggregate(state: &AggregateAccumulator) -> Result<QueryValue> {
     Ok(match state {
         AggregateAccumulator::CountAll(count) | AggregateAccumulator::CountExpression(count) => QueryValue::Count(*count),
-        AggregateAccumulator::Sum(sum) => QueryValue::Property(VertexPropertyValue::Integer((*sum).try_into().map_err(|_| {
-            GraphError::UnsupportedQuery {
-                reason: QueryFailureReason::Evaluation,
-                dialect: "OpenCypher",
-                feature: "sum aggregate exceeds u64 result range".to_string(),
-            }
-        })?)),
+        AggregateAccumulator::Sum(sum) if sum.floats.is_some() => {
+            QueryValue::Property(VertexPropertyValue::Float(QueryFloat(sum.to_float("sum")?)))
+        }
+        AggregateAccumulator::Sum(sum) => QueryValue::Property(VertexPropertyValue::Integer(
+            sum.integers
+                .try_into()
+                .map_err(|_| aggregate_evaluation_error("sum aggregate exceeds u64 result range".to_string()))?,
+        )),
         AggregateAccumulator::Avg { sum: _, count: 0 } => QueryValue::Null,
-        AggregateAccumulator::Avg { sum, count } => QueryValue::Float(QueryFloat(*sum as f64 / *count as f64)),
+        AggregateAccumulator::Avg { sum, count } => QueryValue::Float(QueryFloat(sum.to_float("avg")? / *count as f64)),
         AggregateAccumulator::Collect(values) => QueryValue::List(values.clone()),
     })
 }

@@ -140,6 +140,41 @@ async fn production_adapters_execute_reads_and_shared_transactional_writes() {
 }
 
 #[tokio::test]
+async fn sum_and_avg_accept_float_properties() {
+    let adapter = legacy::adapter(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("query-language/cypher/tck/upstream"));
+    let mut session = adapter.create().await.expect("create isolated graph");
+    for statement in [
+        "CREATE (a:F {id: 501, score: 1.5})-[:EF]->(b:F {id: 502, score: 2.5})",
+        "CREATE (a:Mixed {id: 511, score: 1})-[:EF]->(b:Mixed {id: 512, score: 2.5})",
+        "CREATE (a:I {id: 521, score: 1})-[:EF]->(b:I {id: 522, score: 2})",
+        "CREATE (a:Big {id: 531, score: 1e308})-[:EF]->(b:Big {id: 532, score: 1e308})",
+        "CREATE (a:S {id: 541, score: 1.5})-[:EF]->(b:S {id: 542, score: 'x'})",
+    ] {
+        adapter.setup(&mut session, statement).await.expect(statement);
+    }
+    for (label, sum, avg) in [
+        ("F", Value::Float(4.0_f64.to_bits()), Value::Float(2.0_f64.to_bits())),
+        ("Mixed", Value::Float(3.5_f64.to_bits()), Value::Float(1.75_f64.to_bits())),
+        // Integers alone still sum to an integer.
+        ("I", Value::Integer(3), Value::Float(1.5_f64.to_bits())),
+    ] {
+        let query = format!("MATCH (n:{label}) RETURN sum(n.score) AS s, avg(n.score) AS a");
+        match adapter.execute(&mut session, &query, 1).await.expect(&query).outcome {
+            QueryOutcome::Rows { rows, .. } => assert_eq!(rows, vec![vec![sum, avg]], "{query}"),
+            QueryOutcome::Error(error) => panic!("{query} returned {error:?}"),
+        }
+    }
+    // A total past the FLOAT range and a non-number are errors.
+    for label in ["Big", "S"] {
+        for function in ["sum", "avg"] {
+            let query = format!("MATCH (n:{label}) RETURN {function}(n.score) AS x");
+            let outcome = adapter.execute(&mut session, &query, 1).await.expect(&query).outcome;
+            assert!(matches!(outcome, QueryOutcome::Error(_)), "{query} returned {outcome:?}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn named_graph_fixture_resolves_extensionless_pinned_scripts() {
     let corpus = tempfile::tempdir().expect("create corpus directory");
     let graph = corpus.path().join("graphs/sample");
