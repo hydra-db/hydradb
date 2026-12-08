@@ -10502,8 +10502,8 @@ fn eval_row_predicate(row: &BindingRow, predicate: &RowPredicate) -> Result<Opti
         }
         RowPredicate::StartsWith { expression, prefix } => match eval_row_expression(row, expression)? {
             RowScalarValue::Value(VertexPropertyValue::String(value)) => Some(value.starts_with(prefix)),
-            RowScalarValue::Value(_) => Some(false),
-            RowScalarValue::Missing => None,
+            // Unknown, not false, so NOT does not turn it into a match.
+            RowScalarValue::Value(_) | RowScalarValue::Missing => None,
         },
         RowPredicate::In {
             list: RowInList::Values(values),
