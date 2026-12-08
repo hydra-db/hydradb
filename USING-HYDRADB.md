@@ -126,11 +126,23 @@ the server is configured with a single namespace it is optional.
 #### From a browser
 
 By default the node sends no CORS headers, so a web page served from any other
-origin cannot call the API. To allow one, set `GRAPH_HTTP_CORS_ORIGINS` on the
-node to a comma-separated list of origins:
+origin cannot use the API. The browser blocks any request that carries the
+token before sending it, and will not let the page read the response to any
+other. To allow an origin, set `GRAPH_HTTP_CORS_ORIGINS` on the node to a
+comma-separated list of origins:
 
 ```bash
 GRAPH_HTTP_CORS_ORIGINS=https://app.example.com,http://localhost:5173
+```
+
+With the `docker run` recipe in the README, pass it as one more `-e` flag. With
+the Helm chart, add it to `node.extraEnv`:
+
+```yaml
+node:
+  extraEnv:
+    - name: GRAPH_HTTP_CORS_ORIGINS
+      value: "https://app.example.com,http://localhost:5173"
 ```
 
 Each entry is `scheme://host[:port]`, exactly what the browser puts in its
@@ -143,6 +155,19 @@ The page sends the token in `Authorization` like any other client. The node
 allows that header along with `Content-Type`, `Accept`, `X-Graph-Namespace`,
 `X-Graph-Access`, `X-HydraDB-Correlation-Id`, and `X-HydraDB-Caller-Step`, and
 lets the page read `WWW-Authenticate` and `X-Graph-Owner` from the response.
+
+Two things to know when a page misbehaves:
+
+- **Errors from the proxy look like network errors.** Behind `turbolay-proxy`,
+  a node's responses keep their CORS headers, but an error the proxy generates
+  itself does not have them: `400 missing_namespace`, or a `502` or `503` when
+  it cannot reach or route to a node. The page's `fetch` rejects without a
+  status or body. The browser's network tab still shows the real response.
+- **Removing an origin is not immediate.** The node reads the list at startup,
+  and browsers cache a preflight for an hour. After a restart without the
+  origin, its pages can no longer read responses, but a browser holding a cached
+  preflight keeps sending requests, writes included, for up to an hour. CORS
+  only decides what a page can read. To cut a page off, rotate the token.
 
 ## Verify the connection before building anything
 
