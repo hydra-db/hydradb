@@ -139,6 +139,47 @@ async fn production_adapters_execute_reads_and_shared_transactional_writes() {
     }
 }
 
+/// Runs `setup` on an empty graph in the default engine, then checks the first
+/// column of each query's rows.
+async fn assert_legacy_column(setup: &[&str], expected: &[(&str, &[i128])]) {
+    let adapter = legacy::adapter(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("query-language/cypher/tck/upstream"));
+    let mut session = adapter.create().await.expect("create isolated graph");
+    for statement in setup {
+        adapter.setup(&mut session, statement).await.expect(statement);
+    }
+    for (query, expected) in expected {
+        let expected: Vec<_> = expected.iter().map(|value| vec![Value::Integer(*value)]).collect();
+        match adapter.execute(&mut session, query, 1).await.expect(query).outcome {
+            QueryOutcome::Rows { rows, .. } => assert_eq!(rows, expected, "{query}"),
+            QueryOutcome::Error(error) => panic!("{query} returned {error:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_variable_ends_a_variable_length_match_at_its_source() {
+    assert_legacy_column(
+        &[
+            "CREATE (a {id: 411})-[:EB]->(b {id: 412})",
+            "CREATE (a {id: 412})-[:EB]->(b {id: 411})",
+            "CREATE (a {id: 412})-[:EB]->(b {id: 413})",
+        ],
+        &[
+            ("MATCH (a {id: 411})-[:EB*1..1]->(a) RETURN a.id AS id", &[]),
+            ("MATCH (a {id: 411})-[:EB*1..2]->(a) RETURN a.id AS id", &[411]),
+            ("MATCH (a {id: 411})-[:EB*2..2]->(a) RETURN a.id AS id", &[411]),
+            ("MATCH (a {id: 412})-[:EB*1..1]->(a) RETURN a.id AS id", &[]),
+            ("MATCH (a {id: 411})-[:EB*1..2]->(a) RETURN a.id AS id LIMIT 5", &[411]),
+            ("MATCH (a {id: 411})-[:EB*1..1]->(a) RETURN count(*) AS n", &[0]),
+            ("MATCH (a {id: 411})-[:EB*1..2]->(a) RETURN count(*) AS n", &[1]),
+            // Different variables still reach every node.
+            ("MATCH (a {id: 411})-[:EB*1..2]->(b) RETURN b.id AS id", &[411, 412, 413]),
+            ("MATCH (a {id: 411})-[:EB*1..2]->(b) RETURN count(*) AS n", &[3]),
+        ],
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn named_graph_fixture_resolves_extensionless_pinned_scripts() {
     let corpus = tempfile::tempdir().expect("create corpus directory");
