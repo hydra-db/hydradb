@@ -105,8 +105,11 @@ impl HttpCorsOrigins {
     ///
     /// Each origin is normalized the way a browser writes the `Origin`
     /// header: scheme and host lowercased, a default port and a trailing `/`
-    /// dropped. A path, query, user name or wildcard host is refused rather
-    /// than kept, because it could never match and would fail silently.
+    /// dropped. A path, query, user name, wildcard host or port 0 is refused
+    /// rather than kept, because it could never match and would fail
+    /// silently. So is an entry with a space or a quote in it, which is a
+    /// list separated by something other than commas, or one still wearing
+    /// the quotes of the file it was copied from.
     pub fn parse(value: &str) -> std::result::Result<Self, InvalidCorsOrigins> {
         let entries: Vec<&str> = value.split(',').map(str::trim).filter(|entry| !entry.is_empty()).collect();
         if entries.is_empty() {
@@ -145,6 +148,14 @@ impl std::error::Error for InvalidCorsOrigins {}
 
 fn normalize_cors_origin(origin: &str) -> std::result::Result<String, InvalidCorsOrigins> {
     let invalid = |why: &str| InvalidCorsOrigins(format!("CORS origin {origin:?} {why}"));
+    // A mistyped list, checked first: the checks below would blame a quote on
+    // the scheme and a space on a path.
+    if origin.contains(['"', '\'']) {
+        return Err(invalid("has a quote in it; give the origins without quotes"));
+    }
+    if origin.contains(char::is_whitespace) {
+        return Err(invalid("has a space in it; separate origins with commas"));
+    }
     let (scheme, rest) = origin
         .split_once("://")
         .ok_or_else(|| invalid("is not an origin like https://app.example.com:8443"))?;
@@ -171,12 +182,14 @@ fn normalize_cors_origin(origin: &str) -> std::result::Result<String, InvalidCor
     }
     // `Authority` accepts a port it cannot read as a number and then reports
     // no port at all, which would quietly turn it into the default port.
+    // Port 0 is a number, but no page is ever served from it.
     let port = match &authority.as_str()[authority.host().len()..] {
         "" => None,
         suffix => Some(
             suffix
                 .strip_prefix(':')
                 .and_then(|port| port.parse::<u16>().ok())
+                .filter(|port| *port != 0)
                 .ok_or_else(|| invalid("has an invalid port"))?,
         ),
     };
@@ -1543,9 +1556,28 @@ mod cors_tests {
             "https://user@app.example.com",
             "https://*.example.com",
             "https://app.example.com:notaport",
+            "https://app.example.com:0",
             "https://",
         ] {
             assert!(HttpCorsOrigins::parse(value).is_err(), "{value} should be refused");
+        }
+    }
+
+    #[test]
+    fn a_mistyped_list_is_blamed_on_its_separator_or_its_quotes() {
+        let refusal = |value: &str| HttpCorsOrigins::parse(value).expect_err("refused").to_string();
+        for value in [
+            "http://localhost:5173 http://localhost:5174",
+            "http://localhost:5173\thttp://localhost:5174",
+        ] {
+            assert!(refusal(value).ends_with("separate origins with commas"), "{}", refusal(value));
+        }
+        for value in [
+            "\"http://localhost:5173\"",
+            "'http://localhost:5173','http://localhost:5174'",
+            "\"*\"",
+        ] {
+            assert!(refusal(value).ends_with("give the origins without quotes"), "{}", refusal(value));
         }
     }
 
