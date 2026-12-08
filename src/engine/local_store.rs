@@ -35,7 +35,7 @@ use tokio::sync::Mutex;
 pub(crate) struct LocalConditionalStore {
     inner: Arc<dyn ObjectStore>,
     root: PathBuf,
-    update: Mutex<()>,
+    update: Arc<Mutex<()>>,
 }
 
 impl LocalConditionalStore {
@@ -44,7 +44,7 @@ impl LocalConditionalStore {
         Self {
             inner,
             root: root.into(),
-            update: Mutex::new(()),
+            update: Arc::new(Mutex::new(())),
         }
     }
 
@@ -55,18 +55,39 @@ impl LocalConditionalStore {
         let Some(expected) = expected.e_tag.clone() else {
             return Err(precondition(location, "an update needs the ETag it expects"));
         };
-        let _process = self.update.lock().await;
-        let _processes = lock_directory(self.root.clone()).await;
-        let current = match self.inner.head(location).await {
-            Ok(meta) => meta,
-            Err(Error::NotFound { .. }) => return Err(precondition(location, "the object to update does not exist")),
-            Err(error) => return Err(error),
-        };
-        if current.e_tag.as_deref() != Some(expected.as_str()) {
-            return Err(precondition(location, "the object changed since it was read"));
-        }
         opts.mode = PutMode::Overwrite;
-        self.inner.put_opts(location, payload, opts).await
+        let (inner, root, update, location) = (
+            Arc::clone(&self.inner),
+            self.root.clone(),
+            Arc::clone(&self.update),
+            location.clone(),
+        );
+        // `LocalFileSystem` writes and renames on a blocking thread that runs
+        // on when its caller stops waiting. The check and the rename therefore
+        // run in their own task, which holds both locks until the rename is
+        // done, so a cancelled caller cannot let a second update check the old
+        // ETag while the first rename is still pending.
+        let task = tokio::spawn(async move {
+            let _process = update.lock_owned().await;
+            let _processes = lock_directory(root).await;
+            let current = match inner.head(&location).await {
+                Ok(meta) => meta,
+                Err(Error::NotFound { .. }) => return Err(precondition(&location, "the object to update does not exist")),
+                Err(error) => return Err(error),
+            };
+            if current.e_tag.as_deref() != Some(expected.as_str()) {
+                return Err(precondition(&location, "the object changed since it was read"));
+            }
+            inner.put_opts(&location, payload, opts).await
+        });
+        match task.await {
+            Ok(result) => result,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(error) => Err(Error::Generic {
+                store: "LocalConditionalStore",
+                source: Box::new(error),
+            }),
+        }
     }
 }
 
@@ -166,8 +187,13 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use futures::stream::BoxStream;
+    use slatedb::object_store::local::LocalFileSystem;
     use slatedb::object_store::path::Path;
-    use slatedb::object_store::{Error, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, UpdateVersion};
+    use slatedb::object_store::{
+        CopyOptions, Error, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, UpdateVersion,
+    };
 
     use crate::engine::writer_lease::ObjectStoreWriterLeaseDirectory;
     use crate::{local_object_store, GraphId, GraphScope, NamespacePath};
@@ -227,6 +253,73 @@ mod tests {
         assert!(!pending.is_finished(), "the update ran while another process held the lock");
         drop(other_process);
         pending.await.unwrap().unwrap();
+    }
+
+    /// Holds every write back, as a slow disk would.
+    #[derive(Debug)]
+    struct SlowPuts(Arc<dyn ObjectStore>);
+
+    impl std::fmt::Display for SlowPuts {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "SlowPuts({})", self.0)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for SlowPuts {
+        async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> slatedb::object_store::Result<PutResult> {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            self.0.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> slatedb::object_store::Result<Box<dyn MultipartUpload>> {
+            self.0.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(&self, location: &Path, options: GetOptions) -> slatedb::object_store::Result<GetResult> {
+            self.0.get_opts(location, options).await
+        }
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, slatedb::object_store::Result<Path>>,
+        ) -> BoxStream<'static, slatedb::object_store::Result<Path>> {
+            self.0.delete_stream(locations)
+        }
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, slatedb::object_store::Result<ObjectMeta>> {
+            self.0.list(prefix)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> slatedb::object_store::Result<ListResult> {
+            self.0.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> slatedb::object_store::Result<()> {
+            self.0.copy_opts(from, to, options).await
+        }
+    }
+
+    /// A caller that stops waiting after its update passed the ETag check must
+    /// not let a second update pass the same check: the first write still
+    /// lands, and the second sees the new ETag.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_update_keeps_its_locks_until_the_write_lands() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = Arc::new(LocalFileSystem::new_with_prefix(dir.path()).unwrap()) as Arc<dyn ObjectStore>;
+        let store = super::LocalConditionalStore::new(Arc::new(SlowPuts(local)), dir.path());
+        let path = Path::from("record");
+        store.put(&path, PutPayload::from("41")).await.unwrap();
+        let read = version(&store, &path).await;
+
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(100),
+            store.put_opts(&path, PutPayload::from("42"), update(read.clone())),
+        )
+        .await;
+        assert!(cancelled.is_err(), "the first update should still be writing");
+
+        let second = store.put_opts(&path, PutPayload::from("release"), update(read)).await;
+        assert!(matches!(second, Err(Error::Precondition { .. })), "{second:?}");
+        assert_eq!(store.get(&path).await.unwrap().bytes().await.unwrap().as_ref(), b"42");
     }
 
     /// Two store instances on one directory stand in for two processes: they
