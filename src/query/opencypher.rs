@@ -1216,6 +1216,10 @@ const MAX_QUERY_NESTING_DEPTH: usize = 16;
 // worker (see `parse_off_async_worker`). Shallower parses stay inline.
 const OFFLOAD_PARSE_DEPTH: usize = 8;
 
+// Parses above `OFFLOAD_PARSE_DEPTH` that may run or wait at once. One runs
+// at a time and takes at most about 0.8 s, so the last one waits about 3 s.
+const MAX_DEEP_PARSES: usize = 4;
+
 /// The deepest expression nesting in `query`, as libcypher-parser pays for it.
 ///
 /// Each open bracket and each CASE is one level until it closes. Each NOT and
@@ -1223,6 +1227,10 @@ const OFFLOAD_PARSE_DEPTH: usize = 8;
 /// OR, XOR, WHEN or a comma, and for + / - also at a symbolic binary operator
 /// (`-1 * -1` does not nest, `NOT a = NOT b` and `-1 IN -1` do). Text in
 /// strings, backtick names and comments does not count.
+///
+/// The scan stops at the first level above `MAX_QUERY_NESTING_DEPTH` and
+/// returns that depth, so a rejected query costs no more work or memory than
+/// one at the limit.
 fn query_nesting_depth(query: &str) -> usize {
     #[derive(Default)]
     struct Level {
@@ -1231,7 +1239,10 @@ fn query_nesting_depth(query: &str) -> usize {
         signs: usize,
     }
     let bytes = query.as_bytes();
-    let mut levels = vec![Level::default()];
+    // Each open level adds at least one to `depth`, and the scan stops one
+    // level above the limit, so this never grows past its first allocation.
+    let mut levels = Vec::with_capacity(MAX_QUERY_NESTING_DEPTH + 2);
+    levels.push(Level::default());
     let (mut depth, mut max_depth) = (0_usize, 0_usize);
     let mut after_operand = false;
     let mut previous = 0_u8;
@@ -1324,6 +1335,9 @@ fn query_nesting_depth(query: &str) -> usize {
             _ => {}
         }
         max_depth = max_depth.max(depth);
+        if max_depth > MAX_QUERY_NESTING_DEPTH {
+            break;
+        }
         after_operand = operand;
         previous = byte;
         index = next;
@@ -1338,8 +1352,33 @@ fn query_nesting_depth(query: &str) -> usize {
 /// `block_in_place` gives the async worker's other tasks (health checks,
 /// other queries) to a new worker while this thread parses. The lock lets
 /// one deep parse run at a time, so many deep queries can not take every CPU.
-fn parse_off_async_worker<T>(parse: impl FnOnce() -> T) -> T {
+///
+/// Each parse that waits for the lock holds a thread, and this runs before
+/// the client query permit, so at most `MAX_DEEP_PARSES` parses may run or
+/// wait at once. A parse above that count is rejected at once and holds no
+/// thread.
+fn parse_off_async_worker<T>(parse: impl FnOnce() -> Result<T>) -> Result<T> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     static DEEP_PARSE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static DEEP_PARSES: AtomicUsize = AtomicUsize::new(0);
+
+    struct Admitted;
+    impl Drop for Admitted {
+        fn drop(&mut self) {
+            DEEP_PARSES.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    let admitted = DEEP_PARSES.fetch_add(1, Ordering::AcqRel) + 1;
+    let _admitted = Admitted;
+    if admitted > MAX_DEEP_PARSES {
+        return Err(GraphError::AdmissionRejected {
+            operation: "deeply nested openCypher parse",
+            actual: admitted as u64,
+            limit: MAX_DEEP_PARSES as u64,
+        });
+    }
     let run = || {
         let _slot = DEEP_PARSE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         parse()
@@ -1360,7 +1399,7 @@ impl ParsedCypher {
         let depth = query_nesting_depth(query);
         if depth > MAX_QUERY_NESTING_DEPTH {
             return Err(parse_error(format!(
-                "query expressions nest {depth} levels deep, above the limit of {MAX_QUERY_NESTING_DEPTH}; \
+                "query expressions nest more than {MAX_QUERY_NESTING_DEPTH} levels deep, above the limit; \
                  brackets, function calls, CASE, NOT and unary + or - each add a level"
             )));
         }
@@ -5616,12 +5655,20 @@ mod tests {
             "-".repeat(10),
             ")".repeat(10)
         );
-        assert_eq!(query_nesting_depth(&query), 30);
+        // The scan stops at the first level above the limit.
+        assert_eq!(query_nesting_depth(&query), MAX_QUERY_NESTING_DEPTH + 1);
+        assert_eq!(query_nesting_depth(&format!("RETURN {}1{}", "(".repeat(16), ")".repeat(16))), 16);
         let started = std::time::Instant::now();
         let error = validate_opencypher_syntax(&query).expect_err("too deep");
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         assert!(matches!(error, GraphError::QueryParse { .. }));
-        assert!(error.to_string().contains("above the limit of 16"), "{error}");
+        assert!(error.to_string().contains("more than 16 levels deep"), "{error}");
+
+        // A 1 MiB query of open brackets is rejected as fast as a short one.
+        let huge = format!("RETURN {}", "(".repeat(1 << 20));
+        let started = std::time::Instant::now();
+        assert_eq!(query_nesting_depth(&huge), MAX_QUERY_NESTING_DEPTH + 1);
+        assert!(started.elapsed() < std::time::Duration::from_millis(50));
     }
 
     #[test]
