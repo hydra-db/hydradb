@@ -1603,7 +1603,7 @@ pub(crate) fn valid_control_bearer(headers: &HeaderMap, expected: &str) -> bool 
     scheme.eq_ignore_ascii_case("bearer")
         && !supplied.is_empty()
         && !expected.is_empty()
-        && bool::from(supplied.as_bytes().ct_eq(expected.as_bytes()))
+        && hydradb::constant_time_secret_eq(supplied, expected)
 }
 
 /// 200 exactly when the heartbeat publisher would publish.
@@ -2646,5 +2646,99 @@ fn admin_io_error(error: std::io::Error) -> hydradb::GraphError {
     hydradb::GraphError::CorruptValue {
         key: "runtime/admin".to_string(),
         reason: error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod bearer_tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    const TOKEN: &str = "local-dev-auth-token-32-characters-long";
+
+    fn authorization(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(value).expect("valid header value"),
+        );
+        headers
+    }
+
+    fn same_length_wrong_token() -> String {
+        let mut wrong = TOKEN.to_string();
+        wrong.pop();
+        wrong.push('X');
+        wrong
+    }
+
+    #[test]
+    fn accepts_the_configured_token() {
+        assert!(valid_control_bearer(
+            &authorization(&format!("Bearer {TOKEN}")),
+            TOKEN
+        ));
+    }
+
+    #[test]
+    fn accepts_any_case_of_the_bearer_scheme() {
+        assert!(valid_control_bearer(
+            &authorization(&format!("bearer {TOKEN}")),
+            TOKEN
+        ));
+        assert!(valid_control_bearer(
+            &authorization(&format!("BEARER {TOKEN}")),
+            TOKEN
+        ));
+    }
+
+    #[test]
+    fn rejects_a_wrong_token_of_the_same_length() {
+        let wrong = same_length_wrong_token();
+        assert_eq!(wrong.len(), TOKEN.len());
+        assert!(!valid_control_bearer(
+            &authorization(&format!("Bearer {wrong}")),
+            TOKEN
+        ));
+    }
+
+    #[test]
+    fn rejects_shorter_and_longer_tokens() {
+        let shorter = &TOKEN[..TOKEN.len() - 1];
+        let longer = format!("{TOKEN}x");
+        assert!(!valid_control_bearer(
+            &authorization(&format!("Bearer {shorter}")),
+            TOKEN
+        ));
+        assert!(!valid_control_bearer(
+            &authorization(&format!("Bearer {longer}")),
+            TOKEN
+        ));
+    }
+
+    #[test]
+    fn rejects_an_empty_supplied_token() {
+        assert!(!valid_control_bearer(&authorization("Bearer "), TOKEN));
+    }
+
+    #[test]
+    fn rejects_an_empty_expected_token() {
+        assert!(!valid_control_bearer(
+            &authorization(&format!("Bearer {TOKEN}")),
+            ""
+        ));
+    }
+
+    #[test]
+    fn rejects_a_non_bearer_scheme() {
+        assert!(!valid_control_bearer(
+            &authorization(&format!("Basic {TOKEN}")),
+            TOKEN
+        ));
+    }
+
+    #[test]
+    fn rejects_a_missing_authorization_header() {
+        assert!(!valid_control_bearer(&HeaderMap::new(), TOKEN));
     }
 }
