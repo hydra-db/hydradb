@@ -844,18 +844,28 @@ fn authenticate_http(service: &ClientQueryService, headers: &HeaderMap) -> std::
 }
 
 fn http_graph_scope(headers: &HeaderMap, graph_id: String, allow_default_namespace: bool) -> std::result::Result<GraphScope, HttpApiError> {
-    let namespace = headers.get(GRAPH_NAMESPACE_HEADER).and_then(|value| value.to_str().ok());
-    hydradb_scope::http::http_graph_scope(namespace, &graph_id, allow_default_namespace).map_err(|error| match error {
-        HttpScopeError::MissingNamespace => HttpApiError {
-            status: StatusCode::BAD_REQUEST,
-            code: "missing_namespace",
-            message: format!("{GRAPH_NAMESPACE_HEADER} header is required"),
-            owner: None,
-            authenticate: false,
-            gql: None,
-        },
-        HttpScopeError::Invalid(error) => HttpApiError::from_graph(error.into()),
-    })
+    let namespace_values = headers.get_all(GRAPH_NAMESPACE_HEADER).iter().map(|value| value.as_bytes());
+    hydradb_scope::http::namespace_header(namespace_values)
+        .and_then(|namespace| hydradb_scope::http::http_graph_scope(namespace, &graph_id, allow_default_namespace))
+        .map_err(|error| match error {
+            HttpScopeError::MissingNamespace => HttpApiError {
+                status: StatusCode::BAD_REQUEST,
+                code: "missing_namespace",
+                message: error.to_string(),
+                owner: None,
+                authenticate: false,
+                gql: None,
+            },
+            HttpScopeError::UnreadableNamespace | HttpScopeError::RepeatedNamespace => HttpApiError {
+                status: StatusCode::BAD_REQUEST,
+                code: "invalid_namespace",
+                message: error.to_string(),
+                owner: None,
+                authenticate: false,
+                gql: None,
+            },
+            HttpScopeError::Invalid(error) => HttpApiError::from_graph(error.into()),
+        })
 }
 
 fn accepts_ndjson(headers: &HeaderMap) -> bool {
