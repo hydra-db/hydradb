@@ -50,10 +50,11 @@ pub(crate) struct LocalConditionalStore {
     inner: Arc<dyn ObjectStore>,
     root: PathBuf,
     update: Arc<Mutex<()>>,
-    /// How long the blocking task sleeps after the ETag check, before it writes
-    /// the staging file. Tests use it to hold an update back, as a slow disk would.
+    /// A directory where the blocking task stops after the ETag check, before
+    /// it writes the staging file; see [`tests::wait_at_gate`]. Tests use it to
+    /// hold an update back, as a slow disk would.
     #[cfg(test)]
-    write_delay: Option<std::time::Duration>,
+    write_gate: Option<PathBuf>,
 }
 
 impl LocalConditionalStore {
@@ -64,7 +65,7 @@ impl LocalConditionalStore {
             root: root.into(),
             update: Arc::new(Mutex::new(())),
             #[cfg(test)]
-            write_delay: None,
+            write_gate: None,
         }
     }
 
@@ -86,7 +87,7 @@ impl LocalConditionalStore {
         let process = Arc::clone(&self.update).lock_owned().await;
         let (root, location) = (self.root.clone(), location.clone());
         #[cfg(test)]
-        let write_delay = self.write_delay;
+        let write_gate = self.write_gate.clone();
         let task = tokio::task::spawn_blocking(move || {
             let _process = process;
             let _processes = lock_directory(&root)?;
@@ -102,8 +103,8 @@ impl LocalConditionalStore {
                 return Err(precondition(&location, "the object changed since it was read"));
             }
             #[cfg(test)]
-            if let Some(delay) = write_delay {
-                std::thread::sleep(delay);
+            if let Some(gate) = &write_gate {
+                tests::wait_at_gate(gate);
             }
             let e_tag = overwrite(&path, &payload)?;
             Ok(PutResult {
@@ -364,11 +365,26 @@ mod tests {
         assert_eq!(listed.iter().map(|meta| meta.location.clone()).collect::<Vec<_>>(), vec![path]);
     }
 
-    fn held_back(dir: &std::path::Path, delay: Duration) -> super::LocalConditionalStore {
+    /// Called by a gated update after its ETag check: it creates `checked` in
+    /// `gate`, then waits until `release` exists there.
+    pub(super) fn wait_at_gate(gate: &std::path::Path) {
+        std::fs::write(gate.join("checked"), b"").unwrap();
+        while !gate.join("release").exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn gated(dir: &std::path::Path, gate: &std::path::Path) -> super::LocalConditionalStore {
         let local = Arc::new(LocalFileSystem::new_with_prefix(dir).unwrap()) as Arc<dyn ObjectStore>;
         let mut store = super::LocalConditionalStore::new(local, dir);
-        store.write_delay = Some(delay);
+        store.write_gate = Some(gate.to_path_buf());
         store
+    }
+
+    async fn exists(path: std::path::PathBuf) {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// A caller that stops waiting after its update passed the ETag check must
@@ -376,25 +392,33 @@ mod tests {
     /// lands, and the second sees the new ETag.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cancelled_update_keeps_its_locks_until_the_write_lands() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = held_back(dir.path(), Duration::from_millis(300));
+        let (dir, gate) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = Arc::new(gated(dir.path(), gate.path()));
         let path = Path::from("record");
         store.put(&path, PutPayload::from("41")).await.unwrap();
-        let read = version(&store, &path).await;
+        let read = version(store.as_ref(), &path).await;
 
-        let cancelled = tokio::time::timeout(
-            Duration::from_millis(100),
-            store.put_opts(&path, PutPayload::from("42"), update(read.clone())),
-        )
-        .await;
-        assert!(cancelled.is_err(), "the first update should still be writing");
+        tokio::select! {
+            result = store.put_opts(&path, PutPayload::from("42"), update(read.clone())) => {
+                panic!("the gated update finished: {result:?}")
+            }
+            () = exists(gate.path().join("checked")) => {}
+        }
 
-        let second = store.put_opts(&path, PutPayload::from("release"), update(read)).await;
+        let second = tokio::spawn({
+            let (store, path) = (Arc::clone(&store), path.clone());
+            async move { store.put_opts(&path, PutPayload::from("release"), update(read)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!second.is_finished(), "the second update ran while the first was still writing");
+        std::fs::write(gate.path().join("release"), b"").unwrap();
+        let second = second.await.unwrap();
         assert!(matches!(second, Err(Error::Precondition { .. })), "{second:?}");
         assert_eq!(store.get(&path).await.unwrap().bytes().await.unwrap().as_ref(), b"42");
     }
 
-    const SHUTDOWN_CHILD_DIR: &str = "LOCAL_STORE_SHUTDOWN_CHILD_DIR";
+    const SHUTDOWN_CHILD_STORE: &str = "LOCAL_STORE_SHUTDOWN_CHILD_STORE";
+    const SHUTDOWN_CHILD_GATE: &str = "LOCAL_STORE_SHUTDOWN_CHILD_GATE";
     const SHUTDOWN_CHILD_TEST: &str = "engine::local_store::tests::shutdown_child_process";
 
     /// The child half of
@@ -403,10 +427,10 @@ mod tests {
     #[test]
     #[ignore = "started by an_update_survives_the_shutdown_of_its_runtime_in_another_process"]
     fn shutdown_child_process() {
-        let Some(dir) = std::env::var_os(SHUTDOWN_CHILD_DIR) else {
+        let (Some(dir), Some(gate)) = (std::env::var_os(SHUTDOWN_CHILD_STORE), std::env::var_os(SHUTDOWN_CHILD_GATE)) else {
             return;
         };
-        let dir = std::path::PathBuf::from(dir);
+        let (dir, gate) = (std::path::PathBuf::from(dir), std::path::PathBuf::from(gate));
         let path = Path::from("lease");
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -414,11 +438,15 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let store = held_back(&dir, Duration::from_millis(1_500));
+            let store = gated(&dir, &gate);
             let read = version(&store, &path).await;
-            let write = store.put_opts(&path, PutPayload::from("child"), update(read));
-            let gave_up = tokio::time::timeout(Duration::from_millis(200), write).await;
-            assert!(gave_up.is_err(), "the child's update should still be writing");
+            // The caller gives up as soon as the update has passed its ETag check.
+            tokio::select! {
+                result = store.put_opts(&path, PutPayload::from("child"), update(read)) => {
+                    panic!("the gated update finished: {result:?}")
+                }
+                () = exists(gate.join("checked")) => {}
+            }
         });
         println!("child: dropping the runtime");
         // As `#[tokio::main]` does when `main` returns: the runtime drops its
@@ -429,12 +457,14 @@ mod tests {
     /// A process shuts its runtime down while its update is still writing.
     /// Another process that updates the same version must not pass the ETag
     /// check before that write lands, or the first write would later replace
-    /// an update that was acknowledged.
+    /// an update that was acknowledged. The child's write stays gated until the
+    /// parent has checked that the directory lock is still held and that its
+    /// own update waits.
     #[test]
     fn an_update_survives_the_shutdown_of_its_runtime_in_another_process() {
         use std::io::BufRead;
 
-        let dir = tempfile::tempdir().unwrap();
+        let (dir, gate) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let path = Path::from("lease");
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -447,23 +477,69 @@ mod tests {
             version(store.as_ref(), &path).await
         });
 
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([SHUTDOWN_CHILD_TEST, "--exact", "--ignored", "--nocapture", "--test-threads=1"])
-            .env(SHUTDOWN_CHILD_DIR, dir.path())
+            .env(SHUTDOWN_CHILD_STORE, dir.path())
+            .env(SHUTDOWN_CHILD_GATE, gate.path())
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        // Opens the gate and reaps the child, also when an assertion fails.
+        // It is dropped before the gate directory is removed.
+        struct Child<'a> {
+            process: std::process::Child,
+            gate: &'a std::path::Path,
+        }
+        impl Child<'_> {
+            fn finish(&mut self) -> std::process::ExitStatus {
+                let _ = std::fs::write(self.gate.join("release"), b"");
+                for _ in 0..500 {
+                    if let Some(status) = self.process.try_wait().unwrap() {
+                        return status;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let _ = self.process.kill();
+                self.process.wait().unwrap()
+            }
+        }
+        impl Drop for Child<'_> {
+            fn drop(&mut self) {
+                self.finish();
+            }
+        }
+        let mut child = Child {
+            process: child,
+            gate: gate.path(),
+        };
+        let mut lines = std::io::BufReader::new(child.process.stdout.take().unwrap()).lines();
         let shutting_down = lines
             .by_ref()
             .map_while(Result::ok)
             .any(|line| line.contains("child: dropping the runtime"));
         assert!(shutting_down, "the child process did not reach its runtime shutdown");
-        std::thread::sleep(Duration::from_millis(200));
 
-        let second = runtime.block_on(store.put_opts(&path, PutPayload::from("parent"), update(read)));
+        // The child's runtime is shutting down and its write is gated. The
+        // directory must stay locked the whole time.
+        let directory = std::fs::File::open(dir.path()).unwrap();
+        for _ in 0..50 {
+            assert!(
+                directory.try_lock().is_err(),
+                "the child released the directory lock before its rename"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let second = runtime.spawn({
+            let (store, path) = (Arc::clone(&store), path.clone());
+            async move { store.put_opts(&path, PutPayload::from("parent"), update(read)).await }
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!second.is_finished(), "the parent's update ran while the child was still writing");
+
+        std::fs::write(gate.path().join("release"), b"").unwrap();
+        let second = runtime.block_on(second).unwrap();
         lines.for_each(drop);
-        assert!(child.wait().unwrap().success());
+        assert!(child.finish().success());
         let stored = runtime.block_on(async { store.get(&path).await.unwrap().bytes().await.unwrap() });
         assert!(matches!(second, Err(Error::Precondition { .. })), "{second:?}");
         assert_eq!(stored.as_ref(), b"child");
