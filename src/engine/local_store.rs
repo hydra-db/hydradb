@@ -366,10 +366,11 @@ mod tests {
     }
 
     /// Called by a gated update after its ETag check: it creates `checked` in
-    /// `gate`, then waits until `release` exists there.
+    /// `gate`, then waits until `release` exists there or `gate` is gone. A test
+    /// that fails drops its gate directory, so its runtime can still shut down.
     pub(super) fn wait_at_gate(gate: &std::path::Path) {
-        std::fs::write(gate.join("checked"), b"").unwrap();
-        while !gate.join("release").exists() {
+        let _ = std::fs::write(gate.join("checked"), b"");
+        while gate.is_dir() && !gate.join("release").exists() {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
