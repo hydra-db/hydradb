@@ -5834,6 +5834,86 @@ impl GraphShard {
         Ok(cached)
     }
 
+    /// The window of [`Self::source_relationship_dsts_at`]'s rows in ascending
+    /// destination order, read without holding the rows outside the window.
+    ///
+    /// Relationship keys order by destination, so the prefix scan stops once
+    /// the window is full and a small page of a high-degree source is not
+    /// charged against `max_query_intermediate_rows` for rows it never
+    /// returns.
+    #[cfg(feature = "opencypher")]
+    async fn source_relationship_dsts_window_at(
+        &self,
+        cell_id: &str,
+        edge: &RowEdgePattern,
+        src: VertexId,
+        read_epoch: StorageSequence,
+        window: QueryWindow,
+        budget: &QueryBudget,
+    ) -> Result<Vec<VertexId>> {
+        let mut skip = usize::try_from(window.skip).map_err(|_| GraphError::AdmissionRejected {
+            operation: "query_result_skip",
+            actual: window.skip,
+            limit: usize::MAX as u64,
+        })?;
+        let max = self.limits.max_query_result_vertices;
+        let limit = match window.limit {
+            Some(limit) => {
+                ensure_limit("query_result_limit", limit as u64, max as u64)?;
+                limit
+            }
+            None => max.saturating_add(1),
+        };
+        let mut dsts = Vec::new();
+        if limit == 0 {
+            return Ok(dsts);
+        }
+        let mut take = |dst: VertexId| {
+            if skip > 0 {
+                skip -= 1;
+            } else {
+                dsts.push(dst);
+            }
+            dsts.len() == limit
+        };
+
+        // Structural edges have no relationship record; each is one row.
+        let mut structural = self
+            .out_neighbors_at_for_query(cell_id, &edge.edge_type, src, read_epoch, budget)
+            .await?
+            .into_iter()
+            .peekable();
+        let prefix = keys::relationship_source_prefix(cell_id, &edge.edge_type, src);
+        let mut iter = self.scan_remote_prefix(&prefix).await?;
+        let mut full = false;
+        'records: while let Some(kv) = iter.next().await? {
+            budget.check("cypher_source_relationship_records")?;
+            let key = String::from_utf8_lossy(&kv.key).into_owned();
+            let record = decode_relationship_record(&key, &kv.value)?;
+            while let Some(neighbor) = structural.next_if(|neighbor| *neighbor <= record.dst) {
+                if neighbor < record.dst && take(neighbor) {
+                    full = true;
+                    break 'records;
+                }
+            }
+            if take(record.dst) {
+                full = true;
+                break;
+            }
+        }
+        if !full {
+            for neighbor in structural {
+                budget.check("cypher_source_relationship_structural_fallback")?;
+                if take(neighbor) {
+                    break;
+                }
+            }
+        }
+        if window.limit.is_none() {
+            ensure_limit("query_result_vertices", dsts.len() as u64, max as u64)?;
+        }
+        Ok(dsts)
+    }
     #[cfg(feature = "opencypher")]
     async fn relationships_for_edge_property_at(
         &self,
@@ -7197,13 +7277,9 @@ impl GraphShard {
         };
         // One row per relationship, like the unpaged path; the adjacency list
         // holds each neighbor only once.
-        let mut dsts = self
-            .source_relationship_dsts_at(&context.cell_id, edge, src, read_epoch, &budget)
-            .await?
-            .as_ref()
-            .clone();
-        dsts.sort_unstable();
-        let mut vertices = self.apply_query_window(dsts, page_window)?;
+        let mut vertices = self
+            .source_relationship_dsts_window_at(&context.cell_id, edge, src, read_epoch, page_window, &budget)
+            .await?;
         let has_next = vertices.len() > page_size;
         vertices.truncate(page_size);
 

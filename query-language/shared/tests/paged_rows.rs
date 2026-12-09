@@ -2,7 +2,8 @@
 //! executor returns.
 
 use hydradb::{
-    EdgeMetadata, EdgeMutation, GraphShard, QueryColumn, QueryContext, QueryResultPage, QueryRow, QueryValue, RelationshipMutation,
+    EdgeMetadata, EdgeMutation, GraphLimits, GraphOpenOptions, GraphShard, QueryColumn, QueryContext, QueryResultPage, QueryRow,
+    QueryValue, RelationshipMutation,
 };
 use slatedb::object_store::memory::InMemory;
 use std::sync::Arc;
@@ -96,4 +97,70 @@ async fn cypher_rows_page_without_order_by_keeps_parallel_relationships() {
     assert_eq!(paged_rows, unpaged_rows);
     assert_eq!(paged_rows.len(), 4);
     assert!(paged.next_cursor.is_none());
+}
+
+/// A page reads only its own window of the source's relationships, so a
+/// source whose degree is above `max_query_intermediate_rows` still pages
+/// through every row.
+#[tokio::test]
+async fn cypher_rows_page_reads_past_the_intermediate_row_limit() {
+    let options = GraphOpenOptions {
+        limits: GraphLimits {
+            max_query_intermediate_rows: 3,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let shard = GraphShard::open_standalone_writer_with_options("graph/cypher-row-page-high-degree", Arc::new(InMemory::new()), options)
+        .await
+        .expect("open shard");
+
+    for (idx, dst) in [9, 2].into_iter().enumerate() {
+        shard
+            .write_edge(edge("cell-a", "CHAIN", 1, dst, &format!("row-page-high-degree-{idx}")))
+            .await
+            .unwrap();
+    }
+    let relationship_dsts = [11, 7, 3, 7, 5, 3, 7];
+    shard
+        .import_relationships_batch(
+            "cell-a",
+            "CHAIN",
+            relationship_dsts.into_iter().enumerate().map(|(idx, dst)| RelationshipMutation {
+                cell_id: "cell-a".to_string(),
+                edge_type: "CHAIN".to_string(),
+                src: 1,
+                dst,
+                relationship_id: 100 + idx as u64,
+                metadata: EdgeMetadata::default(),
+            }),
+            "row-page-high-degree-relationships",
+        )
+        .await
+        .unwrap();
+
+    let query = "MATCH (u {id: 1})-[:CHAIN]->(v) RETURN v.id";
+    let mut dsts = Vec::new();
+    let mut cursor = None;
+    let mut pages = 0;
+    loop {
+        let page = shard
+            .execute_cypher_rows_page(
+                QueryContext::new("cell-a", format!("row-page-high-degree-{pages}")),
+                query,
+                cursor,
+                2,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{query}: page {pages} failed: {error}"));
+        pages += 1;
+        assert!(page.rows.len() <= 2, "{query}: {page:?}");
+        dsts.extend(page.rows.into_iter().flat_map(|row| row.values));
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(dsts, [2, 3, 3, 5, 7, 7, 7, 9, 11].map(QueryValue::VertexId), "{query}");
+    assert_eq!(pages, 5, "{query}");
 }
