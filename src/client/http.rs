@@ -675,6 +675,34 @@ impl HttpApiError {
                 authenticate: false,
                 gql: None,
             },
+            // Freshness waits, not malformed requests: the same request
+            // succeeds once the replica catches up or on a fresh snapshot.
+            // 503 so clients and proxies retry, with codes that mirror the
+            // Bolt `Neo.TransientError.Transaction.*` mapping for each.
+            GraphError::SnapshotAhead { .. } => Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "bookmark_timeout",
+                message: error.to_string(),
+                owner: None,
+                authenticate: false,
+                gql: None,
+            },
+            GraphError::SnapshotChanged { .. } => Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "transaction_outdated",
+                message: error.to_string(),
+                owner: None,
+                authenticate: false,
+                gql: None,
+            },
+            GraphError::SnapshotExpired { .. } => Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "transaction_lease_expired",
+                message: error.to_string(),
+                owner: None,
+                authenticate: false,
+                gql: None,
+            },
             GraphError::SnapshotUnavailable { .. } => Self {
                 status: StatusCode::CONFLICT,
                 code: "snapshot_unavailable",
@@ -800,7 +828,6 @@ impl HttpApiError {
             | GraphError::GraphScopeMismatch { .. }
             | GraphError::MissingQueryParameter { .. }
             | GraphError::QueryParse { .. }
-            | GraphError::SnapshotAhead { .. }
             | GraphError::UnsupportedQuery { .. }
             | GraphError::GqlQuery { .. }
             | GraphError::UnclassifiedQuery { .. }
@@ -1664,5 +1691,55 @@ mod cors_tests {
         let response = preflight(addr, "http://localhost:8765").await;
         assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(header(&response, "access-control-allow-origin"), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Freshness errors are retryable 503s whose codes mirror Bolt's
+    /// `TransientError` mapping; a genuine client error stays a 400.
+    #[test]
+    fn freshness_errors_are_retryable_503s() {
+        let cases = [
+            (
+                GraphError::SnapshotAhead {
+                    cell_id: "cell-a".into(),
+                    read_epoch: 20,
+                    current_epoch: 10,
+                },
+                "bookmark_timeout",
+            ),
+            (
+                GraphError::SnapshotChanged {
+                    operation: "artifact-build",
+                    cell_id: "cell-a".into(),
+                    edge_type: "KNOWS".into(),
+                    read_epoch: 5,
+                    current_epoch: 15,
+                },
+                "transaction_outdated",
+            ),
+            (
+                GraphError::SnapshotExpired {
+                    cell_id: "cell-a".into(),
+                    edge_type: "KNOWS".into(),
+                    read_epoch: 5,
+                    min_epoch: 15,
+                },
+                "transaction_lease_expired",
+            ),
+        ];
+        for (error, code) in cases {
+            let api_error = HttpApiError::from_graph(error);
+            assert_eq!(api_error.status, StatusCode::SERVICE_UNAVAILABLE, "{code}");
+            assert_eq!(api_error.code, code);
+        }
+        let parse = HttpApiError::from_graph(GraphError::MissingQueryParameter {
+            dialect: "cypher",
+            name: "x".into(),
+        });
+        assert_eq!(parse.status, StatusCode::BAD_REQUEST);
     }
 }
