@@ -126,6 +126,15 @@ clippy-graph-slate:
     cargo clippy --locked --all-targets -p hydradb-graph-slate -- -D warnings
     cargo clippy --locked --all-targets -p hydradb-graph-slate --all-features -- -D warnings
 
+# Lint workspace crates whose test recipes are in tests.just, so `ci` keeps
+# linting them where those tests are absent. hydradb-scope's default features
+# are linted by test-proxy.
+clippy-crates:
+    cargo clippy --locked --all-targets -p hydradb-scope --features serde -- -D warnings
+    cargo clippy --locked --all-targets -p hydradb-telemetry --features otlp -- -D warnings
+    cargo clippy --locked --all-targets -p hydradb-graph-plan -- -D warnings
+    cargo clippy --locked --all-targets -p hydradb-object-publication -- -D warnings
+
 # Lint the production runtime with both query engines compiled together.
 clippy-datafusion-runtime:
     cargo clippy --locked --all-targets --features server-runtime,experimental-cypher-engine,datafusion-cypher-engine -- -D warnings
@@ -353,7 +362,7 @@ native-check:
 # Recipes for test suites that are not in the public tree are in tests.just,
 # so this list does not name them.
 # Run the local CI-equivalent check set.
-ci: clippy-usage-report test-neo4j-oracle native-check fmt-check clippy clippy-graph-slate clippy-chaos clippy-opencypher clippy-native clippy-client-protocols clippy-runtime clippy-query-telemetry clippy-query-telemetry-runtime test-placement test-proxy test-cypher test-cypher-engine check-all-features check-client-api check-bolt-server test test-opencypher test-native test-client-protocols test-chaos
+ci: clippy-usage-report test-neo4j-oracle native-check fmt-check clippy clippy-graph-slate clippy-crates clippy-chaos clippy-opencypher clippy-native clippy-client-protocols clippy-runtime clippy-query-telemetry clippy-query-telemetry-runtime test-placement test-proxy test-cypher test-cypher-engine check-all-features check-client-api check-bolt-server test test-opencypher test-native test-client-protocols test-chaos
 
 
 
