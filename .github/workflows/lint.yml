@@ -19,21 +19,45 @@ on:
 permissions:
   contents: read
 
-# The review state is in the key so that a later comment review, whose run is
-# skipped, does not cancel a lint run that an approval started.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event.review.state }}
-  cancel-in-progress: true
-
 jobs:
+  # Anyone can leave an approving review on a public repository, and the
+  # author association does not show repository access. So ask the API for
+  # the reviewer's permission. `.permission` reports maintain as write.
+  reviewer:
+    name: check reviewer access
+    if: github.event_name == 'pull_request_review' && github.event.review.state == 'approved'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      allowed: ${{ steps.access.outputs.allowed }}
+    steps:
+      - name: Require write access
+        id: access
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEWER: ${{ github.event.review.user.login }}
+        # An API error fails this job, so a broken check shows up as a red
+        # check and not as a lint run that silently never starts.
+        run: |
+          set -euo pipefail
+          permission=$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${REVIEWER}/permission" --jq .permission)
+          echo "${REVIEWER} has ${permission} access"
+          case "$permission" in
+            admin|write) echo "allowed=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "allowed=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+
   lint:
     name: fmt and clippy
-    # Anyone can leave an approving review on a public repository, so only an
-    # approval from someone with write access starts the job.
+    needs: reviewer
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.review.state == 'approved' &&
-       contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.review.author_association))
+      !cancelled() &&
+      (github.event_name == 'workflow_dispatch' || needs.reviewer.outputs.allowed == 'true')
+    # Job level, so that a review that does not start lint cannot cancel a
+    # run that a maintainer started. A new approval cancels the older run.
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
