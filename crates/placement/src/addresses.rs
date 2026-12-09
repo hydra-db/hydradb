@@ -54,7 +54,9 @@ impl FromStr for NodeAddresses {
 fn validate_address(address: &str) -> Result<(), NodeAddressesError> {
     let invalid = || NodeAddressesError::InvalidAddress(address.to_string());
     let (host, port) = address.rsplit_once(':').ok_or_else(invalid)?;
-    if host.is_empty() || port.is_empty() || port.parse::<u16>().is_err() {
+    // A bare IPv6 host like `2001:db8::1` would read its last segment as the port.
+    let bare_ipv6 = host.contains(':') && !(host.starts_with('[') && host.ends_with(']'));
+    if host.is_empty() || bare_ipv6 || port.parse::<u16>().is_err() {
         return Err(invalid());
     }
     Ok(())
@@ -101,6 +103,8 @@ mod tests {
             "node-0=host:port",
             "node-0=:7687",
             "node-0=127.0.0.1:17687,node-1=hostB",
+            "node-0=2001:db8::1",
+            "node-0=::1",
         ] {
             assert!(
                 matches!(raw.parse::<NodeAddresses>(), Err(NodeAddressesError::InvalidAddress(_))),
