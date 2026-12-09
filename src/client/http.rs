@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tower_http::cors::{AllowOrigin, CorsLayer};
+use ulid::Ulid;
 
 use super::service::{
     ClientBookmark, ClientQueryCredentials, ClientQueryPage, ClientQueryRequest, ClientQueryService, ClientQuerySession, ClientQueryTarget,
@@ -909,6 +910,10 @@ async fn execute_query_inner(
             .collect::<std::result::Result<BTreeMap<_, _>, HttpApiError>>()?,
     );
     let mut request = ClientQueryRequest::new(target, query_id, body.query).with_query_parameters(parameters);
+    // query_id is an ephemeral request handle, and the auto-assigned counter
+    // restarts at 1 with the process, so it must never become the durable
+    // mutation identity. Mint a globally unique one instead, as Bolt does.
+    request = request.with_server_generated_mutation_idempotency_key(format!("http-mutation-v1-{}", Ulid::new()));
     let page_size = body.page_size.unwrap_or(state.default_page_size);
     let cursor = body.cursor.map(QueryCursorToken::new);
     #[cfg(feature = "query-telemetry")]
@@ -1664,5 +1669,121 @@ mod cors_tests {
         let response = preflight(addr, "http://localhost:8765").await;
         assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(header(&response, "access-control-allow-origin"), None);
+    }
+}
+
+#[cfg(test)]
+mod mutation_idempotency_tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use tokio::sync::Mutex;
+    use ulid::Ulid;
+
+    use super::{ClientHttpServer, HttpQueryServerConfig, GRAPH_NAMESPACE_HEADER};
+    use crate::client::service::{ClientQueryService, ClientQueryServiceConfig};
+    use crate::{
+        GraphId, GraphScope, NamespaceId, NamespacePath, QueryCellClient, QueryColumn, QueryContext, QueryCursorToken, QueryResultPage,
+        QueryResultSet, QueryRow, QueryTransportScopeGrant, QueryValue, Result, StaticQueryTransportScopeAuthorizer,
+    };
+
+    /// Records the durable mutation identity each query reaches the cell with.
+    #[derive(Default)]
+    struct IdempotencyKeyRecorder {
+        keys: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl QueryCellClient for IdempotencyKeyRecorder {
+        async fn execute_cypher_rows(&self, context: QueryContext, _query: &str) -> Result<QueryResultSet> {
+            self.keys.lock().await.push(context.idempotency_key);
+            Ok(
+                QueryResultSet::new(vec![QueryColumn::new("n")], vec![QueryRow::new(vec![QueryValue::Count(1)])])
+                    .with_read_epoch(11)
+                    .with_storage_sequence(11),
+            )
+        }
+
+        async fn execute_cypher_rows_page(
+            &self,
+            context: QueryContext,
+            _query: &str,
+            _cursor: Option<QueryCursorToken>,
+            _page_size: usize,
+        ) -> Result<QueryResultPage> {
+            self.keys.lock().await.push(context.idempotency_key);
+            Ok(QueryResultPage::new(
+                vec![QueryColumn::new("n")],
+                vec![QueryRow::new(vec![QueryValue::Count(1)])],
+                None,
+            ))
+        }
+
+        async fn current_storage_sequence(&self, _scope: &GraphScope, _cell_id: &str) -> Result<Option<crate::StorageSequence>> {
+            Ok(Some(11))
+        }
+    }
+
+    fn http_service(client: Arc<IdempotencyKeyRecorder>) -> ClientQueryService {
+        let scope = GraphScope::new(
+            NamespacePath::new([NamespaceId::new("acme").unwrap()]).unwrap(),
+            GraphId::new("social").unwrap(),
+        );
+        let authorizer = StaticQueryTransportScopeAuthorizer::new()
+            .with_bearer_grant("http-secret", QueryTransportScopeGrant::read_graph(scope))
+            .unwrap();
+        ClientQueryService::new(
+            client,
+            ClientQueryServiceConfig::default()
+                .with_required_bearer_token("http-secret")
+                .with_scope_authorizer(Arc::new(authorizer)),
+        )
+        .unwrap()
+    }
+
+    /// The auto-assigned `http-query-N` counter restarts with the process and a
+    /// caller-supplied `query_id` is only a request handle, so neither may become
+    /// the durable mutation identity — that is how a post-restart write collides
+    /// with a stale idempotency record and is silently absorbed.
+    #[tokio::test]
+    async fn http_query_ids_never_become_durable_mutation_identities() {
+        let backend = Arc::new(IdempotencyKeyRecorder::default());
+        let server = ClientHttpServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            http_service(Arc::clone(&backend)),
+            HttpQueryServerConfig::default().insecure_allow_plaintext(),
+        )
+        .await
+        .unwrap();
+        let url = format!("http://{}/v1/graphs/social/query", server.local_addr());
+        let client = reqwest::Client::new();
+        for body in [
+            serde_json::json!({ "cell_id": "cell-a", "query": "MATCH (n {id: 1}) RETURN n.id" }),
+            serde_json::json!({ "cell_id": "cell-a", "query": "MATCH (n {id: 1}) RETURN n.id" }),
+            serde_json::json!({ "cell_id": "cell-a", "query_id": "caller-request-7", "query": "MATCH (n {id: 1}) RETURN n.id" }),
+        ] {
+            let response = client
+                .post(&url)
+                .bearer_auth("http-secret")
+                .header(GRAPH_NAMESPACE_HEADER, "acme")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK, "{}", response.text().await.unwrap());
+        }
+
+        let keys = backend.keys.lock().await;
+        assert_eq!(keys.len(), 3);
+        assert_ne!(keys[0], keys[1]);
+        assert_ne!(keys[2], "caller-request-7");
+        for key in keys.iter() {
+            let encoded = key
+                .strip_prefix("http-mutation-v1-")
+                .expect("generated keys use the versioned namespace");
+            encoded.parse::<Ulid>().expect("generated key contains a ULID");
+        }
+        drop(keys);
+        server.stop().await.unwrap();
     }
 }
