@@ -1,4 +1,5 @@
 mod conformance_support;
+mod paged_rows;
 
 use conformance_support::{experimental, legacy};
 use hydradb_cypher_tck_harness::{
