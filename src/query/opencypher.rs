@@ -1216,9 +1216,10 @@ const MAX_QUERY_NESTING_DEPTH: usize = 16;
 // worker (see `parse_off_async_worker`). Shallower parses stay inline.
 const OFFLOAD_PARSE_DEPTH: usize = 8;
 
-// Parses above `OFFLOAD_PARSE_DEPTH` that may run or wait at once. One runs
-// at a time and takes at most about 0.8 s, so the last one waits about 3 s.
-const MAX_DEEP_PARSES: usize = 4;
+// Parses above `OFFLOAD_PARSE_DEPTH` that may run or wait at once. Each one
+// holds a thread, and 32 is far below tokio's 512 blocking threads. A burst of
+// valid deep queries still parses: one runs at a time, mostly in about 0.2 s.
+const MAX_DEEP_PARSES: usize = 32;
 
 /// The deepest expression nesting in `query`, as libcypher-parser pays for it.
 ///
