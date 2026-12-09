@@ -470,9 +470,12 @@ impl RuntimeConfig {
         self.bolt_node_addresses
             .iter()
             .filter(|(node_id, _)| **node_id != self.node_id)
-            .filter_map(|(node_id, address)| {
-                let (host, _bolt_port) = address.rsplit_once(':')?;
-                Some((node_id.clone(), format!("{host}:{port}")))
+            .map(|(node_id, address)| {
+                // `NodeAddresses` is only built by a parser that requires
+                // host:port. Fail loudly if that ever stops holding rather
+                // than silently dropping a replication peer.
+                let (host, _bolt_port) = address.rsplit_once(':').expect("node address has a port");
+                (node_id.clone(), format!("{host}:{port}"))
             })
             .collect()
     }
