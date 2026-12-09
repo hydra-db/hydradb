@@ -143,6 +143,10 @@ sudo apt-get update
 sudo apt-get install -y build-essential clang libclang-dev cmake pkg-config \
   libcypher-parser-dev libgraphblas-dev python3-venv curl git
 cargo install just --locked
+
+# No distro packages LAGraph. This builds the pinned release as a static archive
+# in about a minute; step 3 exports LAGRAPH_LIB_DIR so build.rs can find it.
+bash scripts/install_lagraph.sh "$HOME/.local/lagraph"
 ```
 
 `libcypher-parser` is not in homebrew-core; the `cleishm/neo4j/` prefix adds the
@@ -157,12 +161,16 @@ toolchain works; `rust-toolchain.toml` pins `channel = "stable"`.
 ### 2. Verify the native libraries
 
 ```bash
+# Linux: step 3 records this too; this shell does not have it yet.
+if [ "$(uname -s)" = Linux ]; then export LAGRAPH_LIB_DIR="$HOME/.local/lagraph/lib"; fi
 just native-check
 ```
 
-Silence and exit 0 mean both resolved. It compiles nothing: it runs
-`pkg-config --exists cypher-parser` and a `test -f` for `libgraphblas`. Do not
-proceed past a failure here — everything after it will fail more confusingly.
+Silence and exit 0 mean all of them resolved. It compiles nothing: it runs
+`pkg-config --exists cypher-parser`, a `test -f` for `libgraphblas` and, on
+Linux, looks for `liblagraph` under `LAGRAPH_LIB_DIR`, through pkg-config, then
+on the linker path. Do not proceed past a failure here — everything after it
+will fail more confusingly.
 
 ### 3. Write the environment file
 
@@ -184,6 +192,10 @@ export SGK_VENV=/tmp/sgk-venv      # created in step 5; used by steps 6 and 8
 if command -v brew >/dev/null; then
   export BINDGEN_EXTRA_CLANG_ARGS="-I$(brew --prefix)/include"
   export LIBRARY_PATH="$(brew --prefix)/lib"
+fi
+# Linux: where step 1 installed LAGraph. Homebrew bundles it on macOS.
+if [ "$(uname -s)" = Linux ]; then
+  export LAGRAPH_LIB_DIR="$HOME/.local/lagraph/lib"
 fi
 EOF
 ```
@@ -374,6 +386,7 @@ deeper.
 | `curl: (7) Failed to connect ... 19091` | `graph-node` runs in the **foreground** and never returns. That is it working. Start it in its own shell. |
 | `cannot close database reader while snapshots are active` | A `GraphSnapshot` is still alive when `close()` runs. Drop it first. Fixed on current `main`; appears on older commits. |
 | `No available formula with the name "libcypher-parser"` | Not in homebrew-core. `brew install cleishm/neo4j/libcypher-parser`. |
+| `unable to find library -llagraph` on Linux | LAGraph is missing or `LAGRAPH_LIB_DIR` is unset. Run `scripts/install_lagraph.sh` and export it (steps 1 and 3). `just check` passes without it because it never links. |
 
 ## Things that will mislead you
 

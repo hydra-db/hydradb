@@ -135,13 +135,15 @@ production, use the [Helm chart](#kubernetes), which defaults to this image.
 ### Prerequisites
 
 Building from source needs Rust 1.99+, a C/C++ toolchain, `libcypher-parser`,
-and SuiteSparse GraphBLAS. [`just`](https://github.com/casey/just) runs the
-recipes. On Ubuntu or WSL:
+SuiteSparse GraphBLAS and LAGraph. [`just`](https://github.com/casey/just) runs
+the recipes. On Ubuntu or WSL:
 
 ```bash
 sudo apt-get install -y build-essential clang libclang-dev cmake pkg-config \
   libcypher-parser-dev libgraphblas-dev curl git python3 python3-venv
 ```
+
+No distro packages LAGraph, so on Linux it is built from the checkout below.
 
 On macOS: `brew install just cmake pkg-config llvm suite-sparse` and
 `brew install cleishm/neo4j/libcypher-parser`. Install Rust from
@@ -154,9 +156,16 @@ native-dependency setup and the common build and startup failure modes.
 git clone https://github.com/hydra-db/hydradb.git
 cd hydradb
 
-just native-check   # confirms cypher-parser and GraphBLAS are discoverable
+# Linux only: a static LAGraph archive built against the system GraphBLAS.
+bash scripts/install_lagraph.sh "$HOME/.local/lagraph"
+export LAGRAPH_LIB_DIR="$HOME/.local/lagraph/lib"
+
+just native-check   # confirms cypher-parser, GraphBLAS and LAGraph are discoverable
 just check          # compiles every default-feature target
 ```
+
+Keep `LAGRAPH_LIB_DIR` exported in any shell that builds, or linking fails with
+`unable to find library -llagraph`.
 
 `bash scripts/runtime_smoke.sh` then builds `graph-node`, starts it, and
 exercises Bolt and HTTP against a throwaway store, printing `runtime-smoke-ok`.

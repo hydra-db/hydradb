@@ -424,6 +424,16 @@ native-check:
     else
       test -f /opt/homebrew/lib/libgraphblas.dylib || test -f /usr/local/lib/libgraphblas.dylib
     fi
+    # No distro packages LAGraph, so Linux looks where build.rs does: under
+    # LAGRAPH_LIB_DIR, through pkg-config, then on the default linker path.
+    # Homebrew's suite-sparse bundles it on macOS.
+    if [ "$(uname -s)" = Linux ] \
+      && ! ls "${LAGRAPH_LIB_DIR:-/nonexistent}"/liblagraph.* >/dev/null 2>&1 \
+      && ! pkg-config --exists LAGraph \
+      && ! ldconfig -p 2>/dev/null | grep -i liblagraph >/dev/null; then
+      echo "LAGraph not found: run scripts/install_lagraph.sh <prefix> and export LAGRAPH_LIB_DIR=<prefix>/lib" >&2
+      exit 1
+    fi
 
 # Ordered as `ci.yml` orders it: format, then every lint, then the compile-only
 # configurations, then the tests. Lints first because they are the cheapest way
