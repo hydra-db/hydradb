@@ -99,10 +99,10 @@ impl GraphShard {
         })?;
         let mut rows = rows.into_iter().skip(skip).collect::<Vec<_>>();
         if let Some(limit) = context.result_window.limit {
-            ensure_limit("query_result_limit", limit as u64, self.limits.max_query_result_vertices as u64)?;
+            ensure_limit("query_result_limit", limit as u64, self.limits.max_query_result_rows as u64)?;
             rows.truncate(limit);
         } else {
-            ensure_limit("query_result_rows", rows.len() as u64, self.limits.max_query_result_vertices as u64)?;
+            ensure_limit("query_result_rows", rows.len() as u64, self.limits.max_query_result_rows as u64)?;
         }
 
         let result = QueryResultSet::new(columns, rows).with_read_epoch(read_epoch);

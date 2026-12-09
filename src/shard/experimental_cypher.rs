@@ -249,7 +249,7 @@ async fn execute_experimental_cypher_rows_inner(
         ensure_limit(
             "experimental_cypher_result_limit",
             limit as u64,
-            shard.limits.max_query_result_vertices as u64,
+            shard.limits.max_query_result_rows as u64,
         )?;
     }
     // The request's window cuts the result before its status is chosen, so a
@@ -259,7 +259,7 @@ async fn execute_experimental_cypher_rows_inner(
         ensure_limit(
             "experimental_cypher_result_rows",
             outcome.result.rows.len() as u64,
-            shard.limits.max_query_result_vertices as u64,
+            shard.limits.max_query_result_rows as u64,
         )?;
     }
     // The GQL-status objects (ISO/IEC 39075 §4.9) ride on the result set to

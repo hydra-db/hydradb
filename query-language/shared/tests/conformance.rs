@@ -1,12 +1,17 @@
 mod conformance_support;
 
 use conformance_support::{experimental, legacy};
+use hydradb::{
+    lower_cypher_ast, plan_physical, CypherEngineMode, GraphError, GraphLimits, GraphShard, PhysicalPlanningContext, QueryContext,
+};
+use hydradb_cypher_parser_antlr::parse_cypher25;
 use hydradb_cypher_tck_harness::{
     lifecycle::{Adapter, QueryOutcome},
     steps::Kind,
     values::Value,
 };
-use std::collections::BTreeMap;
+use slatedb::object_store::memory::InMemory;
+use std::{collections::BTreeMap, sync::Arc};
 
 #[tokio::test]
 async fn production_adapters_execute_reads_and_shared_transactional_writes() {
@@ -137,6 +142,73 @@ async fn production_adapters_execute_reads_and_shared_transactional_writes() {
         }
         adapter.close(session).await.expect("close graph");
     }
+}
+
+/// A vertex can appear in many rows, so a row result answers to the row cap and
+/// not the vertex cap. Four edges into two targets return four rows that name
+/// two vertices, and every route a row query can take must agree on that, with
+/// and without a result window. The graph-plan executor only takes a single
+/// labelled node pattern so far, so it returns the four vertices as rows.
+#[tokio::test]
+async fn row_results_answer_to_the_row_cap_not_the_vertex_cap() {
+    const EDGE_ROWS: &str = "MATCH (s)-[:E]->(t) RETURN t.id AS id";
+    const NODE_ROWS: &str = "MATCH (n:V) RETURN n.id AS id";
+
+    async fn seeded(path: &str, max_query_result_vertices: usize, max_query_result_rows: usize) -> GraphShard {
+        let limits = GraphLimits {
+            max_query_result_vertices,
+            max_query_result_rows,
+            ..GraphLimits::default()
+        };
+        let shard = GraphShard::open_standalone_writer_with_limits(path, Arc::new(InMemory::new()), limits)
+            .await
+            .expect("open shard");
+        for (src, dst) in [(1, 2), (1, 3), (4, 2), (4, 3)] {
+            let create = format!("CREATE (s:V {{id: {src}}})-[:E]->(t:V {{id: {dst}}})");
+            shard
+                .execute_cypher(QueryContext::new("cell-0", format!("row-cap-{src}-{dst}")), &create)
+                .await
+                .expect("seed edge");
+        }
+        shard
+    }
+
+    async fn rows(shard: &GraphShard, route: &str, limit: Option<usize>) -> Result<usize, GraphError> {
+        let context = QueryContext::new("cell-0", format!("row-cap-{route}")).with_result_window(0, limit);
+        let result = match route {
+            "planner" => {
+                let document = parse_cypher25(NODE_ROWS).expect("parse");
+                let logical = lower_cypher_ast(&document).expect("lower");
+                let physical = plan_physical(&logical, &PhysicalPlanningContext::default()).expect("plan");
+                shard.execute_graph_physical_plan(context, physical).await
+            }
+            "experimental" => {
+                let context = context.with_cypher_engine(CypherEngineMode::Experimental);
+                shard.execute_cypher_rows(context, EDGE_ROWS).await
+            }
+            _ => shard.execute_cypher_rows(context, EDGE_ROWS).await,
+        };
+        result.map(|result| result.rows.len())
+    }
+
+    let vertex_tight = seeded("graph/row-cap-vertex-tight", 1, 100).await;
+    let row_tight = seeded("graph/row-cap-row-tight", 100, 3).await;
+    for route in ["legacy", "experimental", "planner"] {
+        for limit in [None, Some(4)] {
+            let admitted = rows(&vertex_tight, route, limit).await;
+            assert!(
+                matches!(admitted, Ok(4)),
+                "{route} {limit:?}: four rows must pass a vertex cap of one: {admitted:?}"
+            );
+            let rejected = rows(&row_tight, route, limit).await;
+            assert!(
+                matches!(rejected, Err(GraphError::AdmissionRejected { .. })),
+                "{route} {limit:?}: four rows must fail a row cap of three: {rejected:?}"
+            );
+        }
+    }
+    vertex_tight.close().await.expect("close shard");
+    row_tight.close().await.expect("close shard");
 }
 
 #[tokio::test]

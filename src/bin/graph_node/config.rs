@@ -110,6 +110,7 @@ pub struct RuntimeConfig {
     pub max_query_scan_edges: u64,
     pub max_artifact_build_edges: u64,
     pub max_query_result_vertices: usize,
+    pub max_query_result_rows: usize,
     pub write_back_chunk: usize,
     pub write_back_sweep_grace_ms: u64,
     pub max_query_runtime_ms: u64,
@@ -193,6 +194,15 @@ impl RuntimeConfig {
         // of the `SnapshotAhead` that names the cell and both epochs. Rejecting
         // the inversion here keeps that failure a config error at startup
         // rather than a 30s kill in staging with nothing in the logs.
+        let max_query_result_vertices = parse_usize(
+            &values,
+            "GRAPH_MAX_QUERY_RESULT_VERTICES",
+            GraphLimits::default().max_query_result_vertices,
+        )?;
+        // Row results were bounded by the vertex cap until the two were split,
+        // so an unset row cap follows it and a node tuned before the split
+        // keeps the bound it had.
+        let max_query_result_rows = parse_usize(&values, "GRAPH_MAX_QUERY_RESULT_ROWS", max_query_result_vertices)?;
         let max_query_runtime_ms = parse_u64(&values, "GRAPH_MAX_QUERY_RUNTIME_MS", 30_000)?;
         let max_bookmark_wait_ms = parse_u64(&values, "GRAPH_MAX_BOOKMARK_WAIT_MS", 2_000)?;
         if max_bookmark_wait_ms >= max_query_runtime_ms {
@@ -337,11 +347,8 @@ impl RuntimeConfig {
                 "GRAPH_MAX_ARTIFACT_BUILD_EDGES",
                 GraphLimits::default().max_artifact_build_edges,
             )?,
-            max_query_result_vertices: parse_usize(
-                &values,
-                "GRAPH_MAX_QUERY_RESULT_VERTICES",
-                GraphLimits::default().max_query_result_vertices,
-            )?,
+            max_query_result_vertices,
+            max_query_result_rows,
             write_back_chunk: parse_usize(&values, "GRAPH_WRITE_BACK_CHUNK", GraphLimits::default().write_back_chunk)?,
             write_back_sweep_grace_ms: parse_u64_allow_zero(
                 &values,
@@ -377,6 +384,7 @@ impl RuntimeConfig {
                 max_query_scan_edges: self.max_query_scan_edges,
                 max_artifact_build_edges: self.max_artifact_build_edges,
                 max_query_result_vertices: self.max_query_result_vertices,
+                max_query_result_rows: self.max_query_result_rows,
                 write_back_chunk: self.write_back_chunk,
                 write_back_sweep_grace_ms: self.write_back_sweep_grace_ms,
                 max_query_runtime_ms: Some(self.max_query_runtime_ms),
