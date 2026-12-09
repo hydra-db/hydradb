@@ -11,7 +11,7 @@ pub enum GraphError {
     #[error("slatedb error: {0}")]
     Slate(#[from] slatedb::Error),
     #[cfg(feature = "datafusion-cypher-engine")]
-    #[error("DataFusion graph provider error: {0}")]
+    #[error("graph provider error: {0}")]
     DataFusionProvider(#[from] hydradb_graph_provider::GraphProviderError),
     #[error("object store error: {0}")]
     ObjectStore(#[from] slatedb::object_store::Error),
