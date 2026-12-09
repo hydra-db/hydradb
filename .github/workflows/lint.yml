@@ -1,0 +1,63 @@
+name: Lint
+
+# Runs `cargo fmt --check` and `cargo clippy` through the justfile recipes.
+#
+# It does not run on every push. It runs when a maintainer approves the pull
+# request, so that CI time goes only to changes that a maintainer has read.
+# A fork pull request gets a read-only token and no secrets on this event,
+# which is fine: this job needs neither. A maintainer can also start it by
+# hand from the Actions tab.
+#
+# The default feature set needs no native libraries for clippy: nothing links,
+# and bindgen runs only under `opencypher`. So no apt packages or LAGraph here.
+
+on:
+  pull_request_review:
+    types: [submitted]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The review state is in the key so that a later comment review, whose run is
+# skipped, does not cancel a lint run that an approval started.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event.review.state }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: fmt and clippy
+    # Anyone can leave an approving review on a public repository, so only an
+    # approval from someone with write access starts the job.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.review.state == 'approved' &&
+       contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.review.author_association))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install just
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y just
+
+      # Reads rust-toolchain.toml, which pins the version and adds rustfmt and clippy.
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check formatting
+        run: just fmt-check
+
+      - name: Run clippy
+        run: just clippy
