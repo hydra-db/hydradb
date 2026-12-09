@@ -1662,7 +1662,7 @@ pub(crate) fn valid_control_bearer(headers: &HeaderMap, expected: &str) -> bool 
     scheme.eq_ignore_ascii_case("bearer")
         && !supplied.is_empty()
         && !expected.is_empty()
-        && bool::from(supplied.as_bytes().ct_eq(expected.as_bytes()))
+        && hydradb::constant_time_secret_eq(supplied, expected)
 }
 
 /// 200 exactly when the heartbeat publisher would publish.
