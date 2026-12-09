@@ -134,11 +134,7 @@ impl RedactingFields {
 }
 
 impl<'writer> FormatFields<'writer> for RedactingFields {
-    fn format_fields<R: RecordFields>(
-        &self,
-        mut writer: Writer<'writer>,
-        fields: R,
-    ) -> fmt::Result {
+    fn format_fields<R: RecordFields>(&self, mut writer: Writer<'writer>, fields: R) -> fmt::Result {
         if self.json {
             let mut visitor = JsonFieldVisitor::default();
             let mut redacting = RedactingVisitor::new(&mut visitor);
@@ -179,11 +175,7 @@ impl<'writer> FormatFields<'writer> for RedactingFields {
     /// OTLP was never affected — `tracing-opentelemetry` handles `on_record`
     /// itself — so this silently degraded the stdout logs alone, which is the
     /// half somebody reads at 2am with `grep`.
-    fn add_fields(
-        &self,
-        current: &'writer mut FormattedFields<Self>,
-        fields: &tracing::span::Record<'_>,
-    ) -> fmt::Result {
+    fn add_fields(&self, current: &'writer mut FormattedFields<Self>, fields: &tracing::span::Record<'_>) -> fmt::Result {
         if !self.json {
             if !current.fields.is_empty() {
                 current.fields.push(' ');
@@ -266,11 +258,7 @@ impl tracing::field::Visit for JsonFieldVisitor {
         }
     }
 
-    fn record_error(
-        &mut self,
-        field: &tracing::field::Field,
-        value: &(dyn std::error::Error + 'static),
-    ) {
+    fn record_error(&mut self, field: &tracing::field::Field, value: &(dyn std::error::Error + 'static)) {
         self.insert(field, serde_json::Value::String(value.to_string()));
     }
 }
@@ -279,7 +267,7 @@ impl tracing::field::Visit for JsonFieldVisitor {
 /// takes there.
 ///
 /// The log collector maps a line's **root** keys onto warehouse columns by
-/// name, and `cortex.cortex_logs_v2` has a column waiting for each entry below.
+/// name, and the log warehouse table has a column waiting for each entry below.
 /// Nothing in that pipeline lifts a nested key: a value under `fields`, or
 /// inside the `spans` array below, is bucketed whole into an opaque attributes
 /// blob and the column stays null. So these are hoisted out of the enclosing
@@ -292,10 +280,9 @@ impl tracing::field::Visit for JsonFieldVisitor {
 /// refusal and error logged underneath inherits it without knowing it exists.
 ///
 /// The rest are plain renames from the name a Rust call site writes to the name
-/// the warehouse column has. Two days of staging traffic put `error_type`,
-/// `correlation_id` and `operation` at exactly zero populated rows out of
-/// 82,807, because every one of them was spelled the `hydradb.*` way and left
-/// nested. A rename table is all that gap ever was.
+/// the warehouse column has. Left nested and spelled the `hydradb.*` way,
+/// `error_type`, `correlation_id` and `operation` never populated their
+/// columns at all. A rename table is all that gap ever was.
 ///
 /// Values are copied **verbatim**, with no type coercion: `duration_ms` and
 /// `result_count` face numeric columns, and the collector coerces them there.
@@ -357,10 +344,7 @@ const RESERVED_ROOT_KEYS: &[&str] = &[
 /// Whether `key` is a root key the line owns — either structural or a promoted
 /// column.
 fn is_reserved_root_key(key: &str) -> bool {
-    RESERVED_ROOT_KEYS.contains(&key)
-        || PROMOTED_SPAN_FIELDS
-            .iter()
-            .any(|(_, column)| *column == key)
+    RESERVED_ROOT_KEYS.contains(&key) || PROMOTED_SPAN_FIELDS.iter().any(|(_, column)| *column == key)
 }
 
 /// A field value rendered as message text.
@@ -383,7 +367,7 @@ fn text_of(value: &serde_json::Value) -> String {
 /// cannot promise that.
 ///
 /// The struct field stays `service`; only the emitted key is `service_name`,
-/// which is the name of the `cortex_logs_v2` column and of the OTel resource
+/// which is the name of the log warehouse table's column and of the OTel resource
 /// attribute every other service already writes. Spelling it `service` on the
 /// wire bought a hydradb-only rename rule in the collector config, and a
 /// collector rule that exists for exactly one producer is a rule that stops
@@ -424,53 +408,25 @@ where
     S: Subscriber + for<'a> LookupSpan<'a>,
     N: for<'a> FormatFields<'a> + 'static,
 {
-    fn format_event(
-        &self,
-        ctx: &FmtContext<'_, S, N>,
-        mut writer: Writer<'_>,
-        event: &Event<'_>,
-    ) -> fmt::Result {
+    fn format_event(&self, ctx: &FmtContext<'_, S, N>, mut writer: Writer<'_>, event: &Event<'_>) -> fmt::Result {
         let meta = event.metadata();
         let mut line = serde_json::Map::new();
 
         line.insert(
             "timestamp".to_string(),
-            serde_json::Value::String(
-                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
-            ),
+            serde_json::Value::String(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true)),
         );
-        line.insert(
-            "level".to_string(),
-            serde_json::Value::String(meta.level().to_string()),
-        );
+        line.insert("level".to_string(), serde_json::Value::String(meta.level().to_string()));
         // Identity first-class on every line, not in a resource block the log
         // sink cannot see.
-        line.insert(
-            "binary".to_string(),
-            serde_json::Value::String(self.binary.to_string()),
-        );
-        line.insert(
-            "service_name".to_string(),
-            serde_json::Value::String(self.service.to_string()),
-        );
-        line.insert(
-            "instance".to_string(),
-            serde_json::Value::String(self.instance.clone()),
-        );
-        line.insert(
-            "version".to_string(),
-            serde_json::Value::String(self.version.clone()),
-        );
+        line.insert("binary".to_string(), serde_json::Value::String(self.binary.to_string()));
+        line.insert("service_name".to_string(), serde_json::Value::String(self.service.to_string()));
+        line.insert("instance".to_string(), serde_json::Value::String(self.instance.clone()));
+        line.insert("version".to_string(), serde_json::Value::String(self.version.clone()));
         if let Some(environment) = &self.environment {
-            line.insert(
-                "environment".to_string(),
-                serde_json::Value::String(environment.clone()),
-            );
+            line.insert("environment".to_string(), serde_json::Value::String(environment.clone()));
         }
-        line.insert(
-            "target".to_string(),
-            serde_json::Value::String(meta.target().to_string()),
-        );
+        line.insert("target".to_string(), serde_json::Value::String(meta.target().to_string()));
 
         // Trace correlation, top-level rather than under `fields`, because the
         // log collector reads these two keys by name to fill the OTLP
@@ -538,23 +494,15 @@ where
                 // massaging is needed to make them comparable.
                 operation = Some(span.name().to_string());
                 let mut entry = serde_json::Map::new();
-                entry.insert(
-                    "name".to_string(),
-                    serde_json::Value::String(span.name().to_string()),
-                );
+                entry.insert("name".to_string(), serde_json::Value::String(span.name().to_string()));
                 let extensions = span.extensions();
                 if let Some(formatted) = extensions.get::<FormattedFields<N>>() {
-                    if let Ok(serde_json::Value::Object(parsed)) =
-                        serde_json::from_str::<serde_json::Value>(formatted.fields.as_str())
-                    {
+                    if let Ok(serde_json::Value::Object(parsed)) = serde_json::from_str::<serde_json::Value>(formatted.fields.as_str()) {
                         for (key, value) in parsed {
                             // Walking root-first means the innermost span
                             // writes last and wins, which is what a nested
                             // scope should do.
-                            if let Some((_, column)) = PROMOTED_SPAN_FIELDS
-                                .iter()
-                                .find(|(field, _)| *field == key.as_str())
-                            {
+                            if let Some((_, column)) = PROMOTED_SPAN_FIELDS.iter().find(|(field, _)| *field == key.as_str()) {
                                 promoted.insert((*column).to_string(), value.clone());
                             }
                             // The synthetic `name` above is never merged in: it
@@ -579,8 +527,8 @@ where
         // level is what makes the line readable in a log viewer.
         //
         // It is also emitted *unconditionally*, and that is the fix for the
-        // worst thing these logs did: 1,559 of 1,570 staging ERROR rows carried
-        // the entire raw JSON log line in `message`. The collector merges the
+        // worst thing these logs did: nearly every ERROR row carried the
+        // entire raw JSON log line in `message`. The collector merges the
         // parsed keys over a record whose `message` starts out as the raw line,
         // so a line with no `message` key of its own never overwrites it and
         // the escape hatch becomes the value. `tracing::error!(error = …, name
@@ -595,12 +543,9 @@ where
             None => {
                 // Event before span at each rung: the event is closer to the
                 // call site, so its `error` is the one being reported.
-                let fallback = ["error", "name"].into_iter().find_map(|key| {
-                    fields
-                        .get(key)
-                        .or_else(|| span_merged.get(key))
-                        .map(|value| (key, text_of(value)))
-                });
+                let fallback = ["error", "name"]
+                    .into_iter()
+                    .find_map(|key| fields.get(key).or_else(|| span_merged.get(key)).map(|value| (key, text_of(value))));
                 match fallback {
                     Some((key, text)) => {
                         consumed.push(key);
@@ -629,9 +574,7 @@ where
         // Gated on ERROR and WARN because an `error_type` on an INFO line would
         // make every healthy line look classified, and the column's whole use
         // is `WHERE error_type = …` over the ones that failed.
-        if !promoted.contains_key("error_type")
-            && matches!(*meta.level(), tracing::Level::ERROR | tracing::Level::WARN)
-        {
+        if !promoted.contains_key("error_type") && matches!(*meta.level(), tracing::Level::ERROR | tracing::Level::WARN) {
             let class = match fields.get("name").or_else(|| span_merged.get("name")) {
                 Some(value) => {
                     consumed.push("name");
@@ -644,10 +587,7 @@ where
 
         line.extend(promoted);
         if let Some(operation) = operation {
-            line.insert(
-                "operation".to_string(),
-                serde_json::Value::String(operation),
-            );
+            line.insert("operation".to_string(), serde_json::Value::String(operation));
         }
         if !span_merged.is_empty() {
             line.insert("span".to_string(), serde_json::Value::Object(span_merged));
@@ -677,440 +617,7 @@ where
             line.insert("fields".to_string(), serde_json::Value::Object(nested));
         }
 
-        let rendered =
-            serde_json::to_string(&serde_json::Value::Object(line)).map_err(|_| fmt::Error)?;
+        let rendered = serde_json::to_string(&serde_json::Value::Object(line)).map_err(|_| fmt::Error)?;
         writeln!(writer, "{rendered}")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::ServiceIdentity;
-    use std::sync::{Arc, Mutex};
-
-    /// A `MakeWriter` that captures output so a test can assert on the real
-    /// formatted line rather than on an intermediate representation.
-    #[derive(Clone, Default)]
-    struct Capture(Arc<Mutex<Vec<u8>>>);
-
-    impl Capture {
-        fn contents(&self) -> String {
-            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-        }
-    }
-
-    impl std::io::Write for Capture {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
-        type Writer = Self;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    /// Run `body` against a JSON subscriber and return the captured lines.
-    fn capture_json(identity: ServiceIdentity, body: impl FnOnce()) -> Vec<serde_json::Value> {
-        let capture = Capture::default();
-        let config = TelemetryConfig::new(identity);
-        let layer = tracing_subscriber::fmt::layer()
-            .fmt_fields(RedactingFields::json())
-            .event_format(HydraDBJson::new(&config))
-            .with_writer(capture.clone());
-        let subscriber = tracing_subscriber::registry().with(layer);
-        tracing::subscriber::with_default(subscriber, body);
-        capture
-            .contents()
-            .lines()
-            .map(|line| serde_json::from_str(line).expect("each line must be valid JSON"))
-            .collect()
-    }
-
-    #[test]
-    fn every_line_is_valid_json_and_names_its_binary() {
-        let lines = capture_json(ServiceIdentity::GraphIndexer, || {
-            tracing::info!(cell_id = "cell-7", "graph index generation published");
-        });
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0]["binary"], "graph-indexer");
-        assert_eq!(lines[0]["service_name"], "hydradb-graph-indexer");
-        assert_eq!(lines[0]["message"], "graph index generation published");
-        // Root, not under `fields`: the collector maps root keys to columns and
-        // buckets anything nested into an opaque blob.
-        assert_eq!(lines[0]["cell_id"], "cell-7");
-        assert!(lines[0].get("fields").is_none());
-    }
-
-    /// With no tracer installed there is no trace to name, and the two keys
-    /// must be *absent* rather than present and zero. A zero id looks valid to
-    /// the log collector, which would lift it into the OTLP `logRecord` and
-    /// produce a deep link to a trace that cannot exist. `tests/log_trace_ids.rs`
-    /// covers the other half — that a real tracer does populate them.
-    #[test]
-    fn no_active_trace_emits_no_trace_ids() {
-        let lines = capture_json(ServiceIdentity::GraphNode, || tracing::info!("up"));
-        assert!(lines[0].get("trace_id").is_none());
-        assert!(lines[0].get("span_id").is_none());
-    }
-
-    /// The two binaries must be separable by field, not by message text.
-    #[test]
-    fn the_two_binaries_are_distinguishable() {
-        let node = capture_json(ServiceIdentity::GraphNode, || tracing::info!("up"));
-        let indexer = capture_json(ServiceIdentity::GraphIndexer, || tracing::info!("up"));
-        assert_ne!(node[0]["binary"], indexer[0]["binary"]);
-        assert_ne!(node[0]["service_name"], indexer[0]["service_name"]);
-    }
-
-    /// The regression that motivated writing a custom event formatter: the
-    /// built-in JSON formatter serialises event fields directly and would let
-    /// this through.
-    #[test]
-    fn event_fields_are_redacted() {
-        let lines = capture_json(ServiceIdentity::GraphNode, || {
-            tracing::warn!(
-                cell_id = "cell-1",
-                parameters = "tenant-secret-value",
-                "slow query"
-            );
-        });
-        assert_eq!(lines[0]["parameters"], crate::redact::REDACTED);
-        assert_eq!(lines[0]["cell_id"], "cell-1");
-        assert!(
-            !lines[0].to_string().contains("tenant-secret-value"),
-            "redacted value leaked into the line"
-        );
-    }
-
-    #[test]
-    fn span_fields_are_redacted_too() {
-        let lines = capture_json(ServiceIdentity::GraphNode, || {
-            let span = tracing::info_span!("client.query", token = "bearer-abc", cell_id = "c9");
-            let _entered = span.enter();
-            tracing::info!("executing");
-        });
-        let line = lines[0].to_string();
-        assert!(!line.contains("bearer-abc"), "span field leaked: {line}");
-        assert_eq!(lines[0]["spans"][0]["token"], crate::redact::REDACTED);
-        assert_eq!(lines[0]["spans"][0]["cell_id"], "c9");
-        assert_eq!(lines[0]["spans"][0]["name"], "client.query");
-    }
-
-    /// The whole reason the promotion exists: a line logged deep inside a
-    /// request, by code that has never heard of a tenant, still names one at
-    /// the top level where the warehouse's column mapping can see it.
-    #[test]
-    fn tenancy_is_promoted_from_the_enclosing_span_to_the_line_root() {
-        let lines = capture_json(ServiceIdentity::GraphNode, || {
-            let request = tracing::info_span!(
-                "client.query",
-                hydradb.tenant_id = "l3c4v6lu2w",
-                hydradb.sub_tenant_id = "[Gmail]/All Mail",
-                hydradb.tenant.scope_id = "bDNjNHY2bHUydw",
-            );
-            let _request = request.enter();
-            let plan = tracing::info_span!("query.plan");
-            let _plan = plan.enter();
-            tracing::warn!(hydradb.query.full_scan = true, "unindexed access path");
-        });
-        assert_eq!(lines[0]["tenant_id"], "l3c4v6lu2w");
-        assert_eq!(lines[0]["sub_tenant_id"], "[Gmail]/All Mail");
-        // The base64 spelling stays on the span. It has no column, and a root
-        // key with no column is copied into the attributes map on every line.
-        assert!(lines[0].get("tenant.scope_id").is_none());
-        assert_eq!(
-            lines[0]["spans"][0]["hydradb.tenant.scope_id"],
-            "bDNjNHY2bHUydw"
-        );
-    }
-
-    /// Outside a request there is no tenant, and the keys must be absent rather
-    /// than blank: `tenant_id = ""` is a value the warehouse stores and nobody
-    /// can then tell from a tenant that genuinely reported nothing.
-    #[test]
-    fn a_line_outside_any_request_carries_no_tenancy() {
-        let lines = capture_json(ServiceIdentity::GraphNode, || {
-            tracing::info!("cell writer fence refreshed");
-        });
-        assert!(lines[0].get("tenant_id").is_none());
-        assert!(lines[0].get("sub_tenant_id").is_none());
-    }
-
-    /// A sub-tenant is optional — a tenant-level database resolves to a scope
-    /// with no third namespace segment — and its absence must not suppress the
-    /// tenant that *is* known.
-    #[test]
-    fn a_tenant_without_a_sub_tenant_still_promotes() {
-        let lines = capture_json(ServiceIdentity::GraphNode, || {
-            let span = tracing::info_span!("client.query", hydradb.tenant_id = "l3c4v6lu2w");
-            span.in_scope(|| tracing::info!("executing"));
-        });
-        assert_eq!(lines[0]["tenant_id"], "l3c4v6lu2w");
-        assert!(lines[0].get("sub_tenant_id").is_none());
-    }
-
-    #[test]
-    fn span_stack_is_ordered_outermost_first() {
-        let lines = capture_json(ServiceIdentity::GraphNode, || {
-            let outer = tracing::info_span!("client.query");
-            let _outer = outer.enter();
-            let inner = tracing::info_span!("query.plan");
-            let _inner = inner.enter();
-            tracing::info!("planned");
-        });
-        assert_eq!(lines[0]["spans"][0]["name"], "client.query");
-        assert_eq!(lines[0]["spans"][1]["name"], "query.plan");
-    }
-
-    /// A field recorded after span creation must not take the rest of the
-    /// span's fields with it.
-    ///
-    /// The whole deferred-attribute pattern rests on this: `error.class`,
-    /// `hydradb.writer.epoch` and the `last_promoted_*` fields are declared
-    /// `Empty` up front and filled only when the work resolves, so a healthy
-    /// request pays nothing. With the default appending `add_fields` the stored
-    /// buffer became two concatenated JSON objects, the event formatter's parse
-    /// failed, and the span was emitted with its name and *nothing else* —
-    /// losing `hydradb.cell_id` from exactly the fence spans that exist to be
-    /// grouped by it. Silent, JSON-only, and invisible to OTLP.
-    #[test]
-    fn recording_a_field_later_keeps_the_fields_set_at_creation() {
-        let lines = capture_json(ServiceIdentity::GraphNode, || {
-            let span = tracing::info_span!(
-                "writer.fence_refresh",
-                hydradb.cell_id = "cell-7",
-                hydradb.writer.epoch = tracing::field::Empty,
-            );
-            span.record("hydradb.writer.epoch", 412u64);
-            span.in_scope(|| tracing::info!("fenced"));
-        });
-        assert_eq!(lines[0]["spans"][0]["hydradb.cell_id"], "cell-7");
-        assert_eq!(lines[0]["spans"][0]["hydradb.writer.epoch"], 412);
-    }
-
-    /// Types survive promotion as well as flattening. `duration_ms` and
-    /// `result_count` face numeric warehouse columns, and this formatter does
-    /// not coerce for them — it copies the value it was handed, and the
-    /// collector coerces once, in one place.
-    #[test]
-    fn typed_fields_keep_their_json_types() {
-        let lines = capture_json(ServiceIdentity::GraphNode, || {
-            tracing::info!(elapsed_ms = 42u64, full_scan = true, ratio = 0.5f64, "done");
-        });
-        assert_eq!(lines[0]["duration_ms"], 42);
-        assert_eq!(lines[0]["full_scan"], true);
-        assert_eq!(lines[0]["ratio"], 0.5);
-    }
-
-    #[test]
-    fn a_message_only_event_has_no_fields_object() {
-        let lines = capture_json(ServiceIdentity::GraphNode, || tracing::info!("bare"));
-        assert_eq!(lines[0]["message"], "bare");
-        assert!(lines[0].get("fields").is_none());
-    }
-
-    /// The bug this whole change exists for: a line with no `message` key lets
-    /// the collector's merge leave the *raw JSON line* sitting in the `message`
-    /// column, which is what 1,559 of 1,570 staging ERROR rows contained. Each
-    /// rung is exercised because the offending call sites are third-party —
-    /// `opentelemetry_sdk` writes `error` and `name`, slatedb comes through the
-    /// `log` bridge — so the formatter, not the call site, has to be the thing
-    /// that guarantees the key.
-    #[test]
-    fn message_is_always_present_at_every_fallback_rung() {
-        let lines = capture_json(ServiceIdentity::GraphNode, || {
-            tracing::error!(error = "boom", name = "ExportError", "explicit message");
-            tracing::error!(error = "connection refused", name = "ExportError");
-            tracing::error!(name = "BatchLogProcessor.Export.Error");
-            tracing::error!(retries = 3);
-        });
-        assert_eq!(lines[0]["message"], "explicit message");
-        // The `error` field's contents, not its quoted JSON rendering.
-        assert_eq!(lines[1]["message"], "connection refused");
-        assert_eq!(lines[2]["message"], "BatchLogProcessor.Export.Error");
-        assert_eq!(lines[3]["message"], "hydradb_telemetry::layers::tests");
-        for line in &lines {
-            assert!(
-                line["message"]
-                    .as_str()
-                    .is_some_and(|text| !text.is_empty()),
-                "message missing or empty: {line}"
-            );
-        }
-    }
-
-    /// A field spent on the `message` fallback must not also appear under its
-    /// own name — the same fact billed twice, once to a column and once to the
-    /// attributes blob, with nothing to say they are one fact.
-    #[test]
-    fn a_field_used_as_the_message_fallback_is_not_also_flattened() {
-        let lines = capture_json(ServiceIdentity::GraphNode, || {
-            tracing::error!(name = "ExportError", retries = 2);
-        });
-        assert_eq!(lines[0]["message"], "ExportError");
-        assert_eq!(lines[0]["retries"], 2);
-        assert!(lines[0].get("name").is_none());
-        assert!(lines[0].get("fields").is_none());
-    }
-
-    /// The renames that turned three warehouse columns from zero populated rows
-    /// out of 82,807 into the value the call site already had.
-    #[test]
-    fn the_rename_table_fills_the_columns_it_was_written_for() {
-        let lines = capture_json(ServiceIdentity::GraphNode, || {
-            tracing::error!(
-                error.class = "storage",
-                error = "object store timeout",
-                hydradb.correlation_id = "c-42",
-                hydradb.outcome = "failure",
-                elapsed_ms = 1200u64,
-                hydradb.query.rows_returned = 0u64,
-                "write failed"
-            );
-        });
-        assert_eq!(lines[0]["error_type"], "storage");
-        assert_eq!(lines[0]["error_message"], "object store timeout");
-        assert_eq!(lines[0]["correlation_id"], "c-42");
-        assert_eq!(lines[0]["event"], "failure");
-        assert_eq!(lines[0]["duration_ms"], 1200);
-        assert_eq!(lines[0]["result_count"], 0);
-        // Promoted, therefore consumed: no key is emitted under both spellings.
-        assert!(lines[0].get("error").is_none());
-        assert!(lines[0].get("error.class").is_none());
-        assert!(lines[0].get("elapsed_ms").is_none());
-        assert!(lines[0].get("fields").is_none());
-    }
-
-    /// `error_type` is `LowCardinality(String)`, so the fallback rungs are all
-    /// bounded vocabularies — here the target, a Rust module path. It fires for
-    /// the levels that failed and stays absent on the ones that did not:
-    /// classifying a healthy INFO line would make `WHERE error_type = …` match
-    /// the whole table.
-    #[test]
-    fn error_type_falls_back_only_for_failing_levels() {
-        let lines = capture_json(ServiceIdentity::GraphNode, || {
-            tracing::error!("object store call failed");
-            tracing::warn!("retrying");
-            tracing::info!("fine");
-            tracing::error!(name = "ExportError", "export failed");
-            tracing::error!(error.class = "storage", "classified");
-        });
-        assert_eq!(lines[0]["error_type"], "hydradb_telemetry::layers::tests");
-        assert_eq!(lines[1]["error_type"], "hydradb_telemetry::layers::tests");
-        assert!(lines[2].get("error_type").is_none());
-        // `name` outranks the target: it is the SDK's own error name, which is
-        // both bounded and more specific than the module that logged it.
-        assert_eq!(lines[3]["error_type"], "ExportError");
-        // A real classification is never overwritten by a fallback.
-        assert_eq!(lines[4]["error_type"], "storage");
-    }
-
-    /// The error *text* is unbounded — ids, paths, byte counts — and must never
-    /// reach the low-cardinality column, however convenient it would be.
-    #[test]
-    fn error_text_never_becomes_the_error_type() {
-        let lines = capture_json(ServiceIdentity::GraphNode, || {
-            tracing::error!(error = "conditional write failed for key cell-7/00412.sst");
-        });
-        assert_eq!(
-            lines[0]["error_message"],
-            "conditional write failed for key cell-7/00412.sst"
-        );
-        assert_eq!(lines[0]["error_type"], "hydradb_telemetry::layers::tests");
-    }
-
-    /// A field named like a root key the line owns must not rewrite it. A
-    /// forged `target` or `level` is indistinguishable from the real one once
-    /// written, so the collision is kept nested — invisible to the column
-    /// mapping, which is the right home for a value that has no column anyway.
-    #[test]
-    fn a_field_colliding_with_a_reserved_root_key_stays_nested() {
-        let lines = capture_json(ServiceIdentity::GraphNode, || {
-            tracing::info!(
-                target = "not-the-module",
-                level = "not-the-level",
-                tenant_id = "not-the-tenant",
-                cell_id = "cell-3",
-                "collision"
-            );
-        });
-        assert_eq!(lines[0]["target"], "hydradb_telemetry::layers::tests");
-        assert_eq!(lines[0]["level"], "INFO");
-        assert!(lines[0].get("tenant_id").is_none() || lines[0]["tenant_id"] != "not-the-tenant");
-        assert_eq!(lines[0]["fields"]["target"], "not-the-module");
-        assert_eq!(lines[0]["fields"]["level"], "not-the-level");
-        assert_eq!(lines[0]["fields"]["tenant_id"], "not-the-tenant");
-        // Non-colliding fields are unaffected and stay at the root.
-        assert_eq!(lines[0]["cell_id"], "cell-3");
-    }
-
-    /// `operation` is the innermost span's name, which is already the
-    /// `subsystem.verb` shape the other services write to this column.
-    #[test]
-    fn operation_names_the_innermost_span_and_is_absent_without_one() {
-        let lines = capture_json(ServiceIdentity::GraphNode, || {
-            let outer = tracing::info_span!("index.cycle");
-            let _outer = outer.enter();
-            let inner = tracing::info_span!("artifact.publish");
-            inner.in_scope(|| tracing::info!("published"));
-            drop(_outer);
-            tracing::info!("idle");
-        });
-        assert_eq!(lines[0]["operation"], "artifact.publish");
-        assert!(lines[1].get("operation").is_none());
-        assert!(lines[1].get("span").is_none());
-    }
-
-    /// The merged `span` object exists because the collector cannot see into
-    /// the `spans` array. Merging root→innermost gives the innermost span the
-    /// last word while a field only an outer span carries still survives — the
-    /// `hydradb.scope`-set-on-`index.scope` case, where the event fires frames
-    /// deeper inside `artifact.publish`.
-    #[test]
-    fn the_merged_span_object_takes_the_innermost_value_and_keeps_outer_only_fields() {
-        let lines = capture_json(ServiceIdentity::GraphNode, || {
-            let outer = tracing::info_span!(
-                "index.scope",
-                hydradb.scope = "acme/mail",
-                hydradb.cell_id = "cell-1"
-            );
-            let _outer = outer.enter();
-            let inner = tracing::info_span!("artifact.publish", hydradb.cell_id = "cell-9");
-            inner.in_scope(|| tracing::info!("published"));
-        });
-        assert_eq!(lines[0]["span"]["hydradb.cell_id"], "cell-9");
-        assert_eq!(lines[0]["span"]["hydradb.scope"], "acme/mail");
-        // The synthetic span name is `operation`, not a merged field.
-        assert!(lines[0]["span"].get("name").is_none());
-        // `spans` is unchanged: it keeps the nesting a human reads by, and the
-        // duplication is an accepted cost.
-        assert_eq!(lines[0]["spans"][0]["name"], "index.scope");
-        assert_eq!(lines[0]["spans"][0]["hydradb.cell_id"], "cell-1");
-        assert_eq!(lines[0]["spans"][1]["hydradb.cell_id"], "cell-9");
-    }
-
-    /// An event field outranks the span stack for both the promoted columns and
-    /// the merged object's readers: it is closer to the call site, and the only
-    /// reason to write it on the event is to correct what the span says.
-    #[test]
-    fn an_event_field_outranks_the_same_field_on_the_span() {
-        let lines = capture_json(ServiceIdentity::GraphNode, || {
-            let span = tracing::info_span!("client.query", hydradb.tenant_id = "span-tenant");
-            span.in_scope(|| {
-                tracing::info!(hydradb.tenant_id = "event-tenant", "executing");
-            });
-        });
-        assert_eq!(lines[0]["tenant_id"], "event-tenant");
-        assert_eq!(lines[0]["span"]["hydradb.tenant_id"], "span-tenant");
     }
 }

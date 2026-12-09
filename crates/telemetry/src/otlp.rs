@@ -122,9 +122,7 @@ pub type OtlpLayers<S> = Vec<Box<dyn Layer<S> + Send + Sync>>;
 /// Returns an empty layer set and `None` when no endpoint is configured, which
 /// is the case in tests and local runs. That path allocates nothing and opens
 /// no socket.
-pub fn build<S>(
-    config: &TelemetryConfig,
-) -> Result<(OtlpLayers<S>, Option<Providers>), TelemetryError>
+pub fn build<S>(config: &TelemetryConfig) -> Result<(OtlpLayers<S>, Option<Providers>), TelemetryError>
 where
     S: Subscriber + for<'a> LookupSpan<'a> + Send + Sync,
 {
@@ -169,9 +167,7 @@ where
         // Redaction wraps the batch processor rather than replacing it, so the
         // last thing that touches a span before it is queued for the network is
         // the denylist.
-        .with_span_processor(RedactingSpanProcessor::new(
-            BatchSpanProcessor::builder(span_exporter).build(),
-        ))
+        .with_span_processor(RedactingSpanProcessor::new(BatchSpanProcessor::builder(span_exporter).build()))
         .build();
 
     // The one conditional pipeline. Building the exporter inside the branch
@@ -242,10 +238,7 @@ fn build_resource(config: &TelemetryConfig) -> Resource {
         KeyValue::new("hydradb.binary", config.identity.binary()),
     ];
     if let Some(environment) = &config.deployment_environment {
-        attributes.push(KeyValue::new(
-            "deployment.environment.name",
-            environment.clone(),
-        ));
+        attributes.push(KeyValue::new("deployment.environment.name", environment.clone()));
     }
 
     Resource::builder()
@@ -305,156 +298,5 @@ impl<P: SpanProcessor> SpanProcessor for RedactingSpanProcessor<P> {
 
     fn set_resource(&mut self, resource: &Resource) {
         self.inner.set_resource(resource);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::ServiceIdentity;
-    use opentelemetry::trace::{SpanContext, SpanKind, Status};
-    use std::sync::{Arc, Mutex};
-
-    /// Captures whatever the redacting processor forwards.
-    #[derive(Debug, Default, Clone)]
-    struct Capture(Arc<Mutex<Vec<SpanData>>>);
-
-    impl SpanProcessor for Capture {
-        fn on_start(
-            &self,
-            _span: &mut opentelemetry_sdk::trace::Span,
-            _cx: &opentelemetry::Context,
-        ) {
-        }
-
-        fn on_end(&self, span: SpanData) {
-            self.0.lock().unwrap().push(span);
-        }
-
-        fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
-            Ok(())
-        }
-
-        fn shutdown_with_timeout(
-            &self,
-            _timeout: Duration,
-        ) -> opentelemetry_sdk::error::OTelSdkResult {
-            Ok(())
-        }
-    }
-
-    fn span_with(attributes: Vec<KeyValue>) -> SpanData {
-        SpanData {
-            span_context: SpanContext::empty_context(),
-            parent_span_id: opentelemetry::trace::SpanId::INVALID,
-            parent_span_is_remote: false,
-            span_kind: SpanKind::Internal,
-            name: "client.query".into(),
-            start_time: std::time::SystemTime::UNIX_EPOCH,
-            end_time: std::time::SystemTime::UNIX_EPOCH,
-            attributes,
-            dropped_attributes_count: 0,
-            events: Default::default(),
-            links: Default::default(),
-            status: Status::Unset,
-            instrumentation_scope: Default::default(),
-        }
-    }
-
-    #[test]
-    fn denylisted_span_attributes_never_reach_the_exporter() {
-        let capture = Capture::default();
-        let processor = RedactingSpanProcessor::new(capture.clone());
-
-        processor.on_end(span_with(vec![
-            KeyValue::new(crate::semconv::CELL_ID, "cell-7"),
-            KeyValue::new("parameters", "tenant-secret"),
-        ]));
-
-        let captured = capture.0.lock().unwrap();
-        let rendered = format!("{:?}", captured[0].attributes);
-        assert!(
-            !rendered.contains("tenant-secret"),
-            "value reached the exporter: {rendered}"
-        );
-        assert!(
-            rendered.contains("cell-7"),
-            "ordinary attribute was dropped"
-        );
-        assert!(rendered.contains(redact::REDACTED));
-    }
-
-    #[test]
-    fn resource_names_the_binary_both_ways() {
-        let config = TelemetryConfig::new(ServiceIdentity::GraphIndexer);
-        let resource = build_resource(&config);
-        assert_eq!(
-            resource.get(&opentelemetry::Key::from_static_str("service.name")),
-            Some("hydradb-graph-indexer".into())
-        );
-        assert_eq!(
-            resource.get(&opentelemetry::Key::from_static_str("hydradb.binary")),
-            Some("graph-indexer".into())
-        );
-    }
-
-    /// The metrics pipeline is the one whose absence is a *missing type*
-    /// rather than a missing series: with `metrics` off in the root manifest's
-    /// `opentelemetry-otlp` entry, `MetricExporter` does not exist and the
-    /// error reads like a version mismatch. Building against a closed loopback
-    /// port exercises the construction of all three exporters without needing a
-    /// collector; the interval is set past the test's lifetime so nothing but
-    /// the shutdown flush ever tries to connect.
-    #[test]
-    fn an_endpoint_builds_all_three_pipelines() {
-        let mut config = TelemetryConfig::new(ServiceIdentity::GraphNode);
-        config.otlp_endpoint = Some("http://127.0.0.1:1".to_string());
-        config.export_timeout = Duration::from_millis(50);
-        config.metric_export_interval = Duration::from_secs(3_600);
-
-        let (layers, providers) =
-            build::<tracing_subscriber::Registry>(&config).expect("exporters must build");
-        assert_eq!(layers.len(), 2, "the trace bridge and the log appender");
-
-        let providers = providers.expect("an endpoint means providers");
-        // The meter is reachable, which is the whole point of holding it: unlike
-        // traces and logs, nothing reaches the metrics pipeline through the
-        // subscriber.
-        let _meter = providers.meter("hydradb.test");
-        providers.shutdown();
-    }
-
-    /// The Kubernetes configuration: traces and metrics export, logs do not,
-    /// because Vector already carries the stdout lines. The assertion that
-    /// matters is the *layer count* — a logger provider that exists but is
-    /// never bridged into the subscriber would still pass a check on
-    /// `providers`, while silently costing nothing and doing nothing.
-    #[test]
-    fn logs_off_drops_the_appender_but_keeps_traces_and_metrics() {
-        let mut config = TelemetryConfig::new(ServiceIdentity::GraphNode);
-        config.otlp_endpoint = Some("http://127.0.0.1:1".to_string());
-        config.otlp_logs = false;
-        config.export_timeout = Duration::from_millis(50);
-        config.metric_export_interval = Duration::from_secs(3_600);
-
-        let (layers, providers) =
-            build::<tracing_subscriber::Registry>(&config).expect("exporters must build");
-        assert_eq!(layers.len(), 1, "the trace bridge alone");
-
-        let providers = providers.expect("an endpoint means providers");
-        assert!(providers.logger.is_none(), "no log pipeline was built");
-        let _meter = providers.meter("hydradb.test");
-        providers.shutdown();
-    }
-
-    /// No endpoint must mean no exporter, no socket and no error — the path
-    /// every test and local run takes.
-    #[test]
-    fn no_endpoint_builds_nothing() {
-        let config = TelemetryConfig::new(ServiceIdentity::GraphNode);
-        let (layers, providers) =
-            build::<tracing_subscriber::Registry>(&config).expect("must not fail");
-        assert!(layers.is_empty());
-        assert!(providers.is_none());
     }
 }

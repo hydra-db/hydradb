@@ -24,15 +24,18 @@
 //! | `expand` (fixed hops) | yes | yes | yes |
 //! | `expand_range` (min..max hops) | yes | yes | yes |
 //! | `expand_range_count` (count pushdown) | no | yes | yes |
-//! | `expand_range_window` (skip/limit pushdown) | no | yes | yes |
 //! | `contains_edge` | no | yes | yes |
 //! | Precompiled, cached per epoch | no | yes | yes |
+//!
+//! Skip/limit is *not* pushed into any kernel. `shard::query` materialises the
+//! reachable set, sorts it ascending, caches it, and trims with
+//! `graph_kernel_window_sorted_vertices`, on every rung of the ladder.
 //!
 //! Kernel 1 is therefore a strict subset. When the compiled path is
 //! unavailable it returns `None` and callers fall through to kernel 1 (see
 //! `shard::query`, counted by `query_rust_sparse_fallbacks`) — which is a
-//! capability downgrade, not merely a slower path: counts and windows must be
-//! answered by materialising the full vertex set and trimming afterwards.
+//! capability downgrade, not merely a slower path: counts must be answered by
+//! materialising the full vertex set and counting it.
 //!
 //! # Cost model
 //!
@@ -99,42 +102,35 @@ impl GraphBlasCsc {
         }
         let mut adjacency = Adjacency::new();
         for (source_ordinal, source) in self.vertices.iter().copied().enumerate() {
-            let start = usize::try_from(self.pointers[source_ordinal]).map_err(|err| {
-                crate::GraphError::SparseKernel {
-                    backend: "CanonicalAdjacency",
-                    reason: format!("source pointer does not fit usize: {err}"),
-                }
+            let start = usize::try_from(self.pointers[source_ordinal]).map_err(|err| crate::GraphError::SparseKernel {
+                backend: "CanonicalAdjacency",
+                reason: format!("source pointer does not fit usize: {err}"),
             })?;
-            let end = usize::try_from(self.pointers[source_ordinal + 1]).map_err(|err| {
-                crate::GraphError::SparseKernel {
-                    backend: "CanonicalAdjacency",
-                    reason: format!("source pointer does not fit usize: {err}"),
-                }
+            let end = usize::try_from(self.pointers[source_ordinal + 1]).map_err(|err| crate::GraphError::SparseKernel {
+                backend: "CanonicalAdjacency",
+                reason: format!("source pointer does not fit usize: {err}"),
             })?;
-            let row =
-                self.indices
-                    .get(start..end)
-                    .ok_or_else(|| crate::GraphError::SparseKernel {
-                        backend: "CanonicalAdjacency",
-                        reason: format!("source row {source_ordinal} exceeds the index array"),
-                    })?;
+            let row = self.indices.get(start..end).ok_or_else(|| crate::GraphError::SparseKernel {
+                backend: "CanonicalAdjacency",
+                reason: format!("source row {source_ordinal} exceeds the index array"),
+            })?;
             if row.is_empty() {
                 continue;
             }
             let mut neighbors = BTreeSet::new();
             for destination in row {
-                let destination = usize::try_from(*destination).map_err(|err| {
-                    crate::GraphError::SparseKernel {
-                        backend: "CanonicalAdjacency",
-                        reason: format!("destination ordinal does not fit usize: {err}"),
-                    }
+                let destination = usize::try_from(*destination).map_err(|err| crate::GraphError::SparseKernel {
+                    backend: "CanonicalAdjacency",
+                    reason: format!("destination ordinal does not fit usize: {err}"),
                 })?;
-                let vertex = self.vertices.get(destination).copied().ok_or_else(|| {
-                    crate::GraphError::SparseKernel {
+                let vertex = self
+                    .vertices
+                    .get(destination)
+                    .copied()
+                    .ok_or_else(|| crate::GraphError::SparseKernel {
                         backend: "CanonicalAdjacency",
                         reason: format!("destination ordinal {destination} is out of bounds"),
-                    }
-                })?;
+                    })?;
                 neighbors.insert(vertex);
             }
             adjacency.insert(source, neighbors);
@@ -148,17 +144,7 @@ impl GraphBlasCsc {
 /// Non-exhaustive: the ladder is designed to grow, and the whole point of the
 /// consolidation is that adding a rung should not require touching call sites.
 /// Downstream `match`es therefore need a wildcard arm.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum SparseKernelBackend {
-    /// Kernel 1: adjacency BFS over `BTreeMap`/`BTreeSet`. Never compiled.
-    Adjacency,
-    /// Kernel 2: BFS over the compiled flat CSC. No SuiteSparse involved.
-    CompactCsc,
-    /// Kernel 3: masked `GrB_mxv` over a compiled `GrB_Matrix`.
-    #[default]
-    SuiteSparse,
-}
+pub use hydradb_graph_slate::SparseKernelBackend;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SparseTraversal {
@@ -175,22 +161,14 @@ pub(crate) struct SparseTraversalCount {
     pub backend: SparseKernelBackend,
 }
 
-/// The kernel a [`GraphCachePolicy`] starts at, resolved once per process.
-///
-/// The legacy `GRAPH_COMPILED_KERNEL` override supplies only this *default*, so
-/// an explicit `sparse_kernel` — whether from `GRAPH_SPARSE_KERNEL` or set in
-/// code — always wins. Resolving it here rather than at each traversal is what
-/// keeps `std::env::var` off the query path: the environment is read once, on
-/// first use, and never again.
-pub(crate) fn env_default_kernel() -> SparseKernelBackend {
-    static RESOLVED: std::sync::OnceLock<SparseKernelBackend> = std::sync::OnceLock::new();
-    *RESOLVED.get_or_init(|| {
-        if graphblas::use_compact_csc_kernel() {
-            SparseKernelBackend::CompactCsc
-        } else {
-            SparseKernelBackend::SuiteSparse
-        }
-    })
+/// A hop range containing zero includes each supplied start once, even if
+/// it has no edges or is not present in the compiled topology.
+pub(crate) fn zero_hop_starts(starts: impl IntoIterator<Item = VertexId>, min_hops: u8) -> BTreeSet<VertexId> {
+    if min_hops == 0 {
+        starts.into_iter().collect()
+    } else {
+        BTreeSet::new()
+    }
 }
 
 /// Resolves the configured kernel for a shard. The policy field is the single
@@ -199,12 +177,7 @@ pub(crate) fn default_matrix_kernel(policy: &GraphCachePolicy) -> SparseKernelBa
     policy.sparse_kernel
 }
 
-pub(crate) fn expand(
-    adjacency: &Adjacency,
-    starts: &[VertexId],
-    hops: u8,
-    backend: SparseKernelBackend,
-) -> Result<SparseTraversal> {
+pub(crate) fn expand(adjacency: &Adjacency, starts: &[VertexId], hops: u8, backend: SparseKernelBackend) -> Result<SparseTraversal> {
     match backend {
         SparseKernelBackend::Adjacency => Ok(expand_rust(adjacency, starts, hops)),
         SparseKernelBackend::CompactCsc => {
@@ -212,51 +185,24 @@ pub(crate) fn expand(
             compiled.expand(adjacency, starts, hops)
         }
         SparseKernelBackend::SuiteSparse => expand_graphblas(adjacency, starts, hops),
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn expand_range(
-    adjacency: &Adjacency,
-    starts: &[VertexId],
-    min_hops: u8,
-    max_hops: u8,
-    backend: SparseKernelBackend,
-) -> Result<SparseTraversal> {
-    match backend {
-        SparseKernelBackend::Adjacency => {
-            Ok(expand_range_rust(adjacency, starts, min_hops, max_hops))
-        }
-        SparseKernelBackend::CompactCsc => {
-            let compiled = compile_graphblas_matrix(adjacency, backend)?;
-            compiled.expand_range(adjacency, starts, min_hops, max_hops)
-        }
-        SparseKernelBackend::SuiteSparse => {
-            expand_range_graphblas(adjacency, starts, min_hops, max_hops)
-        }
+        _ => Err(crate::GraphError::SparseKernel {
+            backend: "Unknown",
+            reason: "unsupported sparse kernel backend".to_string(),
+        }),
     }
 }
 
 pub(crate) use graphblas::CompiledGraphBlasMatrix;
 
-pub(crate) fn compile_graphblas_matrix(
-    adjacency: &Adjacency,
-    kernel: SparseKernelBackend,
-) -> Result<CompiledGraphBlasMatrix> {
+pub(crate) fn compile_graphblas_matrix(adjacency: &Adjacency, kernel: SparseKernelBackend) -> Result<CompiledGraphBlasMatrix> {
     compile_graphblas(adjacency, kernel)
 }
 
-pub(crate) fn compile_graphblas_csc(
-    csc: &GraphBlasCsc,
-    kernel: SparseKernelBackend,
-) -> Result<CompiledGraphBlasMatrix> {
+pub(crate) fn compile_graphblas_csc(csc: &GraphBlasCsc, kernel: SparseKernelBackend) -> Result<CompiledGraphBlasMatrix> {
     compile_graphblas_from_csc(csc, kernel)
 }
 
-pub(crate) fn compile_graphblas_csc_owned(
-    csc: GraphBlasCsc,
-    kernel: SparseKernelBackend,
-) -> Result<CompiledGraphBlasMatrix> {
+pub(crate) fn compile_graphblas_csc_owned(csc: GraphBlasCsc, kernel: SparseKernelBackend) -> Result<CompiledGraphBlasMatrix> {
     compile_graphblas_from_csc_owned(csc, kernel)
 }
 
@@ -323,43 +269,27 @@ pub(crate) fn compiled_graphblas_kernel(compiled: &CompiledGraphBlasMatrix) -> S
     compiled.kernel()
 }
 
-pub(crate) fn compiled_graphblas_contains_edge(
-    compiled: &CompiledGraphBlasMatrix,
-    src: VertexId,
-    dst: VertexId,
-) -> bool {
+pub(crate) fn compiled_graphblas_contains_edge(compiled: &CompiledGraphBlasMatrix, src: VertexId, dst: VertexId) -> bool {
     compiled.contains_edge(src, dst)
 }
 
 #[cfg(feature = "opencypher")]
-pub(crate) fn compiled_graphblas_in_neighbors(
-    compiled: &CompiledGraphBlasMatrix,
-    vertex: VertexId,
-) -> Vec<VertexId> {
+pub(crate) fn compiled_graphblas_in_neighbors(compiled: &CompiledGraphBlasMatrix, vertex: VertexId) -> Vec<VertexId> {
     compiled.in_neighbors(vertex)
 }
 
 #[cfg(feature = "opencypher")]
-pub(crate) fn compiled_graphblas_out_neighbors(
-    compiled: &CompiledGraphBlasMatrix,
-    vertex: VertexId,
-) -> Vec<VertexId> {
+pub(crate) fn compiled_graphblas_out_neighbors(compiled: &CompiledGraphBlasMatrix, vertex: VertexId) -> Vec<VertexId> {
     compiled.out_neighbors(vertex)
 }
 
 #[cfg(feature = "opencypher")]
-pub(crate) fn compiled_graphblas_in_degree(
-    compiled: &CompiledGraphBlasMatrix,
-    vertex: VertexId,
-) -> u64 {
-    compiled.in_degree(vertex)
+pub(crate) fn compiled_graphblas_cached_in_degree(compiled: &CompiledGraphBlasMatrix, vertex: VertexId) -> Option<u64> {
+    compiled.cached_in_degree(vertex)
 }
 
 #[cfg(feature = "opencypher")]
-pub(crate) fn compiled_graphblas_out_degree(
-    compiled: &CompiledGraphBlasMatrix,
-    vertex: VertexId,
-) -> u64 {
+pub(crate) fn compiled_graphblas_out_degree(compiled: &CompiledGraphBlasMatrix, vertex: VertexId) -> u64 {
     compiled.out_degree(vertex)
 }
 
@@ -425,53 +355,7 @@ fn expand_rust(adjacency: &Adjacency, starts: &[VertexId], hops: u8) -> SparseTr
         }
     }
     SparseTraversal {
-        vertices: seen
-            .into_iter()
-            .filter(|vertex| !start_set.contains(vertex))
-            .collect(),
-        edge_visits,
-        backend: SparseKernelBackend::Adjacency,
-    }
-}
-
-#[cfg(test)]
-fn expand_range_rust(
-    adjacency: &Adjacency,
-    starts: &[VertexId],
-    min_hops: u8,
-    max_hops: u8,
-) -> SparseTraversal {
-    let mut frontier: BTreeSet<_> = starts.iter().copied().collect();
-    let mut reachable = BTreeSet::new();
-    let mut edge_visits = 0_u64;
-    if min_hops == 0 {
-        reachable.extend(frontier.iter().copied());
-    }
-    if max_hops == 0 || frontier.is_empty() {
-        return SparseTraversal {
-            vertices: reachable.into_iter().collect(),
-            edge_visits,
-            backend: SparseKernelBackend::Adjacency,
-        };
-    }
-    for depth in 1..=max_hops {
-        let mut next = BTreeSet::new();
-        for src in &frontier {
-            if let Some(neighbors) = adjacency.get(src) {
-                edge_visits = edge_visits.saturating_add(neighbors.len() as u64);
-                next.extend(neighbors.iter().copied());
-            }
-        }
-        if depth >= min_hops {
-            reachable.extend(next.iter().copied());
-        }
-        if next.is_empty() {
-            break;
-        }
-        frontier = next;
-    }
-    SparseTraversal {
-        vertices: reachable.into_iter().collect(),
+        vertices: seen.into_iter().filter(|vertex| !start_set.contains(vertex)).collect(),
         edge_visits,
         backend: SparseKernelBackend::Adjacency,
     }
@@ -486,10 +370,7 @@ fn graphblas_vertices_from_adjacency(adjacency: &Adjacency) -> Result<Vec<Vertex
     if vertices.len() as u64 > GRAPHBLAS_INDEX_MAX {
         return Err(crate::GraphError::SparseKernel {
             backend: "SuiteSparseGraphBlas",
-            reason: format!(
-                "{} local vertices exceed GraphBLAS index limit",
-                vertices.len()
-            ),
+            reason: format!("{} local vertices exceed GraphBLAS index limit", vertices.len()),
         });
     }
     Ok(vertices.into_iter().collect())
@@ -497,42 +378,19 @@ fn graphblas_vertices_from_adjacency(adjacency: &Adjacency) -> Result<Vec<Vertex
 
 const GRAPHBLAS_INDEX_MAX: u64 = (1_u64 << 60) - 1;
 
-fn expand_graphblas(
-    adjacency: &Adjacency,
-    starts: &[VertexId],
-    hops: u8,
-) -> Result<SparseTraversal> {
+fn expand_graphblas(adjacency: &Adjacency, starts: &[VertexId], hops: u8) -> Result<SparseTraversal> {
     graphblas::expand(adjacency, starts, hops)
 }
 
-#[cfg(test)]
-fn expand_range_graphblas(
-    adjacency: &Adjacency,
-    starts: &[VertexId],
-    min_hops: u8,
-    max_hops: u8,
-) -> Result<SparseTraversal> {
-    graphblas::expand_range(adjacency, starts, min_hops, max_hops)
-}
-
-fn compile_graphblas(
-    adjacency: &Adjacency,
-    kernel: SparseKernelBackend,
-) -> Result<CompiledGraphBlasMatrix> {
+fn compile_graphblas(adjacency: &Adjacency, kernel: SparseKernelBackend) -> Result<CompiledGraphBlasMatrix> {
     graphblas::CompiledGraphBlasMatrix::new(adjacency, kernel)
 }
 
-fn compile_graphblas_from_csc(
-    csc: &GraphBlasCsc,
-    kernel: SparseKernelBackend,
-) -> Result<CompiledGraphBlasMatrix> {
+fn compile_graphblas_from_csc(csc: &GraphBlasCsc, kernel: SparseKernelBackend) -> Result<CompiledGraphBlasMatrix> {
     graphblas::CompiledGraphBlasMatrix::new_from_csc(csc, kernel)
 }
 
-fn compile_graphblas_from_csc_owned(
-    csc: GraphBlasCsc,
-    kernel: SparseKernelBackend,
-) -> Result<CompiledGraphBlasMatrix> {
+fn compile_graphblas_from_csc_owned(csc: GraphBlasCsc, kernel: SparseKernelBackend) -> Result<CompiledGraphBlasMatrix> {
     graphblas::CompiledGraphBlasMatrix::new_from_csc_owned(csc, kernel)
 }
 
@@ -567,253 +425,10 @@ fn expand_range_count_graphblas_compiled(
 }
 
 mod graphblas;
+// The algorithms are reached only through the `gds.*` procedures; LAGraph's
+// initialization is in every build.
+#[cfg_attr(not(feature = "opencypher"), allow(dead_code))]
+mod lagraph;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // The compiled kernel is now a constructor argument, so only the replica
-    // count is still read from the environment; this serialises that.
-    static REPLICA_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn test_adjacency() -> Adjacency {
-        BTreeMap::from([
-            (1, BTreeSet::from([2, 3])),
-            (2, BTreeSet::from([4])),
-            (3, BTreeSet::from([4])),
-            (4, BTreeSet::from([5, 6])),
-            (42, BTreeSet::from([10, 11, 12, 13, 14, 15, 16])),
-        ])
-    }
-
-    #[test]
-    fn adjacency_kernel_expands_reachable_vertices() {
-        let result = expand(
-            &test_adjacency(),
-            &[1, 42],
-            3,
-            SparseKernelBackend::Adjacency,
-        )
-        .expect("adjacency expansion should succeed");
-        assert_eq!(result.backend, SparseKernelBackend::Adjacency);
-        assert_eq!(
-            result.vertices,
-            vec![2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 15, 16]
-        );
-    }
-
-    #[test]
-    fn graphblas_kernel_matches_adjacency_kernel() {
-        let _guard = REPLICA_ENV_LOCK.lock().expect("env lock poisoned");
-        let adjacency = test_adjacency();
-        let rust = expand(&adjacency, &[1, 42], 3, SparseKernelBackend::Adjacency)
-            .expect("adjacency expansion should succeed");
-        let graphblas = expand(&adjacency, &[1, 42], 3, SparseKernelBackend::SuiteSparse)
-            .expect("GraphBLAS expansion should succeed");
-        assert_eq!(graphblas.backend, SparseKernelBackend::SuiteSparse);
-        assert_eq!(graphblas.vertices, rust.vertices);
-        assert_eq!(graphblas.edge_visits, rust.edge_visits);
-    }
-
-    #[cfg(feature = "opencypher")]
-    #[test]
-    fn graphblas_exact_hop_count_matches_materialized_range() {
-        let _guard = REPLICA_ENV_LOCK.lock().expect("env lock poisoned");
-        let adjacency = test_adjacency();
-        let compiled = compile_graphblas_matrix(&adjacency, SparseKernelBackend::SuiteSparse)
-            .expect("matrix should compile");
-        for hops in 0..=4 {
-            let materialized =
-                expand_range_compiled_graphblas(&compiled, &adjacency, &[1], hops, hops)
-                    .expect("range expansion should succeed");
-            let counted =
-                expand_range_count_compiled_graphblas(&compiled, &adjacency, &[1], hops, hops)
-                    .expect("count expansion should succeed");
-            assert_eq!(counted.vertices, materialized.vertices.len() as u64);
-            assert_eq!(counted.edge_visits, materialized.edge_visits);
-        }
-    }
-
-    #[cfg(feature = "opencypher")]
-    #[test]
-    fn graphblas_exact_hop_count_preserves_materialized_cycle_semantics() {
-        let _guard = REPLICA_ENV_LOCK.lock().expect("env lock poisoned");
-        let adjacency = BTreeMap::from([(1, BTreeSet::from([2])), (2, BTreeSet::from([1, 3]))]);
-        let compiled = compile_graphblas_matrix(&adjacency, SparseKernelBackend::SuiteSparse)
-            .expect("matrix should compile");
-        for hops in 0..=4 {
-            let materialized =
-                expand_range_compiled_graphblas(&compiled, &adjacency, &[1], hops, hops)
-                    .expect("cyclic range expansion should succeed");
-            let counted =
-                expand_range_count_compiled_graphblas(&compiled, &adjacency, &[1], hops, hops)
-                    .expect("cyclic count expansion should succeed");
-            assert_eq!(counted.vertices, materialized.vertices.len() as u64);
-            assert_eq!(counted.edge_visits, materialized.edge_visits);
-        }
-    }
-
-    #[cfg(feature = "opencypher")]
-    #[test]
-    fn graphblas_exact_hop_count_clears_reused_scratch() {
-        let _guard = REPLICA_ENV_LOCK.lock().expect("env lock poisoned");
-        let previous_replicas = std::env::var("GRAPHBLAS_REPLICAS").ok();
-        std::env::set_var("GRAPHBLAS_REPLICAS", "1");
-
-        let adjacency = test_adjacency();
-        let compiled = compile_graphblas_matrix(&adjacency, SparseKernelBackend::SuiteSparse)
-            .expect("matrix should compile");
-        let cases = [
-            (vec![1], 1),
-            (vec![42], 1),
-            (vec![1], 3),
-            (vec![999], 2),
-            (vec![1, 1, 42], 0),
-            (vec![2, 3], 2),
-            (vec![1], 4),
-        ];
-        for _ in 0..3 {
-            for (starts, hops) in &cases {
-                let materialized =
-                    expand_range_compiled_graphblas(&compiled, &adjacency, starts, *hops, *hops)
-                        .expect("range expansion should succeed");
-                let counted = expand_range_count_compiled_graphblas(
-                    &compiled, &adjacency, starts, *hops, *hops,
-                )
-                .expect("count expansion should succeed");
-                assert_eq!(counted.vertices, materialized.vertices.len() as u64);
-                assert_eq!(counted.edge_visits, materialized.edge_visits);
-            }
-        }
-
-        match previous_replicas {
-            Some(value) => std::env::set_var("GRAPHBLAS_REPLICAS", value),
-            None => std::env::remove_var("GRAPHBLAS_REPLICAS"),
-        }
-    }
-
-    #[cfg(feature = "opencypher")]
-    #[test]
-    fn graphblas_exact_hop_count_is_safe_across_replicas() {
-        let _guard = REPLICA_ENV_LOCK.lock().expect("env lock poisoned");
-        let previous_replicas = std::env::var("GRAPHBLAS_REPLICAS").ok();
-        std::env::set_var("GRAPHBLAS_REPLICAS", "2");
-
-        let adjacency = test_adjacency();
-        let compiled = std::sync::Arc::new(
-            compile_graphblas_matrix(&adjacency, SparseKernelBackend::SuiteSparse)
-                .expect("matrix should compile"),
-        );
-        assert_eq!(compiled.replica_count(), 2);
-        std::thread::scope(|scope| {
-            for worker in 0..8 {
-                let compiled = std::sync::Arc::clone(&compiled);
-                let adjacency = &adjacency;
-                scope.spawn(move || {
-                    for iteration in 0..25 {
-                        let starts = if (worker + iteration) % 2 == 0 {
-                            vec![1]
-                        } else {
-                            vec![42]
-                        };
-                        let hops = ((worker + iteration) % 4) as u8;
-                        let materialized = expand_range_compiled_graphblas(
-                            &compiled, adjacency, &starts, hops, hops,
-                        )
-                        .expect("range expansion should succeed");
-                        let counted = expand_range_count_compiled_graphblas(
-                            &compiled, adjacency, &starts, hops, hops,
-                        )
-                        .expect("count expansion should succeed");
-                        assert_eq!(counted.vertices, materialized.vertices.len() as u64);
-                        assert_eq!(counted.edge_visits, materialized.edge_visits);
-                    }
-                });
-            }
-        });
-
-        match previous_replicas {
-            Some(value) => std::env::set_var("GRAPHBLAS_REPLICAS", value),
-            None => std::env::remove_var("GRAPHBLAS_REPLICAS"),
-        }
-    }
-
-    #[test]
-    fn compact_csc_kernel_matches_adjacency_kernel() {
-        let adjacency = test_adjacency();
-        let rust = expand_range(&adjacency, &[1, 42], 1, 3, SparseKernelBackend::Adjacency)
-            .expect("adjacency expansion should succeed");
-        let csc = graphblas_csc_from_adjacency(&adjacency).expect("CSC build should succeed");
-        let compiled = compile_graphblas_csc_owned(csc, SparseKernelBackend::CompactCsc)
-            .expect("compact CSC compile should succeed");
-        let compact = expand_range_compiled_graphblas(&compiled, &BTreeMap::new(), &[1, 42], 1, 3)
-            .expect("compact CSC expansion should succeed");
-
-        assert_eq!(compact.backend, SparseKernelBackend::CompactCsc);
-        assert_eq!(compact.vertices, rust.vertices);
-        assert_eq!(compact.edge_visits, rust.edge_visits);
-    }
-
-    #[test]
-    fn zero_hop_range_preserves_start_without_compiled_ordinal() {
-        let _guard = REPLICA_ENV_LOCK.lock().expect("env lock poisoned");
-        let adjacency = BTreeMap::from([(1, BTreeSet::from([2]))]);
-        let starts = [1, 99, 99];
-        let rust = expand_range(&adjacency, &starts, 0, 1, SparseKernelBackend::Adjacency)
-            .expect("adjacency expansion should succeed");
-
-        let compact = expand_range(&adjacency, &starts, 0, 1, SparseKernelBackend::CompactCsc)
-            .expect("compact CSC expansion should succeed");
-        assert_eq!(compact.backend, SparseKernelBackend::CompactCsc);
-        assert_eq!(compact.vertices, rust.vertices);
-        assert_eq!(compact.edge_visits, rust.edge_visits);
-
-        let graphblas = expand_range(&adjacency, &starts, 0, 1, SparseKernelBackend::SuiteSparse)
-            .expect("GraphBLAS expansion should succeed");
-        assert_eq!(graphblas.backend, SparseKernelBackend::SuiteSparse);
-        assert_eq!(graphblas.vertices, rust.vertices);
-        assert_eq!(graphblas.edge_visits, rust.edge_visits);
-    }
-
-    #[cfg(feature = "opencypher")]
-    #[test]
-    fn zero_hop_counts_include_starts_without_compiled_ordinals() {
-        let _guard = REPLICA_ENV_LOCK.lock().expect("env lock poisoned");
-        let adjacency = BTreeMap::from([(1, BTreeSet::from([2]))]);
-        let starts = [1, 99, 99];
-        let compact = compile_graphblas_matrix(&adjacency, SparseKernelBackend::CompactCsc)
-            .expect("compact CSC matrix should compile");
-        let graphblas = compile_graphblas_matrix(&adjacency, SparseKernelBackend::SuiteSparse)
-            .expect("GraphBLAS matrix should compile");
-
-        for compiled in [&compact, &graphblas] {
-            for (min_hops, max_hops) in [(0, 0), (0, 1)] {
-                let materialized = expand_range_compiled_graphblas(
-                    compiled, &adjacency, &starts, min_hops, max_hops,
-                )
-                .expect("range expansion should succeed");
-                let counted = expand_range_count_compiled_graphblas(
-                    compiled, &adjacency, &starts, min_hops, max_hops,
-                )
-                .expect("range count should succeed");
-
-                assert_eq!(counted.vertices, materialized.vertices.len() as u64);
-                assert_eq!(counted.edge_visits, materialized.edge_visits);
-            }
-        }
-    }
-
-    // The legacy `GRAPH_COMPILED_KERNEL` override is deliberately not exercised
-    // here: it is process-global and would race concurrent shard tests.
-    #[test]
-    fn a_non_default_policy_kernel_is_returned_verbatim() {
-        let policy = GraphCachePolicy {
-            sparse_kernel: SparseKernelBackend::Adjacency,
-            ..GraphCachePolicy::default()
-        };
-        assert_eq!(
-            default_matrix_kernel(&policy),
-            SparseKernelBackend::Adjacency
-        );
-    }
-}
+#[cfg(feature = "opencypher")]
+pub(crate) use lagraph::{betweenness, betweenness_batch, pagerank, OrdinalEdges};

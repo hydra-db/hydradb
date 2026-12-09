@@ -1,0 +1,10 @@
+[package]
+name = "hydradb-cypher-ast"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.99"
+description = "Parser-independent Cypher abstract syntax tree for HydraDB"
+publish = false
+
+[dependencies]
+icu_properties = "2.2"

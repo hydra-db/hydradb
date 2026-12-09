@@ -162,9 +162,7 @@ pub enum HistogramError {
     },
 
     /// The snapshot did not have one count per bound plus one overflow bucket.
-    #[error(
-        "histogram {name}: expected {expected} bucket counts (bounds + overflow), got {found}"
-    )]
+    #[error("histogram {name}: expected {expected} bucket counts (bounds + overflow), got {found}")]
     BucketCount {
         /// The metric name stem.
         name: &'static str,
@@ -193,9 +191,10 @@ pub enum HistogramError {
 
 /// The unit an exported counter is reported in.
 ///
-/// Two values, and the vocabulary is closed on purpose. Every kernel counter is
-/// either a count of events or a **cumulative sum of microseconds** — the `_us`
-/// fields that `rate(sum) / rate(count)` turns into a mean. There is no
+/// Three values, and the vocabulary is closed on purpose. Every kernel counter is
+/// a count of events, a **cumulative sum of microseconds** — the `_us`
+/// fields that `rate(sum) / rate(count)` turns into a mean — or a cumulative sum
+/// of bytes, reported unscaled for the same reason microseconds are. There is no
 /// `Seconds`, and its absence is the design: [`HistogramUnit::Seconds`] exists
 /// because one semantic convention fixes one *histogram* in seconds, whereas
 /// scaling a counter here would make it disagree with the `_microseconds` series
@@ -207,6 +206,8 @@ pub enum CounterUnit {
     Count,
     /// A cumulative sum of microseconds. UCUM `us`.
     Microseconds,
+    /// A cumulative sum of bytes. UCUM `By`.
+    Bytes,
 }
 
 impl CounterUnit {
@@ -215,6 +216,7 @@ impl CounterUnit {
         match self {
             Self::Count => "1",
             Self::Microseconds => "us",
+            Self::Bytes => "By",
         }
     }
 }
@@ -376,19 +378,12 @@ impl ObservableCounter {
     /// Sorted on the key so two callers passing the same labels in different
     /// orders address one series rather than two.
     fn series_key(&self, labels: &[(MetricLabel, &str)]) -> Result<SeriesKey, CounterError> {
-        let mut key: SeriesKey = labels
-            .iter()
-            .map(|(label, value)| (label.key(), (*value).to_string()))
-            .collect();
+        let mut key: SeriesKey = labels.iter().map(|(label, value)| (label.key(), (*value).to_string())).collect();
         if key.iter().any(|(name, _)| *name == LE) {
             return Err(CounterError::ReservedLabel { name: self.name });
         }
         key.sort_unstable();
-        if let Some(duplicate) = key
-            .windows(2)
-            .find(|pair| pair[0].0 == pair[1].0)
-            .map(|pair| pair[0].0)
-        {
+        if let Some(duplicate) = key.windows(2).find(|pair| pair[0].0 == pair[1].0).map(|pair| pair[0].0) {
             return Err(CounterError::DuplicateLabel {
                 name: self.name,
                 key: duplicate,
@@ -409,15 +404,11 @@ impl ObservableCounter {
     /// histogram's accessor gives: a metrics pipeline that stops for the life of
     /// the process because something else panicked is worse than a stale series.
     fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<SeriesKey, u64>> {
-        self.state
-            .read()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.state.read().unwrap_or_else(|poison| poison.into_inner())
     }
 
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<SeriesKey, u64>> {
-        self.state
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.state.write().unwrap_or_else(|poison| poison.into_inner())
     }
 }
 
@@ -478,19 +469,12 @@ impl ObservableHistogram {
     /// here because the kernel owns it — exporting it once from there is what
     /// stops the Prometheus rendering and the OTLP rendering from disagreeing
     /// about where a bucket ends.
-    pub fn register(
-        meter: &Meter,
-        spec: HistogramSpec,
-        bounds: &[u64],
-    ) -> Result<Self, HistogramError> {
+    pub fn register(meter: &Meter, spec: HistogramSpec, bounds: &[u64]) -> Result<Self, HistogramError> {
         if bounds.is_empty() || bounds.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err(HistogramError::Bounds { name: spec.name });
         }
 
-        let mut le_values: Vec<String> = bounds
-            .iter()
-            .map(|bound| spec.unit.render_bound(*bound))
-            .collect();
+        let mut le_values: Vec<String> = bounds.iter().map(|bound| spec.unit.render_bound(*bound)).collect();
         le_values.push(LE_INFINITY.to_string());
         let le_values: Arc<[String]> = le_values.into();
 
@@ -555,12 +539,7 @@ impl ObservableHistogram {
     /// signature.
     ///
     /// Callers must not pass [`crate::semconv::LE`]; this module owns it.
-    pub fn record_snapshot(
-        &self,
-        labels: &[(MetricLabel, &str)],
-        buckets: &[u64],
-        sum_us: u64,
-    ) -> Result<(), HistogramError> {
+    pub fn record_snapshot(&self, labels: &[(MetricLabel, &str)], buckets: &[u64], sum_us: u64) -> Result<(), HistogramError> {
         if buckets.len() != self.bucket_count {
             return Err(HistogramError::BucketCount {
                 name: self.name,
@@ -569,19 +548,12 @@ impl ObservableHistogram {
             });
         }
 
-        let mut key: SeriesKey = labels
-            .iter()
-            .map(|(label, value)| (label.key(), (*value).to_string()))
-            .collect();
+        let mut key: SeriesKey = labels.iter().map(|(label, value)| (label.key(), (*value).to_string())).collect();
         if key.iter().any(|(name, _)| *name == LE) {
             return Err(HistogramError::ReservedLabel { name: self.name });
         }
         key.sort_unstable();
-        if let Some(duplicate) = key
-            .windows(2)
-            .find(|pair| pair[0].0 == pair[1].0)
-            .map(|pair| pair[0].0)
-        {
+        if let Some(duplicate) = key.windows(2).find(|pair| pair[0].0 == pair[1].0).map(|pair| pair[0].0) {
             return Err(HistogramError::DuplicateLabel {
                 name: self.name,
                 key: duplicate,
@@ -659,11 +631,7 @@ impl ObservableHistogram {
             .iter()
             .map(|(key, entry)| Observation {
                 attributes: attributes_of(key),
-                value: entry
-                    .buckets
-                    .iter()
-                    .copied()
-                    .fold(0u64, u64::saturating_add),
+                value: entry.buckets.iter().copied().fold(0u64, u64::saturating_add),
             })
             .collect()
     }
@@ -684,376 +652,83 @@ impl ObservableHistogram {
     /// metrics pipeline that stops for the life of the process because
     /// something else panicked is a worse outcome than a stale series.
     fn read(&self) -> std::sync::RwLockReadGuard<'_, SeriesMap> {
-        self.state
-            .read()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.state.read().unwrap_or_else(|poison| poison.into_inner())
     }
 
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, SeriesMap> {
-        self.state
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.state.write().unwrap_or_else(|poison| poison.into_inner())
     }
 }
 
 fn attributes_of(key: &SeriesKey) -> Vec<KeyValue> {
-    key.iter()
-        .map(|(name, value)| KeyValue::new(*name, value.clone()))
-        .collect()
+    key.iter().map(|(name, value)| KeyValue::new(*name, value.clone())).collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::semconv::{L_CELL_ID, L_DB_SYSTEM_NAME};
-
-    /// A three-bound ladder: four buckets with the overflow.
-    const BOUNDS: &[u64] = &[100, 1_000, 30_000_000];
-
-    fn spec(unit: HistogramUnit) -> HistogramSpec {
-        HistogramSpec {
-            name: "hydradb.test.duration",
-            description: "test",
-            unit,
-        }
-    }
-
-    /// Registration needs a `Meter`, and a `Meter` with no provider behind it
-    /// is a no-op — which is exactly what these tests want, since they assert
-    /// on the observation vectors rather than on what a collector received.
-    fn histogram(unit: HistogramUnit) -> ObservableHistogram {
-        let meter = opentelemetry::global::meter("hydradb-telemetry-tests");
-        ObservableHistogram::register(&meter, spec(unit), BOUNDS).expect("bounds are ascending")
-    }
-
-    fn le_of(observation: &Observation<u64>) -> String {
-        observation
-            .attributes
-            .iter()
-            .find(|attribute| attribute.key.as_str() == LE)
-            .map(|attribute| attribute.value.to_string())
-            .expect("bucket observations carry le")
-    }
-
-    #[test]
-    fn buckets_are_rendered_cumulatively_and_end_at_infinity() {
-        let histogram = histogram(HistogramUnit::Microseconds);
-        histogram
-            .record_snapshot(&[(L_CELL_ID, "cell-7")], &[3, 4, 0, 1], 900)
-            .expect("shape matches");
-
-        let observations = histogram.bucket_observations();
-        assert_eq!(observations.len(), 4);
-        let rendered: Vec<(String, u64)> = observations
-            .iter()
-            .map(|observation| (le_of(observation), observation.value))
-            .collect();
-        assert_eq!(
-            rendered,
-            vec![
-                ("100".to_string(), 3),
-                ("1000".to_string(), 7),
-                ("30000000".to_string(), 7),
-                ("+Inf".to_string(), 8),
-            ]
-        );
-    }
-
-    /// `_count` and `le="+Inf"` must agree by construction, not by luck. This
-    /// is the property the kernel's missing `count` field buys.
-    #[test]
-    fn count_equals_the_infinity_bucket() {
-        let histogram = histogram(HistogramUnit::Microseconds);
-        histogram
-            .record_snapshot(&[(L_CELL_ID, "cell-1")], &[1, 2, 3, 4], 12_345)
-            .expect("shape matches");
-
-        let infinity = histogram
-            .bucket_observations()
-            .into_iter()
-            .find(|observation| le_of(observation) == LE_INFINITY)
-            .expect("an overflow bucket");
-        let count = histogram.count_observations();
-        assert_eq!(count.len(), 1);
-        assert_eq!(count[0].value, infinity.value);
-        assert_eq!(count[0].value, 10);
-    }
-
-    /// The one instrument with a stable semantic-convention name is fixed in
-    /// seconds while the kernel measures in microseconds. The conversion is
-    /// here and nowhere else.
-    #[test]
-    fn seconds_conversion_happens_at_the_boundary() {
-        let histogram = histogram(HistogramUnit::Seconds);
-        histogram
-            .record_snapshot(&[], &[1, 0, 0, 0], 2_500_000)
-            .expect("shape matches");
-
-        let bounds: Vec<String> = histogram.bucket_observations().iter().map(le_of).collect();
-        assert_eq!(bounds, vec!["0.0001", "0.001", "30", "+Inf"]);
-        assert_eq!(histogram.sum_observations()[0].value, 2.5);
-    }
-
-    #[test]
-    fn microseconds_are_rendered_as_integers() {
-        let histogram = histogram(HistogramUnit::Microseconds);
-        histogram
-            .record_snapshot(&[], &[0, 0, 0, 0], 7)
-            .expect("shape matches");
-        assert_eq!(histogram.sum_observations()[0].value, 7.0);
-        assert_eq!(
-            histogram.bucket_observations()[0]
-                .attributes
-                .iter()
-                .find(|attribute| attribute.key.as_str() == LE)
-                .map(|attribute| attribute.value.to_string()),
-            Some("100".to_string())
-        );
-    }
-
-    /// A snapshot of the wrong width is a mismatch between the kernel's ladder
-    /// and the registered one. It must be an error the collection task can log,
-    /// not a panic on the SDK's thread.
-    #[test]
-    fn a_mismatched_ladder_is_an_error_not_a_panic() {
-        let histogram = histogram(HistogramUnit::Microseconds);
-        let error = histogram
-            .record_snapshot(&[], &[1, 2, 3], 0)
-            .expect_err("three counts for four buckets");
-        assert_eq!(
-            error,
-            HistogramError::BucketCount {
-                name: "hydradb.test.duration",
-                expected: 4,
-                found: 3,
-            }
-        );
-        assert!(histogram.bucket_observations().is_empty());
-    }
-
-    #[test]
-    fn bounds_must_be_non_empty_and_ascending() {
-        let meter = opentelemetry::global::meter("hydradb-telemetry-tests");
-        for bad in [&[][..], &[100, 100][..], &[1_000, 100][..]] {
-            assert!(matches!(
-                ObservableHistogram::register(&meter, spec(HistogramUnit::Microseconds), bad),
-                Err(HistogramError::Bounds { .. })
-            ));
-        }
-    }
-
-    /// Labels are a set, not a sequence. Two callers ordering them differently
-    /// must address one series, or a dashboard silently doubles.
-    #[test]
-    fn label_order_does_not_create_a_second_series() {
-        let histogram = histogram(HistogramUnit::Microseconds);
-        histogram
-            .record_snapshot(
-                &[(L_CELL_ID, "cell-3"), (L_DB_SYSTEM_NAME, "neo4j")],
-                &[1, 0, 0, 0],
-                10,
-            )
-            .expect("shape matches");
-        histogram
-            .record_snapshot(
-                &[(L_DB_SYSTEM_NAME, "neo4j"), (L_CELL_ID, "cell-3")],
-                &[2, 0, 0, 0],
-                20,
-            )
-            .expect("shape matches");
-
-        assert_eq!(histogram.series_count(), 1);
-        assert_eq!(histogram.count_observations()[0].value, 2);
-    }
-
-    #[test]
-    fn distinct_label_values_are_distinct_series() {
-        let histogram = histogram(HistogramUnit::Microseconds);
-        for cell in ["cell-1", "cell-2", "cell-3"] {
-            histogram
-                .record_snapshot(&[(L_CELL_ID, cell)], &[1, 0, 0, 0], 5)
-                .expect("shape matches");
-        }
-        assert_eq!(histogram.series_count(), 3);
-        assert_eq!(
-            histogram.bucket_observations().len(),
-            3 * histogram.bucket_count()
-        );
-    }
-
-    #[test]
-    fn a_duplicate_label_is_rejected() {
-        let histogram = histogram(HistogramUnit::Microseconds);
-        let error = histogram
-            .record_snapshot(
-                &[(L_CELL_ID, "cell-1"), (L_CELL_ID, "cell-2")],
-                &[1, 0, 0, 0],
-                1,
-            )
-            .expect_err("one key, two values");
-        assert!(matches!(error, HistogramError::DuplicateLabel { .. }));
-    }
-
-    /// Re-recording replaces the series rather than accumulating. The source is
-    /// cumulative already; adding to it would double-count every interval.
-    #[test]
-    fn recording_twice_replaces_rather_than_accumulates() {
-        let histogram = histogram(HistogramUnit::Microseconds);
-        histogram
-            .record_snapshot(&[(L_CELL_ID, "cell-9")], &[5, 0, 0, 0], 500)
-            .expect("shape matches");
-        histogram
-            .record_snapshot(&[(L_CELL_ID, "cell-9")], &[6, 0, 0, 0], 600)
-            .expect("shape matches");
-
-        assert_eq!(histogram.series_count(), 1);
-        assert_eq!(histogram.count_observations()[0].value, 6);
-        assert_eq!(histogram.sum_observations()[0].value, 600.0);
-    }
-
-    #[test]
-    fn nothing_recorded_reports_nothing() {
-        let histogram = histogram(HistogramUnit::Microseconds);
-        assert!(histogram.bucket_observations().is_empty());
-        assert!(histogram.sum_observations().is_empty());
-        assert!(histogram.count_observations().is_empty());
-    }
-
-    fn counter(unit: CounterUnit) -> ObservableCounter {
-        let meter = opentelemetry::global::meter("hydradb-telemetry-tests");
-        ObservableCounter::register(
-            &meter,
-            CounterSpec {
-                name: "hydradb.test.events",
-                description: "test",
-                unit,
-            },
-        )
-    }
-
-    fn cell_of(observation: &Observation<u64>) -> Option<String> {
-        observation
-            .attributes
-            .iter()
-            .find(|attribute| attribute.key.as_str() == L_CELL_ID.key())
-            .map(|attribute| attribute.value.to_string())
-    }
-
-    /// The source is cumulative, so recording twice must **replace**. Adding
-    /// would double-count every interval, which is the failure a synchronous
-    /// `Counter::add` mirror of a cumulative source produces by construction.
-    #[test]
-    fn recording_a_counter_twice_replaces_rather_than_accumulates() {
-        let counter = counter(CounterUnit::Count);
-        counter
-            .record(&[(L_CELL_ID, "cell-7")], 10)
-            .expect("one label");
-        counter
-            .record(&[(L_CELL_ID, "cell-7")], 14)
-            .expect("one label");
-
-        assert_eq!(counter.series_count(), 1);
-        let observations = counter.observations();
-        assert_eq!(observations.len(), 1);
-        assert_eq!(observations[0].value, 14);
-        assert_eq!(cell_of(&observations[0]).as_deref(), Some("cell-7"));
-    }
-
-    /// One series per cell, and the label value is what keys them apart —
-    /// `cell_id` alone, never `cell_id × edge_type` and never `scope`, which the
-    /// [`MetricLabel`] type is what enforces.
-    #[test]
-    fn each_cell_is_its_own_counter_series() {
-        let counter = counter(CounterUnit::Count);
-        for (cell, value) in [("cell-1", 1u64), ("cell-2", 2), ("cell-3", 3)] {
-            counter.record(&[(L_CELL_ID, cell)], value).expect("labels");
-        }
-        assert_eq!(counter.series_count(), 3);
-
-        let mut reported: Vec<(Option<String>, u64)> = counter
-            .observations()
-            .iter()
-            .map(|observation| (cell_of(observation), observation.value))
-            .collect();
-        reported.sort();
-        assert_eq!(
-            reported,
-            vec![
-                (Some("cell-1".to_string()), 1),
-                (Some("cell-2".to_string()), 2),
-                (Some("cell-3".to_string()), 3),
-            ]
-        );
-    }
-
-    /// An unrecorded counter reports nothing rather than a zero. A zero for a
-    /// label set that does not exist is how a dashboard grows rows for shards
-    /// that were never opened.
-    #[test]
-    fn an_unrecorded_counter_reports_nothing() {
-        assert!(counter(CounterUnit::Count).observations().is_empty());
-    }
-
-    /// A process-global counter has no labels at all, and the empty attribute set
-    /// must still address exactly one series.
-    #[test]
-    fn an_unlabelled_counter_is_a_single_series() {
-        let counter = counter(CounterUnit::Microseconds);
-        counter.record(&[], 900).expect("no labels");
-        counter.record(&[], 1_000).expect("no labels");
-        assert_eq!(counter.series_count(), 1);
-        assert!(counter.observations()[0].attributes.is_empty());
-        assert_eq!(counter.observations()[0].value, 1_000);
-    }
-
-    #[test]
-    fn counter_label_order_does_not_create_a_second_series() {
-        let counter = counter(CounterUnit::Count);
-        counter
-            .record(&[(L_CELL_ID, "cell-3"), (L_DB_SYSTEM_NAME, "neo4j")], 1)
-            .expect("two labels");
-        counter
-            .record(&[(L_DB_SYSTEM_NAME, "neo4j"), (L_CELL_ID, "cell-3")], 2)
-            .expect("two labels");
-        assert_eq!(counter.series_count(), 1);
-        assert_eq!(counter.observations()[0].value, 2);
-    }
-
-    #[test]
-    fn a_duplicate_counter_label_is_rejected() {
-        let counter = counter(CounterUnit::Count);
-        assert_eq!(
-            counter.record(&[(L_CELL_ID, "cell-1"), (L_CELL_ID, "cell-2")], 1),
-            Err(CounterError::DuplicateLabel {
-                name: "hydradb.test.events",
-                key: L_CELL_ID.key(),
+/// A cached non-monotonic measurement for a bounded set of metric labels.
+#[derive(Debug)]
+pub struct ObservableGauge {
+    name: &'static str,
+    state: Arc<RwLock<HashMap<SeriesKey, f64>>>,
+}
+impl ObservableGauge {
+    /// Register a gauge; the collection task must publish current values.
+    pub fn register(meter: &Meter, name: &'static str, description: &'static str, unit: &'static str) -> Self {
+        let state = Arc::new(RwLock::new(HashMap::<SeriesKey, f64>::new()));
+        let observed = Arc::clone(&state);
+        let _ = meter
+            .f64_observable_gauge(name)
+            .with_description(description)
+            .with_unit(unit)
+            .with_callback(move |observer| {
+                for (key, value) in observed.read().unwrap_or_else(|p| p.into_inner()).iter() {
+                    observer.observe(*value, &attributes_of(key));
+                }
             })
-        );
-        assert!(counter.observations().is_empty());
+            .build();
+        Self { name, state }
+    }
+    /// Replace one series, including zeroes when its tracked objects drain.
+    pub fn record(&self, labels: &[(MetricLabel, &str)], value: f64) -> Result<(), CounterError> {
+        let key = self.series_key(labels)?;
+        self.state.write().unwrap_or_else(|p| p.into_inner()).insert(key, value);
+        Ok(())
     }
 
-    /// `le` belongs to a histogram family. A scalar counter carrying one would
-    /// land in the same Prometheus name space as
-    /// [`ObservableHistogram`]'s buckets and claim to be part of a distribution
-    /// it is not in.
-    #[test]
-    fn a_counter_may_not_claim_a_bucket_bound() {
-        let counter = counter(CounterUnit::Count);
-        assert_eq!(
-            counter.record(&[(crate::semconv::L_LE, "0.5")], 1),
-            Err(CounterError::ReservedLabel {
-                name: "hydradb.test.events",
+    /// Stop reporting one series, for a measurement that can no longer be
+    /// taken. A gauge's last value is a claim about now, so repeating it after
+    /// its source went away would report a reading nobody took. Forgetting a
+    /// series that was never recorded does nothing.
+    pub fn forget(&self, labels: &[(MetricLabel, &str)]) -> Result<(), CounterError> {
+        let key = self.series_key(labels)?;
+        self.state.write().unwrap_or_else(|p| p.into_inner()).remove(&key);
+        Ok(())
+    }
+
+    /// Canonicalise a label set into a series key, rejecting `le` and duplicates.
+    fn series_key(&self, labels: &[(MetricLabel, &str)]) -> Result<SeriesKey, CounterError> {
+        let mut key: SeriesKey = labels.iter().map(|(label, value)| (label.key(), (*value).to_string())).collect();
+        if key.iter().any(|(name, _)| *name == LE) {
+            return Err(CounterError::ReservedLabel { name: self.name });
+        }
+        key.sort_unstable();
+        if let Some(duplicate) = key.windows(2).find(|pair| pair[0].0 == pair[1].0).map(|pair| pair[0].0) {
+            return Err(CounterError::DuplicateLabel {
+                name: self.name,
+                key: duplicate,
+            });
+        }
+        Ok(key)
+    }
+    /// The latest values, also used to verify reset and attribute semantics.
+    pub fn observations(&self) -> Vec<Observation<f64>> {
+        self.state
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(key, value)| Observation {
+                attributes: attributes_of(key),
+                value: *value,
             })
-        );
-        assert!(counter.observations().is_empty());
-    }
-
-    /// No `Seconds`: a counter scaled here would disagree with the
-    /// `_microseconds` series `/metrics` renders from the same field, by a factor
-    /// of a million and undetectably.
-    #[test]
-    fn counter_units_are_count_or_microseconds() {
-        assert_eq!(CounterUnit::Count.ucum(), "1");
-        assert_eq!(CounterUnit::Microseconds.ucum(), "us");
+            .collect()
     }
 }

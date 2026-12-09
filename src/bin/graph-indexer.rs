@@ -3,38 +3,75 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::header::AUTHORIZATION;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use bytes::Bytes;
 use futures::StreamExt;
+use hydradb::{
+    object_store_from_env, GraphCluster, GraphError, GraphId, GraphIndexBuildPath, GraphIndexGeneration, GraphLimits, GraphOpenOptions,
+    GraphScope, GraphScopeChange, NamespacePath, ObjectStoreGraphScopeDirectory, PlannerStatistics, PlannerStatisticsBuildLimits,
+    PlannerStatisticsPublish, PlannerStatisticsPublisher, PlannerStatisticsRequest,
+};
+use hydradb_telemetry::{semconv, ErrorClass, Outcome, ServiceIdentity, TelemetryConfig};
 use slatedb::object_store::path::Path;
 use slatedb::object_store::{ObjectStoreExt, PutMode, UpdateVersion};
-use slatedb_graph_kernel::{
-    object_store_from_env, GraphCluster, GraphError, GraphId, GraphIndexBuildPath,
-    GraphIndexGeneration, GraphLimits, GraphOpenOptions, GraphScope, NamespaceId, NamespacePath,
-    ObjectStoreGraphScopeDirectory,
-};
+use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio::sync::{watch, Mutex as AsyncMutex};
+use tokio::sync::{watch, Mutex as AsyncMutex, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::field::Empty;
 use tracing::Instrument;
-use hydradb_telemetry::{semconv, ErrorClass, Outcome, ServiceIdentity, TelemetryConfig};
 
 type RuntimeResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const DEFAULT_SCOPE_CONCURRENCY: usize = 8;
 const MAX_SCOPE_CONCURRENCY: usize = 64;
+const SCOPE_PROBE_CONCURRENCY_MULTIPLIER: usize = 2;
+const MAX_SCOPE_PROBE_CONCURRENCY: usize = 128;
 const DEFAULT_SCOPES_PER_CYCLE: usize = 256;
 const MAX_SCOPES_PER_CYCLE: usize = 16_384;
+const MIN_SCOPE_CURSOR_CHECKPOINT_SCOPES: usize = 64;
 const DEFAULT_MAX_OPEN_SCOPES: usize = 128;
-const MAX_OPEN_SCOPES: usize = 4_096;
+const MAX_OPEN_SCOPES: usize = 16_384;
+/// How often the change lane lists hints when no wake arrives. A graph node
+/// wakes the indexer after every durable hint, so this poll only bounds how
+/// long a lost wake, an indexer restart or a client that never wakes can wait.
+/// It is a backstop, and each poll is an object-store LIST.
+const DEFAULT_DIRTY_POLL_INTERVAL: Duration = Duration::from_secs(60);
+const MIN_DIRTY_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_DIRTY_POLL_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// Minimum spacing between change passes. Wakes cannot list the hint prefix
+/// faster than this; a wake that lands inside it is coalesced into the next
+/// pass rather than dropped, so throttling never delays a hint to the poll.
+const DEFAULT_CHANGE_PASS_MIN_INTERVAL: Duration = Duration::from_millis(250);
+const MIN_CHANGE_PASS_MIN_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_CHANGE_PASS_MIN_INTERVAL: Duration = Duration::from_secs(60);
+/// The least time one rotation of the fair sweep takes. Every scope visit
+/// refreshes that scope's SlateDB reader (a manifest LIST and GET, and a WAL
+/// LIST), so a sweep that ran back to back re-read every registered scope
+/// about once a minute whether or not it changed. Changed scopes arrive
+/// through hints; the sweep is the recovery path for a hint that never
+/// landed, so it is paced to this period.
+const DEFAULT_FULL_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const CHANGE_FAILURE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+/// How often the statistics worker lists request markers when no wake
+/// arrives: a node's wake is the fast path, this is the backstop.
+const PLANNER_STATISTICS_REQUEST_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_PLANNER_STATISTICS_CONCURRENCY: usize = 16;
+/// How long a (scope, cell) whose build could not start -- the scope would
+/// not open or refresh -- waits before its request is picked up again.
+/// Without it a persistent storage error would be retried on every wake.
+const PLANNER_STATISTICS_TRANSIENT_RETRY_DELAY: Duration = Duration::from_secs(30);
+/// Slack on a build claim's lease beyond the build timeout, covering the
+/// refresh before the deadline starts and the release after it.
+const PLANNER_STATISTICS_CLAIM_SLACK: Duration = Duration::from_secs(30);
 const DEFAULT_READINESS_FAILURE_THRESHOLD: u64 = 3;
 const MAX_READINESS_FAILURE_THRESHOLD: u64 = 100;
 const HOT_SCOPE_BUDGET_DIVISOR: usize = 4;
@@ -51,9 +88,98 @@ enum ScopeCursorAdvance {
     LostRace,
 }
 
+/// What a scheduler cycle visited, and what failed while visiting it. A
+/// failing scope still cost its reads and still moved the fair cursor, so the
+/// sweep pacer is fed `progress` whatever `failures` holds.
+#[derive(Debug, Default)]
+struct RegisteredScopesCycleOutcome {
+    progress: RegisteredScopesCycle,
+    failures: CycleFailures,
+}
+
+impl RegisteredScopesCycleOutcome {
+    fn failed(failures: CycleFailures) -> Self {
+        Self {
+            progress: RegisteredScopesCycle::default(),
+            failures,
+        }
+    }
+
+    fn into_result(self) -> Result<RegisteredScopesCycle, CycleFailures> {
+        self.failures.into_result().map(|()| self.progress)
+    }
+}
+
 #[derive(Debug, Default)]
 struct RegisteredScopesCycle {
     full_sweep_completed: bool,
+    /// Fair-slice scopes this cycle finished visiting. Pacing charges these
+    /// reads; whether the rotation is over is `full_sweep_completed`'s call,
+    /// which follows the cursor.
+    fair_scopes: usize,
+    /// Registered scopes in the rotation this cycle belongs to.
+    registered_scopes: usize,
+}
+
+/// The wait before the next scheduler cycle. Every cycle, failed or not, is
+/// paced by the scopes it visited; a failed one also waits at least the retry
+/// interval. Pacing only successful cycles let a scope that failed every
+/// rotation stop the rotation clock, after which every cycle ran back to back.
+fn next_cycle_delay(pacer: &mut SweepPacer, outcome: &RegisteredScopesCycleOutcome, retry_interval: Duration, now: Instant) -> Duration {
+    let paced = pacer.delay_after(&outcome.progress, now);
+    if outcome.failures.is_empty() {
+        paced
+    } else {
+        paced.max(retry_interval)
+    }
+}
+
+/// Paces the fair sweep's object-store reads to one rotation's worth per
+/// [`DEFAULT_FULL_SWEEP_INTERVAL`] (or `GRAPH_INDEXER_FULL_SWEEP_INTERVAL_MS`).
+///
+/// Each cycle earns a wait proportional to the scopes it visited: visiting a
+/// tenth of the registered scopes moves the next cycle's earliest start a
+/// tenth of the period past the start of this one. The budget is counted in
+/// reads, not in rotations, so nothing has to complete for it to renew: a
+/// cycle whose cursor checkpoint failed or lost a race is paced exactly like
+/// one that advanced. A sweep that falls behind its pace is not slowed
+/// further, and its lag is not banked as a burst: the next cycle is paced
+/// from when it actually starts.
+struct SweepPacer {
+    period: Duration,
+    cycle_started: Option<Instant>,
+    next_due: Option<Instant>,
+}
+
+impl SweepPacer {
+    fn new(period: Duration) -> Self {
+        Self {
+            period,
+            cycle_started: None,
+            next_due: None,
+        }
+    }
+
+    fn cycle_started(&mut self, now: Instant) {
+        self.cycle_started = Some(now);
+    }
+
+    /// How long to wait after a cycle before the next one. Called for every
+    /// cycle, failed or not; a cycle that visited nothing earns no wait.
+    fn delay_after(&mut self, cycle: &RegisteredScopesCycle, now: Instant) -> Duration {
+        if cycle.registered_scopes == 0 {
+            // Nothing is registered: look at the registry again in a period.
+            // A cycle that failed before listing it earns nothing.
+            return if cycle.full_sweep_completed { self.period } else { Duration::ZERO };
+        }
+        let started = self.cycle_started.unwrap_or(now);
+        let base = self.next_due.map_or(started, |due| due.max(started));
+        let visited = cycle.fair_scopes.min(cycle.registered_scopes) as u128;
+        let nanos = self.period.as_nanos() * visited / cycle.registered_scopes as u128;
+        let due = base + Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
+        self.next_due = Some(due);
+        due.saturating_duration_since(now)
+    }
 }
 
 #[derive(Default)]
@@ -68,7 +194,40 @@ struct CachedScopeCluster {
     last_used: u64,
     hot: bool,
     idle_rechecks: u8,
+    covered_sequences: BTreeMap<String, u64>,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScopeCacheDisposition {
+    Hit,
+    Admitted,
+    Bypassed,
+}
+
+/// What the indexer knows of one (scope, cell)'s planner statistics.
+///
+/// A memo is this process's view; another indexer may publish behind it.
+/// So it is re-read once it is older than the refresh interval, and before
+/// every hinted build, which is how an absence cached before another
+/// indexer's first publication stops hiding that publication.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct PlannerStatisticsMemo {
+    /// `(storage_sequence, built_at_ms)` last seen published; `None` when
+    /// known absent.
+    header: Option<(u64, u64)>,
+    /// When `header` was read from the store, or written by this process.
+    read_at_ms: u64,
+    /// The published object did not decode. It is due like an absent one,
+    /// and a build of the same snapshot replaces it rather than being
+    /// superseded, since the sequence it carries is of no use to readers.
+    unreadable: bool,
+    /// When the last build or publish failed, cleared by the next success.
+    /// A failure leaves `header` as it was, so without this the cell would
+    /// stay due and be rescanned on every sweep.
+    failed_at_ms: Option<u64>,
+}
+
+type PlannerStatisticsHeaders = BTreeMap<(GraphScope, String), PlannerStatisticsMemo>;
 
 /// Long-lived read-only scope handles for the indexer.
 ///
@@ -85,7 +244,19 @@ struct IndexerScopeCache {
     max_open_scopes: usize,
     access_clock: AtomicU64,
     clusters: AsyncMutex<BTreeMap<GraphScope, CachedScopeCluster>>,
+    scope_run_gates: AsyncMutex<BTreeMap<GraphScope, Weak<AsyncMutex<()>>>>,
+    scope_permits: Semaphore,
     metrics: Arc<IndexerMetrics>,
+    planner_statistics: PlannerStatisticsPolicy,
+    /// The planner statistics last seen published per (scope, cell), and
+    /// when building them last failed; no entry until the object has been
+    /// read once. Kept outside the cluster cache so an evicted scope does not
+    /// re-read its header on every reopen.
+    planner_statistics_headers: Mutex<PlannerStatisticsHeaders>,
+    /// Where due statistics go. Weak: the worker holds this cache.
+    planner_statistics_worker: std::sync::OnceLock<Weak<PlannerStatisticsWorker>>,
+    /// When the change lane next tries each type refused for its edge count.
+    edge_cap_retries: EdgeCapRetries,
 }
 
 impl IndexerScopeCache {
@@ -95,8 +266,10 @@ impl IndexerScopeCache {
         object_store: Arc<dyn slatedb::object_store::ObjectStore>,
         open_options: GraphOpenOptions,
         max_open_scopes: usize,
+        scope_concurrency: usize,
         metrics: Arc<IndexerMetrics>,
     ) -> Self {
+        metrics.scope_cache_capacity.store(max_open_scopes as u64, Ordering::Release);
         Self {
             data_path,
             cells,
@@ -105,29 +278,120 @@ impl IndexerScopeCache {
             max_open_scopes,
             access_clock: AtomicU64::new(0),
             clusters: AsyncMutex::new(BTreeMap::new()),
+            scope_run_gates: AsyncMutex::new(BTreeMap::new()),
+            scope_permits: Semaphore::new(scope_concurrency),
             metrics,
+            planner_statistics: PlannerStatisticsPolicy::default(),
+            planner_statistics_headers: Mutex::new(BTreeMap::new()),
+            planner_statistics_worker: std::sync::OnceLock::new(),
+            edge_cap_retries: EdgeCapRetries::new(DEFAULT_FULL_SWEEP_INTERVAL),
         }
     }
 
-    async fn cluster_for_scope(
+    fn with_planner_statistics(mut self, policy: PlannerStatisticsPolicy) -> Self {
+        self.planner_statistics = policy;
+        self
+    }
+
+    /// The longest the change lane waits to retry a type refused for its edge
+    /// count: the full sweep interval, at which the sweep visits it anyway.
+    fn with_edge_cap_retry_ceiling(mut self, ceiling: Duration) -> Self {
+        self.edge_cap_retries = EdgeCapRetries::new(ceiling);
+        self
+    }
+
+    fn attach_planner_statistics_worker(&self, worker: Weak<PlannerStatisticsWorker>) {
+        let _ = self.planner_statistics_worker.set(worker);
+    }
+
+    /// Queue a refresh for every cell of `scope` whose published statistics
+    /// are due. Only published objects: a cell with none waits for a node's
+    /// request. Nothing is built here, so the caller never waits.
+    async fn queue_due_statistics(
         &self,
         scope: &GraphScope,
-    ) -> slatedb_graph_kernel::Result<(Arc<GraphCluster>, bool)> {
+        cluster: &GraphCluster,
+        scope_name: &str,
+        sequences: &BTreeMap<String, u64>,
+        metrics: &IndexerMetrics,
+    ) {
+        let Some(worker) = self.planner_statistics_worker.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let due = planner_statistics_due_cells(self, scope, cluster, scope_name, sequences, metrics, DueMode::Refresh).await;
+        for cell in due {
+            worker.enqueue(scope.clone(), cell.cell_id, BuildReason::Refresh, None);
+        }
+    }
+
+    fn planner_statistics_headers(&self) -> std::sync::MutexGuard<'_, PlannerStatisticsHeaders> {
+        self.planner_statistics_headers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A reader of `scope`'s `cell_id` alone, owned by the caller and never
+    /// cached: refreshing or closing it cannot move the sweep's reader, nor
+    /// the sweep's moves this one. `None` when the cell is not configured.
+    async fn open_cell_reader(&self, scope: &GraphScope, cell_id: &str) -> hydradb::Result<Option<GraphCluster>> {
+        if !self.cells.iter().any(|cell| cell == cell_id) {
+            return Ok(None);
+        }
+        GraphCluster::open_cells_scoped_with_options(
+            self.data_path.clone(),
+            scope.clone(),
+            [cell_id],
+            Arc::clone(&self.object_store),
+            self.open_options.clone(),
+        )
+        .await
+        .map(Some)
+    }
+
+    async fn scope_run_gate(&self, scope: &GraphScope) -> Arc<AsyncMutex<()>> {
+        let mut gates = self.scope_run_gates.lock().await;
+        if let Some(gate) = gates.get(scope).and_then(Weak::upgrade) {
+            return gate;
+        }
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        let gate = Arc::new(AsyncMutex::new(()));
+        gates.insert(scope.clone(), Arc::downgrade(&gate));
+        gate
+    }
+
+    async fn resident_cluster_for_scope(&self, scope: &GraphScope) -> Option<Arc<GraphCluster>> {
         let access = self.access_clock.fetch_add(1, Ordering::Relaxed) + 1;
-        {
-            let mut clusters = self.clusters.lock().await;
-            if let Some(entry) = clusters.get_mut(scope) {
-                entry.last_used = access;
-                self.metrics
-                    .scope_cache_hits
-                    .fetch_add(1, Ordering::Relaxed);
-                return Ok((Arc::clone(&entry.cluster), true));
-            }
+        let mut clusters = self.clusters.lock().await;
+        let entry = clusters.get_mut(scope)?;
+        entry.last_used = access;
+        self.metrics.scope_cache_hits.fetch_add(1, Ordering::Relaxed);
+        Some(Arc::clone(&entry.cluster))
+    }
+
+    async fn covered_sequences_for_scope(&self, scope: &GraphScope, expected: &Arc<GraphCluster>) -> BTreeMap<String, u64> {
+        let clusters = self.clusters.lock().await;
+        clusters
+            .get(scope)
+            .filter(|entry| Arc::ptr_eq(&entry.cluster, expected))
+            .map(|entry| entry.covered_sequences.clone())
+            .unwrap_or_default()
+    }
+
+    async fn update_covered_sequences(&self, scope: &GraphScope, expected: &Arc<GraphCluster>, covered_sequences: &BTreeMap<String, u64>) {
+        let mut clusters = self.clusters.lock().await;
+        let Some(entry) = clusters.get_mut(scope).filter(|entry| Arc::ptr_eq(&entry.cluster, expected)) else {
+            return;
+        };
+        for (cell_id, sequence) in covered_sequences {
+            entry.covered_sequences.insert(cell_id.clone(), *sequence);
+        }
+    }
+
+    async fn cluster_for_scope(&self, scope: &GraphScope) -> hydradb::Result<(Arc<GraphCluster>, ScopeCacheDisposition)> {
+        if let Some(cluster) = self.resident_cluster_for_scope(scope).await {
+            return Ok((cluster, ScopeCacheDisposition::Hit));
         }
 
-        self.metrics
-            .scope_cache_misses
-            .fetch_add(1, Ordering::Relaxed);
+        let access = self.access_clock.fetch_add(1, Ordering::Relaxed) + 1;
+        self.metrics.scope_cache_misses.fetch_add(1, Ordering::Relaxed);
         let opened = Arc::new(
             GraphCluster::open_cells_scoped_with_options(
                 self.data_path.clone(),
@@ -139,58 +403,28 @@ impl IndexerScopeCache {
             .await?,
         );
 
-        let mut evicted = None;
-        let mut admission_error = None;
-        let selected = {
+        let (selected, disposition) = {
             let mut clusters = self.clusters.lock().await;
             if let Some(entry) = clusters.get_mut(scope) {
                 entry.last_used = access;
-                Some(Arc::clone(&entry.cluster))
+                (Arc::clone(&entry.cluster), ScopeCacheDisposition::Hit)
+            } else if clusters.len() >= self.max_open_scopes {
+                self.metrics.scope_cache_admission_bypasses.fetch_add(1, Ordering::Relaxed);
+                (Arc::clone(&opened), ScopeCacheDisposition::Bypassed)
             } else {
-                if clusters.len() >= self.max_open_scopes {
-                    let candidate = clusters
-                        .iter()
-                        .filter(|(_, entry)| Arc::strong_count(&entry.cluster) == 1)
-                        .min_by_key(|(_, entry)| entry.last_used)
-                        .map(|(scope, _)| scope.clone());
-                    if let Some(candidate) = candidate {
-                        evicted = clusters.remove(&candidate).map(|entry| entry.cluster);
-                        self.metrics
-                            .scope_cache_evictions
-                            .fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        admission_error = Some(GraphError::AdmissionRejected {
-                            operation: "indexer_open_scopes",
-                            actual: clusters.len().saturating_add(1) as u64,
-                            limit: self.max_open_scopes as u64,
-                        });
-                    }
-                }
-                if admission_error.is_some() {
-                    None
-                } else {
-                    clusters.insert(
-                        scope.clone(),
-                        CachedScopeCluster {
-                            cluster: Arc::clone(&opened),
-                            last_used: access,
-                            hot: false,
-                            idle_rechecks: 0,
-                        },
-                    );
-                    self.metrics
-                        .scope_cache_entries
-                        .store(clusters.len() as u64, Ordering::Release);
-                    Some(Arc::clone(&opened))
-                }
+                clusters.insert(
+                    scope.clone(),
+                    CachedScopeCluster {
+                        cluster: Arc::clone(&opened),
+                        last_used: access,
+                        hot: false,
+                        idle_rechecks: 0,
+                        covered_sequences: BTreeMap::new(),
+                    },
+                );
+                self.metrics.scope_cache_entries.store(clusters.len() as u64, Ordering::Release);
+                (Arc::clone(&opened), ScopeCacheDisposition::Admitted)
             }
-        };
-
-        let Some(selected) = selected else {
-            if let Err(error) = opened.close().await {
-                self.record_close_failure(scope, "admission_rejected", &error);
-            }
-            return Err(admission_error.expect("admission error must accompany a rejected open"));
         };
 
         if !Arc::ptr_eq(&selected, &opened) {
@@ -198,12 +432,7 @@ impl IndexerScopeCache {
                 self.record_close_failure(scope, "duplicate_open", &error);
             }
         }
-        if let Some(cluster) = evicted {
-            if let Err(error) = cluster.close().await {
-                self.record_close_failure(scope, "eviction", &error);
-            }
-        }
-        Ok((selected, false))
+        Ok((selected, disposition))
     }
 
     async fn hot_scopes(&self, limit: usize) -> Vec<GraphScope> {
@@ -214,61 +443,116 @@ impl IndexerScopeCache {
             .map(|(scope, entry)| (scope.clone(), entry.last_used))
             .collect::<Vec<_>>();
         hot.sort_by_key(|(_, last_used)| std::cmp::Reverse(*last_used));
-        hot.into_iter()
-            .take(limit)
-            .map(|(scope, _)| scope)
-            .collect()
+        hot.into_iter().take(limit).map(|(scope, _)| scope).collect()
     }
 
-    async fn finish_scope(
-        &self,
-        scope: &GraphScope,
-        expected: &Arc<GraphCluster>,
-        cache_hit: bool,
-        built: bool,
-    ) {
-        let removed = {
+    async fn finish_scope(&self, scope: &GraphScope, expected: &Arc<GraphCluster>, disposition: ScopeCacheDisposition, built: bool) {
+        if disposition == ScopeCacheDisposition::Bypassed {
+            if built {
+                self.admit_built_scope(scope, expected).await;
+            } else if let Err(error) = expected.close().await {
+                self.record_close_failure(scope, "admission_bypassed", &error);
+            }
+            return;
+        }
+
+        let mut demoted = false;
+        {
             let mut clusters = self.clusters.lock().await;
-            let remove = match clusters.get_mut(scope) {
+            match clusters.get_mut(scope) {
                 Some(entry) if Arc::ptr_eq(&entry.cluster, expected) && built => {
                     entry.hot = true;
                     entry.idle_rechecks = 0;
-                    false
                 }
-                Some(entry) if Arc::ptr_eq(&entry.cluster, expected) && cache_hit && entry.hot => {
+                Some(entry) if Arc::ptr_eq(&entry.cluster, expected) && disposition == ScopeCacheDisposition::Hit && entry.hot => {
                     entry.idle_rechecks = entry.idle_rechecks.saturating_add(1);
-                    entry.idle_rechecks >= HOT_SCOPE_IDLE_RECHECKS
+                    if entry.idle_rechecks >= HOT_SCOPE_IDLE_RECHECKS {
+                        entry.hot = false;
+                        entry.idle_rechecks = 0;
+                        demoted = true;
+                    }
                 }
-                Some(entry) if Arc::ptr_eq(&entry.cluster, expected) => true,
-                _ => false,
-            };
-            let removed = remove.then(|| clusters.remove(scope)).flatten();
-            self.metrics
-                .scope_cache_entries
-                .store(clusters.len() as u64, Ordering::Release);
-            removed.map(|entry| entry.cluster)
+                _ => {}
+            }
+        }
+        if demoted {
+            self.metrics.scope_cache_idle_demotions.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    async fn finish_failed_scope(
+        &self,
+        scope: &GraphScope,
+        expected: &Arc<GraphCluster>,
+        disposition: ScopeCacheDisposition,
+    ) -> hydradb::Result<()> {
+        if disposition == ScopeCacheDisposition::Bypassed {
+            expected.close().await
+        } else {
+            self.invalidate(scope, expected).await
+        }
+    }
+
+    async fn admit_built_scope(&self, scope: &GraphScope, expected: &Arc<GraphCluster>) {
+        let access = self.access_clock.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut evicted = None;
+        let admitted = {
+            let mut clusters = self.clusters.lock().await;
+            if let Some(entry) = clusters.get_mut(scope) {
+                entry.last_used = access;
+                entry.hot = true;
+                entry.idle_rechecks = 0;
+                false
+            } else {
+                if clusters.len() >= self.max_open_scopes {
+                    let candidate = clusters
+                        .iter()
+                        .filter(|(_, entry)| Arc::strong_count(&entry.cluster) == 1)
+                        .min_by_key(|(_, entry)| (entry.hot, entry.last_used))
+                        .map(|(scope, _)| scope.clone());
+                    if let Some(candidate) = candidate {
+                        evicted = clusters.remove(&candidate).map(|entry| entry.cluster);
+                        self.metrics.scope_cache_evictions.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if clusters.len() >= self.max_open_scopes {
+                    false
+                } else {
+                    clusters.insert(
+                        scope.clone(),
+                        CachedScopeCluster {
+                            cluster: Arc::clone(expected),
+                            last_used: access,
+                            hot: true,
+                            idle_rechecks: 0,
+                            covered_sequences: BTreeMap::new(),
+                        },
+                    );
+                    self.metrics.scope_cache_entries.store(clusters.len() as u64, Ordering::Release);
+                    self.metrics.scope_cache_promotions.fetch_add(1, Ordering::Relaxed);
+                    true
+                }
+            }
         };
-        if let Some(cluster) = removed {
+
+        if !admitted {
+            if let Err(error) = expected.close().await {
+                self.record_close_failure(scope, "promotion_bypassed", &error);
+            }
+        }
+        if let Some(cluster) = evicted {
             if let Err(error) = cluster.close().await {
-                self.record_close_failure(scope, "idle_scope", &error);
+                self.record_close_failure(scope, "promotion_eviction", &error);
             }
         }
     }
 
-    async fn invalidate(
-        &self,
-        scope: &GraphScope,
-        expected: &Arc<GraphCluster>,
-    ) -> slatedb_graph_kernel::Result<()> {
+    async fn invalidate(&self, scope: &GraphScope, expected: &Arc<GraphCluster>) -> hydradb::Result<()> {
         let removed = {
             let mut clusters = self.clusters.lock().await;
-            let matches = clusters
-                .get(scope)
-                .is_some_and(|entry| Arc::ptr_eq(&entry.cluster, expected));
+            let matches = clusters.get(scope).is_some_and(|entry| Arc::ptr_eq(&entry.cluster, expected));
             let removed = matches.then(|| clusters.remove(scope)).flatten();
-            self.metrics
-                .scope_cache_entries
-                .store(clusters.len() as u64, Ordering::Release);
+            self.metrics.scope_cache_entries.store(clusters.len() as u64, Ordering::Release);
             removed.map(|entry| entry.cluster)
         };
         if let Some(cluster) = removed {
@@ -277,13 +561,12 @@ impl IndexerScopeCache {
         Ok(())
     }
 
-    async fn invalidate_scope(&self, scope: &GraphScope) -> slatedb_graph_kernel::Result<()> {
+    async fn invalidate_scope(&self, scope: &GraphScope) -> hydradb::Result<()> {
+        self.planner_statistics_headers().retain(|(known, _), _| known != scope);
         let removed = {
             let mut clusters = self.clusters.lock().await;
             let removed = clusters.remove(scope).map(|entry| entry.cluster);
-            self.metrics
-                .scope_cache_entries
-                .store(clusters.len() as u64, Ordering::Release);
+            self.metrics.scope_cache_entries.store(clusters.len() as u64, Ordering::Release);
             removed
         };
         if let Some(cluster) = removed {
@@ -293,22 +576,19 @@ impl IndexerScopeCache {
     }
 
     async fn retain_registered(&self, registered: &BTreeSet<GraphScope>) {
+        self.planner_statistics_headers().retain(|(scope, _), _| registered.contains(scope));
         let removed = {
             let mut clusters = self.clusters.lock().await;
             let stale = clusters
                 .iter()
-                .filter(|(scope, entry)| {
-                    !registered.contains(*scope) && Arc::strong_count(&entry.cluster) == 1
-                })
+                .filter(|(scope, entry)| !registered.contains(*scope) && Arc::strong_count(&entry.cluster) == 1)
                 .map(|(scope, _)| scope.clone())
                 .collect::<Vec<_>>();
             let removed = stale
                 .into_iter()
                 .filter_map(|scope| clusters.remove(&scope).map(|entry| (scope, entry.cluster)))
                 .collect::<Vec<_>>();
-            self.metrics
-                .scope_cache_entries
-                .store(clusters.len() as u64, Ordering::Release);
+            self.metrics.scope_cache_entries.store(clusters.len() as u64, Ordering::Release);
             removed
         };
         for (scope, cluster) in removed {
@@ -318,7 +598,7 @@ impl IndexerScopeCache {
         }
     }
 
-    async fn close(&self) -> slatedb_graph_kernel::Result<()> {
+    async fn close(&self) -> hydradb::Result<()> {
         let clusters = std::mem::take(&mut *self.clusters.lock().await);
         self.metrics.scope_cache_entries.store(0, Ordering::Release);
         let mut failures = Vec::new();
@@ -338,9 +618,7 @@ impl IndexerScopeCache {
     }
 
     fn record_close_failure(&self, scope: &GraphScope, reason: &str, error: &GraphError) {
-        self.metrics
-            .scope_cache_close_failures
-            .fetch_add(1, Ordering::Relaxed);
+        self.metrics.scope_cache_close_failures.fetch_add(1, Ordering::Relaxed);
         tracing::warn!(
             hydradb.scope = %scope,
             reason,
@@ -371,6 +649,11 @@ struct IndexFailure {
     context: String,
     /// The underlying error's `Display`, when there was one.
     detail: Option<String>,
+    /// A build refused because its type holds more edges than
+    /// `max_artifact_build_edges` admits. It fails the same way on every
+    /// attempt until the configuration or the type's edges change, so it is
+    /// neither retried at the transient pace nor counted against readiness.
+    over_edge_cap: bool,
 }
 
 impl IndexFailure {
@@ -385,6 +668,7 @@ impl IndexFailure {
             edge_type: None,
             context,
             detail: None,
+            over_edge_cap: false,
         }
     }
 
@@ -398,6 +682,28 @@ impl IndexFailure {
             edge_type: None,
             context,
             detail: Some(error.to_string()),
+            over_edge_cap: over_edge_cap_limit(error).is_some(),
+        }
+    }
+
+    /// A type the change lane did not build because it was refused for its
+    /// edge count and its retry is not yet due. It holds the cell's coverage
+    /// back, as the refusal did, so the change stays pending until the type
+    /// builds or the fair sweep covers it.
+    fn deferred_over_edge_cap(context: String, retry: &EdgeCapRetry, now: tokio::time::Instant) -> Self {
+        Self {
+            stage: "artifact_build_deferred",
+            class: retry.class,
+            scope: None,
+            cell_id: None,
+            edge_type: None,
+            context,
+            detail: Some(format!(
+                "refused above the edge cap of {}; retried in {}s",
+                retry.limit,
+                retry.retry_at.saturating_duration_since(now).as_secs()
+            )),
+            over_edge_cap: true,
         }
     }
 
@@ -429,6 +735,19 @@ impl IndexFailure {
     }
 }
 
+/// The cap a build was refused under, when `error` refuses a type for holding
+/// more edges than `max_artifact_build_edges` admits.
+fn over_edge_cap_limit(error: &GraphError) -> Option<u64> {
+    match error {
+        GraphError::AdmissionRejected {
+            operation: "build_graph_index_edges" | "build_matrix_tiles_edges",
+            limit,
+            ..
+        } => Some(*limit),
+        _ => None,
+    }
+}
+
 impl fmt::Display for IndexFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.detail {
@@ -448,6 +767,39 @@ struct CycleFailures {
     failures: Vec<IndexFailure>,
 }
 
+#[derive(Debug, Default)]
+struct IndexCycleOutcome {
+    built: bool,
+    covered_sequences: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Default)]
+struct RegisteredScopeOutcome {
+    failures: CycleFailures,
+    covered_sequences: BTreeMap<String, u64>,
+    empty: bool,
+}
+
+struct FairScopeRun {
+    failures: CycleFailures,
+    cursor: Option<ScopeCursor>,
+    ending_cursor: Option<String>,
+    cursor_progressed: bool,
+    /// Scopes from the slice whose visit finished, whether or not the cursor
+    /// then advanced past them. The sweep is paced on the object-store reads
+    /// it made, so a stream that stops at a failed or lost checkpoint is
+    /// charged for what it read: not the whole slice, and not nothing.
+    visited_scopes: usize,
+}
+
+struct ScopeChangeRun {
+    scope: GraphScope,
+    already_covered: Vec<GraphScopeChange>,
+    pending: Vec<GraphScopeChange>,
+    outcome: Option<RegisteredScopeOutcome>,
+    coverage_error: Option<GraphError>,
+}
+
 impl CycleFailures {
     fn push(&mut self, failure: IndexFailure) {
         self.failures.push(failure);
@@ -463,6 +815,12 @@ impl CycleFailures {
 
     fn len(&self) -> usize {
         self.failures.len()
+    }
+
+    /// Whether every failure is a type refused for its edge count, which a
+    /// retry cannot change (see [`IndexFailure::over_edge_cap`]).
+    fn all_over_edge_cap(&self) -> bool {
+        !self.failures.is_empty() && self.failures.iter().all(|failure| failure.over_edge_cap)
     }
 
     /// The failure a readiness transition should be attributed to. First rather
@@ -614,10 +972,7 @@ impl DimensionedCounters {
             ("graph_indexer_generation_failures", generation_failures),
             ("graph_indexer_generations_deleted", generations_deleted),
             ("graph_indexer_full_build_edges", full_build_edges),
-            (
-                "graph_indexer_incremental_delta_edges",
-                incremental_delta_edges,
-            ),
+            ("graph_indexer_incremental_delta_edges", incremental_delta_edges),
             ("graph_indexer_incremental_fallbacks", incremental_fallbacks),
         ]
     }
@@ -638,12 +993,41 @@ struct IndexerMetrics {
     scope_cache_hits: AtomicU64,
     scope_cache_misses: AtomicU64,
     scope_cache_evictions: AtomicU64,
+    scope_cache_admission_bypasses: AtomicU64,
+    scope_cache_promotions: AtomicU64,
+    scope_cache_idle_demotions: AtomicU64,
     scope_cache_close_failures: AtomicU64,
     scope_cache_entries: AtomicU64,
+    scope_cache_capacity: AtomicU64,
+    registered_scopes: AtomicU64,
+    scope_cache_last_warned_shortfall: AtomicU64,
+    change_notifications_observed: AtomicU64,
+    change_notifications_cleared: AtomicU64,
+    changed_scopes_processed: AtomicU64,
+    change_notification_failures: AtomicU64,
+    change_push_wakes: AtomicU64,
+    change_push_rejections: AtomicU64,
+    pending_change_notifications: AtomicU64,
+    last_change_success_ms: AtomicU64,
+    last_change_lag_ms: AtomicU64,
+    planner_statistics_published: AtomicU64,
+    planner_statistics_failures: AtomicU64,
+    planner_statistics_hints_received: AtomicU64,
+    planner_statistics_queue_depth: AtomicU64,
+    planner_statistics_builds_timed_out: AtomicU64,
+    /// Builds that ran out of entries or time: published partially where the
+    /// cell had no object, otherwise dropped so the fuller object stays.
+    planner_statistics_builds_too_large: AtomicU64,
+    /// Builds dropped at publish: another indexer published a snapshot at
+    /// least as new while this one ran, or took the cell's claim over.
+    planner_statistics_superseded: AtomicU64,
+    /// Builds skipped because another indexer held the cell's claim.
+    planner_statistics_builds_claimed_elsewhere: AtomicU64,
+    stage_timings: Mutex<BTreeMap<(IndexWorkKind, IndexStage), StageTiming>>,
     /// `generations_published`, `generation_failures` and `generations_deleted`,
     /// keyed by `{cell_id, edge_type}`.
     ///
-    /// The four counters above stay process-global because they describe the
+    /// The counters above stay process-global because they describe the
     /// process: a cycle is not a property of a cell. These three describe work
     /// done *to* a cell, and every site that increments them already holds both
     /// identifiers — the same fields [`IndexFailure`] keeps structured so they
@@ -663,15 +1047,116 @@ struct IndexerMetrics {
     last_full_sweep_ms: AtomicU64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum IndexWorkKind {
+    Change,
+    Sweep,
+    /// The planner statistics worker, off both paths above.
+    Statistics,
+}
+
+impl IndexWorkKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Change => "change",
+            Self::Sweep => "sweep",
+            Self::Statistics => "statistics",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum IndexStage {
+    Pass,
+    ListChanges,
+    ScopeTotal,
+    ScopeQueue,
+    ScopeHasData,
+    ClusterOpen,
+    RefreshSequence,
+    DiscoverDirty,
+    ReadCurrent,
+    ArtifactBuild,
+    ArtifactGc,
+    XlogGc,
+    PlannerStatistics,
+    ClearChanges,
+}
+
+impl IndexStage {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::ListChanges => "list_changes",
+            Self::ScopeTotal => "scope_total",
+            Self::ScopeQueue => "scope_queue",
+            Self::ScopeHasData => "scope_has_data",
+            Self::ClusterOpen => "cluster_open",
+            Self::RefreshSequence => "refresh_sequence",
+            Self::DiscoverDirty => "discover_dirty",
+            Self::ReadCurrent => "read_current",
+            Self::ArtifactBuild => "artifact_build",
+            Self::ArtifactGc => "artifact_gc",
+            Self::XlogGc => "xlog_gc",
+            Self::PlannerStatistics => "planner_statistics",
+            Self::ClearChanges => "clear_changes",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct StageTiming {
+    count: u64,
+    elapsed_micros: u64,
+    max_micros: u64,
+}
+
+struct StageTimer<'a> {
+    metrics: &'a IndexerMetrics,
+    work: IndexWorkKind,
+    stage: IndexStage,
+    started: Instant,
+}
+
+impl Drop for StageTimer<'_> {
+    fn drop(&mut self) {
+        self.metrics.record_stage(self.work, self.stage, self.started.elapsed());
+    }
+}
+
 impl IndexerMetrics {
+    fn time_stage(&self, work: IndexWorkKind, stage: IndexStage) -> StageTimer<'_> {
+        StageTimer {
+            metrics: self,
+            work,
+            stage,
+            started: Instant::now(),
+        }
+    }
+
+    fn record_stage(&self, work: IndexWorkKind, stage: IndexStage, elapsed: Duration) {
+        let elapsed_micros = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
+        let mut timings = self.stage_timings.lock().unwrap_or_else(PoisonError::into_inner);
+        let timing = timings.entry((work, stage)).or_default();
+        timing.count = timing.count.saturating_add(1);
+        timing.elapsed_micros = timing.elapsed_micros.saturating_add(elapsed_micros);
+        timing.max_micros = timing.max_micros.max(elapsed_micros);
+    }
+
+    fn stage_timings_snapshot(&self) -> BTreeMap<(IndexWorkKind, IndexStage), StageTiming> {
+        self.stage_timings.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn record_scope_cache_population(&self, registered_scopes: usize, capacity: usize) -> Option<usize> {
+        self.registered_scopes.store(registered_scopes as u64, Ordering::Release);
+        let shortfall = registered_scopes.saturating_sub(capacity);
+        let previous = self.scope_cache_last_warned_shortfall.swap(shortfall as u64, Ordering::AcqRel);
+        (shortfall > 0 && previous != shortfall as u64).then_some(shortfall)
+    }
+
     /// Apply `record` to the counters for one `{cell_id, edge_type}` pair,
     /// folding into [`OVERFLOW_LABEL`] once the map is full.
-    fn dimension<F: FnOnce(&mut DimensionedCounters)>(
-        &self,
-        cell_id: &str,
-        edge_type: &str,
-        record: F,
-    ) {
+    fn dimension<F: FnOnce(&mut DimensionedCounters)>(&self, cell_id: &str, edge_type: &str, record: F) {
         let mut counters = self.lock_dimensioned();
         let key = (cell_id.to_string(), edge_type.to_string());
         // A pair already being tracked keeps its own series however full the
@@ -712,8 +1197,7 @@ impl IndexerMetrics {
 
     fn record_incremental_delta_edges(&self, cell_id: &str, edge_type: &str, delta_edges: u64) {
         self.dimension(cell_id, edge_type, |counters| {
-            counters.incremental_delta_edges =
-                counters.incremental_delta_edges.saturating_add(delta_edges);
+            counters.incremental_delta_edges = counters.incremental_delta_edges.saturating_add(delta_edges);
         });
     }
 
@@ -730,23 +1214,13 @@ impl IndexerMetrics {
     /// A poisoned metrics mutex must not take the indexer down with it. The map
     /// holds counters and nothing else, so the worst a panicking writer can
     /// leave behind is a half-applied increment.
-    fn lock_dimensioned(
-        &self,
-    ) -> std::sync::MutexGuard<'_, BTreeMap<(String, String), DimensionedCounters>> {
-        self.dimensioned
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn lock_dimensioned(&self) -> std::sync::MutexGuard<'_, BTreeMap<(String, String), DimensionedCounters>> {
+        self.dimensioned.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-fn record_failed_cycle_readiness(
-    metrics: &IndexerMetrics,
-    readiness_failure_threshold: u64,
-) -> (u64, bool) {
-    let consecutive_failures = metrics
-        .consecutive_failed_cycles
-        .fetch_add(1, Ordering::AcqRel)
-        .saturating_add(1);
+fn record_failed_cycle_readiness(metrics: &IndexerMetrics, readiness_failure_threshold: u64) -> (u64, bool) {
+    let consecutive_failures = metrics.consecutive_failed_cycles.fetch_add(1, Ordering::AcqRel).saturating_add(1);
     let readiness_lost = consecutive_failures >= readiness_failure_threshold;
     if readiness_lost {
         metrics.ready.store(false, Ordering::Release);
@@ -754,13 +1228,64 @@ fn record_failed_cycle_readiness(
     (consecutive_failures, readiness_lost)
 }
 
+/// A cycle that counts as successful for readiness: the streak ends and the
+/// indexer is ready.
+fn record_ready_cycle(metrics: &IndexerMetrics) {
+    metrics.consecutive_failed_cycles.store(0, Ordering::Release);
+    metrics.ready.store(true, Ordering::Release);
+}
+
+/// The event for readiness coming back: only the transition, never the
+/// steady state.
+fn log_readiness_regained(cycle_span: &tracing::Span, root_scope: &impl fmt::Display) {
+    cycle_span.in_scope(|| {
+        tracing::info!(
+            hydradb.scope = %root_scope,
+            hydradb.outcome = Outcome::Success.as_str(),
+            "graph indexer readiness regained"
+        );
+    });
+}
+
+/// [`record_failed_cycle_readiness`] for a cycle that failed with `failures`.
+/// A cycle that failed only on types above the edge cap counts as successful
+/// for readiness, ending any streak and restoring readiness: the indexer built
+/// every type it may build, and a Pod restart would refuse the same types
+/// again.
+fn record_cycle_failures_readiness(metrics: &IndexerMetrics, readiness_failure_threshold: u64, failures: &CycleFailures) -> (u64, bool) {
+    if failures.all_over_edge_cap() {
+        record_ready_cycle(metrics);
+        return (0, false);
+    }
+    record_failed_cycle_readiness(metrics, readiness_failure_threshold)
+}
+
 struct IndexerAdminServer {
     stop_tx: watch::Sender<bool>,
     task: JoinHandle<std::io::Result<()>>,
 }
 
+#[derive(Clone)]
+struct IndexerAdminState {
+    metrics: Arc<IndexerMetrics>,
+    change_wake: Arc<Notify>,
+    /// The statistics worker lists request markers on the same wake.
+    statistics_wake: Arc<Notify>,
+    wake_token: Arc<str>,
+}
+
 #[tokio::main]
 async fn main() -> RuntimeResult<()> {
+    // Before the subscriber: see `build_info::version_flag_requested`.
+    if hydradb_telemetry::build_info::version_flag_requested() {
+        println!(
+            "{} {}",
+            ServiceIdentity::GraphIndexer.binary(),
+            hydradb_telemetry::BUILD_INFO.long_version()
+        );
+        return Ok(());
+    }
+
     // One subscriber for both binaries, so a shared log sink separates a node
     // line from an indexer line by field rather than by message text. `init` is
     // total: with `OTEL_EXPORTER_OTLP_ENDPOINT` unset it installs the fmt layer
@@ -768,8 +1293,8 @@ async fn main() -> RuntimeResult<()> {
     // booting. The guard is held to the end of `main` because dropping it is
     // what flushes batched spans and logs — without that flush the last seconds
     // before a pod restart are lost, which is exactly the window that matters.
-    let telemetry =
-        hydradb_telemetry::init(TelemetryConfig::from_env(ServiceIdentity::GraphIndexer))?;
+    let telemetry = hydradb_telemetry::init(TelemetryConfig::from_env(ServiceIdentity::GraphIndexer))?;
+    hydradb_telemetry::build_info::log();
 
     let data_path = env_value("GRAPH_DATA_PATH", "graph/data");
     let root_scope = graph_scope()?;
@@ -782,37 +1307,65 @@ async fn main() -> RuntimeResult<()> {
     if cells.is_empty() {
         return Err("GRAPH_CELLS must contain at least one cell".into());
     }
-    let interval =
-        Duration::from_millis(env_value("GRAPH_INDEXER_INTERVAL_MS", "5000").parse::<u64>()?);
+    let interval = Duration::from_millis(env_value("GRAPH_INDEXER_INTERVAL_MS", "5000").parse::<u64>()?);
     if interval.is_zero() {
         return Err("GRAPH_INDEXER_INTERVAL_MS must be greater than zero".into());
     }
+    let dirty_poll_interval = Duration::from_millis(
+        env_value(
+            "GRAPH_INDEXER_DIRTY_POLL_INTERVAL_MS",
+            &DEFAULT_DIRTY_POLL_INTERVAL.as_millis().to_string(),
+        )
+        .parse::<u64>()?,
+    );
+    if !(MIN_DIRTY_POLL_INTERVAL..=MAX_DIRTY_POLL_INTERVAL).contains(&dirty_poll_interval) {
+        return Err(format!(
+            "GRAPH_INDEXER_DIRTY_POLL_INTERVAL_MS must be between {} and {}",
+            MIN_DIRTY_POLL_INTERVAL.as_millis(),
+            MAX_DIRTY_POLL_INTERVAL.as_millis()
+        )
+        .into());
+    }
+    let change_pass_min_interval = Duration::from_millis(
+        env_value(
+            "GRAPH_INDEXER_CHANGE_MIN_INTERVAL_MS",
+            &DEFAULT_CHANGE_PASS_MIN_INTERVAL.as_millis().to_string(),
+        )
+        .parse::<u64>()?,
+    );
+    if !(MIN_CHANGE_PASS_MIN_INTERVAL..=MAX_CHANGE_PASS_MIN_INTERVAL).contains(&change_pass_min_interval) {
+        return Err(format!(
+            "GRAPH_INDEXER_CHANGE_MIN_INTERVAL_MS must be between {} and {}",
+            MIN_CHANGE_PASS_MIN_INTERVAL.as_millis(),
+            MAX_CHANGE_PASS_MIN_INTERVAL.as_millis()
+        )
+        .into());
+    }
+    let full_sweep_interval = Duration::from_millis(
+        env_value(
+            "GRAPH_INDEXER_FULL_SWEEP_INTERVAL_MS",
+            &DEFAULT_FULL_SWEEP_INTERVAL.as_millis().to_string(),
+        )
+        .parse::<u64>()?,
+    );
+    if full_sweep_interval.is_zero() {
+        return Err("GRAPH_INDEXER_FULL_SWEEP_INTERVAL_MS must be greater than zero".into());
+    }
     let retain_previous = env_value("GRAPH_INDEXER_RETAIN_PREVIOUS", "1").parse::<usize>()?;
     let build_mode = IndexBuildMode::from_env()?;
+    let planner_statistics = PlannerStatisticsPolicy::from_env()?;
     // Below this many edges the incremental path loses: the full scan rides
     // the block cache while the incremental build pays real object-store
     // round trips (previous payload GET, WAL tail GETs, per-edge resolution
     // reads). Measured in `examples/incremental_index_bench.rs` against
     // MinIO: a 200k-edge graph rebuilt 2x faster full, a 1M-edge graph 3.8x
     // faster incrementally. Tune per deployment cache size.
-    let incremental_min_edges =
-        env_value("GRAPH_INDEXER_INCREMENTAL_MIN_EDGES", "250000").parse::<u64>()?;
-    let scope_concurrency = env_value(
-        "GRAPH_INDEXER_SCOPE_CONCURRENCY",
-        &DEFAULT_SCOPE_CONCURRENCY.to_string(),
-    )
-    .parse::<usize>()?;
+    let incremental_min_edges = env_value("GRAPH_INDEXER_INCREMENTAL_MIN_EDGES", "250000").parse::<u64>()?;
+    let scope_concurrency = env_value("GRAPH_INDEXER_SCOPE_CONCURRENCY", &DEFAULT_SCOPE_CONCURRENCY.to_string()).parse::<usize>()?;
     if !(1..=MAX_SCOPE_CONCURRENCY).contains(&scope_concurrency) {
-        return Err(format!(
-            "GRAPH_INDEXER_SCOPE_CONCURRENCY must be between 1 and {MAX_SCOPE_CONCURRENCY}"
-        )
-        .into());
+        return Err(format!("GRAPH_INDEXER_SCOPE_CONCURRENCY must be between 1 and {MAX_SCOPE_CONCURRENCY}").into());
     }
-    let scopes_per_cycle = env_value(
-        "GRAPH_INDEXER_SCOPES_PER_CYCLE",
-        &DEFAULT_SCOPES_PER_CYCLE.to_string(),
-    )
-    .parse::<usize>()?;
+    let scopes_per_cycle = env_value("GRAPH_INDEXER_SCOPES_PER_CYCLE", &DEFAULT_SCOPES_PER_CYCLE.to_string()).parse::<usize>()?;
     if !(scope_concurrency..=MAX_SCOPES_PER_CYCLE).contains(&scopes_per_cycle) {
         return Err(format!(
             "GRAPH_INDEXER_SCOPES_PER_CYCLE must be between GRAPH_INDEXER_SCOPE_CONCURRENCY ({scope_concurrency}) and {MAX_SCOPES_PER_CYCLE}"
@@ -825,16 +1378,9 @@ async fn main() -> RuntimeResult<()> {
     )
     .parse::<u64>()?;
     if !(1..=MAX_READINESS_FAILURE_THRESHOLD).contains(&readiness_failure_threshold) {
-        return Err(format!(
-            "GRAPH_INDEXER_READINESS_FAILURE_THRESHOLD must be between 1 and {MAX_READINESS_FAILURE_THRESHOLD}"
-        )
-        .into());
+        return Err(format!("GRAPH_INDEXER_READINESS_FAILURE_THRESHOLD must be between 1 and {MAX_READINESS_FAILURE_THRESHOLD}").into());
     }
-    let max_open_scopes = env_value(
-        "GRAPH_INDEXER_MAX_OPEN_SCOPES",
-        &DEFAULT_MAX_OPEN_SCOPES.to_string(),
-    )
-    .parse::<usize>()?;
+    let max_open_scopes = env_value("GRAPH_INDEXER_MAX_OPEN_SCOPES", &DEFAULT_MAX_OPEN_SCOPES.to_string()).parse::<usize>()?;
     if !(scope_concurrency..=MAX_OPEN_SCOPES).contains(&max_open_scopes) {
         return Err(format!(
             "GRAPH_INDEXER_MAX_OPEN_SCOPES must be between GRAPH_INDEXER_SCOPE_CONCURRENCY ({scope_concurrency}) and {MAX_OPEN_SCOPES}"
@@ -845,7 +1391,7 @@ async fn main() -> RuntimeResult<()> {
     // generation and the durable head is one object-store round trip, and the
     // span grows with write activity, not graph size — an uncapped walk can
     // spend minutes deriving a delta of a few edges (the staging regression
-    // behind `interactive/incremental-build-cost.html`). Past the cap the
+    // behind the incremental build cost analysis). Past the cap the
     // incremental attempt declines and the full rebuild runs instead, which
     // past that point is the cheaper of the two.
     let max_wal_tail_files = env_value(
@@ -853,17 +1399,32 @@ async fn main() -> RuntimeResult<()> {
         &GraphLimits::default().max_wal_tail_files.to_string(),
     )
     .parse::<u64>()?;
-    // `GraphOpenOptions` is `#[non_exhaustive]`: constructed from `default()`
-    // with fields assigned, per its own docs.
-    let mut open_options = GraphOpenOptions::default();
-    open_options.limits = GraphLimits {
-        max_wal_tail_files,
-        ..GraphLimits::default()
-    };
+    let slatedb_cache_bytes = env_value("GRAPH_SLATE_DB_CACHE_BYTES", &(640usize * 1024 * 1024).to_string()).parse::<usize>()?;
+    // Cached readers refresh before every build, and a failed read invalidates
+    // the scope and reopens it on the next pass.
+    let mut open_options = GraphOpenOptions::follow_latest_reader(max_wal_tail_files, slatedb_cache_bytes);
+    // The most edges one type's generation may hold. A type above it is
+    // refused before its build allocates anything, and the change lane backs
+    // off from it rather than retrying it every few seconds.
+    open_options.limits.max_artifact_build_edges = env_value(
+        "GRAPH_INDEXER_MAX_ARTIFACT_BUILD_EDGES",
+        &GraphLimits::default().max_artifact_build_edges.to_string(),
+    )
+    .parse::<u64>()?;
     let admin_addr = env_value("GRAPH_INDEXER_ADMIN_ADDR", "0.0.0.0:9091").parse::<SocketAddr>()?;
+    let wake_token = read_indexer_wake_token()?;
 
     let metrics = Arc::new(IndexerMetrics::default());
-    let admin = IndexerAdminServer::bind(admin_addr, Arc::clone(&metrics)).await?;
+    let change_wake = Arc::new(Notify::new());
+    let statistics_wake = Arc::new(Notify::new());
+    let admin = IndexerAdminServer::bind(
+        admin_addr,
+        Arc::clone(&metrics),
+        Arc::clone(&change_wake),
+        Arc::clone(&statistics_wake),
+        wake_token,
+    )
+    .await?;
     // An empty graph has no SlateDB manifest yet. The indexer is healthy and
     // ready to observe that namespace even though there is nothing to build.
     metrics.ready.store(true, Ordering::Release);
@@ -874,24 +1435,69 @@ async fn main() -> RuntimeResult<()> {
         root_scope.graph_id.clone(),
         Arc::clone(&object_store),
     );
-    let scope_cache = Arc::new(IndexerScopeCache::new(
-        data_path.clone(),
-        cells.clone(),
-        Arc::clone(&object_store),
-        open_options.clone(),
-        max_open_scopes,
+    let scope_cache = Arc::new(
+        IndexerScopeCache::new(
+            data_path.clone(),
+            cells.clone(),
+            Arc::clone(&object_store),
+            open_options.clone(),
+            max_open_scopes,
+            scope_concurrency,
+            Arc::clone(&metrics),
+        )
+        .with_planner_statistics(planner_statistics)
+        .with_edge_cap_retry_ceiling(full_sweep_interval),
+    );
+    let planner_statistics_worker = Arc::new(PlannerStatisticsWorker::new(
+        Arc::clone(&scope_cache),
+        scope_directory.clone(),
         Arc::clone(&metrics),
+        planner_statistics,
+        statistics_wake,
     ));
+    scope_cache.attach_planner_statistics_worker(Arc::downgrade(&planner_statistics_worker));
+    let (planner_statistics_stop, planner_statistics_task) = start_planner_statistics_worker(
+        Arc::clone(&planner_statistics_worker),
+        PLANNER_STATISTICS_REQUEST_POLL_INTERVAL,
+        change_pass_min_interval,
+    );
+    let (scope_change_stop, scope_change_task) = start_scope_change_worker(
+        scope_directory.clone(),
+        retain_previous,
+        build_mode,
+        incremental_min_edges,
+        scope_concurrency,
+        ChangePolling {
+            min_interval: change_pass_min_interval,
+            poll_interval: dirty_poll_interval,
+        },
+        Arc::clone(&scope_cache),
+        Arc::clone(&metrics),
+        change_wake,
+    );
     let mut shutdown = Box::pin(shutdown_signal());
     tracing::info!(
         scope = %root_scope,
         ?cells,
         build_mode = build_mode.as_str(),
+        planner_statistics = planner_statistics.enabled,
+        planner_statistics_refresh_interval_ms = planner_statistics.min_interval.as_millis() as u64,
+        planner_statistics_concurrency = planner_statistics.concurrency,
+        planner_statistics_build_timeout_ms = planner_statistics.build_timeout.as_millis() as u64,
+        planner_statistics_max_entries = planner_statistics.limits.max_entries,
+        planner_statistics_exact_cap = planner_statistics.limits.exact_entries,
         incremental_min_edges,
         max_wal_tail_files,
         scope_concurrency,
         scopes_per_cycle,
         max_open_scopes,
+        dirty_poll_interval_ms = dirty_poll_interval.as_millis() as u64,
+        change_min_interval_ms = change_pass_min_interval.as_millis() as u64,
+        full_sweep_interval_ms = full_sweep_interval.as_millis() as u64,
+        reader_mode = open_options.reader_mode.as_str(),
+        reader_manifest_poll_interval_ms = open_options
+            .reader_manifest_poll_interval
+            .as_millis() as u64,
         readiness_failure_threshold,
         "graph indexer started"
     );
@@ -904,9 +1510,11 @@ async fn main() -> RuntimeResult<()> {
     // every registered scope before each bounded pass would replace one large
     // S3 LIST with many identical large S3 LISTs.
     let mut registered_scopes = RegisteredScopeSchedule::default();
+    let mut sweep_pacer = SweepPacer::new(full_sweep_interval);
 
     loop {
         metrics.cycles.fetch_add(1, Ordering::Relaxed);
+        sweep_pacer.cycle_started(Instant::now());
         // The indexer has no client parent, so this is a trace root.
         let cycle_span = tracing::info_span!(
             "index.cycle",
@@ -932,40 +1540,34 @@ async fn main() -> RuntimeResult<()> {
         .instrument(cycle_span.clone())
         .await;
 
-        match outcome {
+        let next_cycle_delay = next_cycle_delay(&mut sweep_pacer, &outcome, interval, Instant::now());
+        match outcome.into_result() {
             Ok(cycle) => {
                 metrics.successful_cycles.fetch_add(1, Ordering::Relaxed);
                 let completed_at = unix_time_ms();
-                metrics
-                    .last_success_ms
-                    .store(completed_at, Ordering::Relaxed);
+                metrics.last_success_ms.store(completed_at, Ordering::Relaxed);
                 if cycle.full_sweep_completed {
                     metrics.full_sweeps.fetch_add(1, Ordering::Relaxed);
-                    metrics
-                        .last_full_sweep_ms
-                        .store(completed_at, Ordering::Relaxed);
+                    metrics.last_full_sweep_ms.store(completed_at, Ordering::Relaxed);
                 }
-                metrics
-                    .consecutive_failed_cycles
-                    .store(0, Ordering::Release);
-                metrics.ready.store(true, Ordering::Release);
+                record_ready_cycle(&metrics);
                 record_success(&cycle_span);
                 if !ready {
-                    // Only the transition, never the steady state.
-                    cycle_span.in_scope(|| {
-                        tracing::info!(
-                            hydradb.scope = %root_scope,
-                            hydradb.outcome = Outcome::Success.as_str(),
-                            "graph indexer readiness regained"
-                        );
-                    });
+                    log_readiness_regained(&cycle_span, &root_scope);
                 }
                 ready = true;
             }
             Err(failures) => {
                 metrics.failed_cycles.fetch_add(1, Ordering::Relaxed);
                 let (consecutive_failures, readiness_lost) =
-                    record_failed_cycle_readiness(&metrics, readiness_failure_threshold);
+                    record_cycle_failures_readiness(&metrics, readiness_failure_threshold, &failures);
+                if failures.all_over_edge_cap() {
+                    // Successful for readiness; see `record_cycle_failures_readiness`.
+                    if !ready {
+                        log_readiness_regained(&cycle_span, &root_scope);
+                    }
+                    ready = true;
+                }
                 cycle_span.record(semconv::OUTCOME, Outcome::Failed.as_str());
                 cycle_span.record("failure_count", failures.len());
                 if let Some(first) = failures.first() {
@@ -983,8 +1585,7 @@ async fn main() -> RuntimeResult<()> {
                         tracing::error!(
                             hydradb.scope = first.map(IndexFailure::scope).unwrap_or_default(),
                             hydradb.cell_id = first.map(IndexFailure::cell_id).unwrap_or_default(),
-                            hydradb.edge_type =
-                                first.map(IndexFailure::edge_type).unwrap_or_default(),
+                            hydradb.edge_type = first.map(IndexFailure::edge_type).unwrap_or_default(),
                             error.class = first.map(|failure| failure.class).unwrap_or_default(),
                             stage = first.map(|failure| failure.stage).unwrap_or_default(),
                             failure_count = failures.len(),
@@ -1018,15 +1619,468 @@ async fn main() -> RuntimeResult<()> {
                 result?;
                 break;
             }
-            _ = tokio::time::sleep(interval) => {}
+            _ = tokio::time::sleep(next_cycle_delay) => {}
         }
     }
     metrics.ready.store(false, Ordering::Release);
+    let _ = scope_change_stop.send(true);
+    scope_change_task.await??;
+    let _ = planner_statistics_stop.send(true);
+    planner_statistics_task.await?;
     scope_cache.close().await?;
     admin.stop().await?;
     tracing::info!(scope = %root_scope, "graph indexer stopped");
     telemetry.shutdown();
     Ok(())
+}
+
+/// Spaces wake-driven work by a minimum interval without dropping a wake: a
+/// wake inside the interval is remembered and served when it ends.
+struct WakePacer {
+    min_interval: Duration,
+    last_run: Option<tokio::time::Instant>,
+    due: bool,
+}
+
+impl WakePacer {
+    /// Due at once, so the first pass runs at start.
+    fn new(min_interval: Duration) -> Self {
+        Self {
+            min_interval,
+            last_run: None,
+            due: true,
+        }
+    }
+
+    fn wake(&mut self) {
+        self.due = true;
+    }
+
+    /// Whether the work runs now; if so, it counts as run.
+    fn take_due(&mut self, now: tokio::time::Instant) -> bool {
+        let spaced = self.last_run.is_none_or(|last| now >= last + self.min_interval);
+        if self.due && spaced {
+            self.due = false;
+            self.last_run = Some(now);
+            return true;
+        }
+        false
+    }
+
+    /// When a wake that arrived inside the interval becomes due.
+    fn deferred_until(&self) -> Option<tokio::time::Instant> {
+        self.due.then(|| {
+            self.last_run
+                .map_or_else(tokio::time::Instant::now, |last| last + self.min_interval)
+        })
+    }
+}
+
+/// When the change lane runs: after a wake, but no sooner than `min_interval`
+/// after the previous pass started, and every `poll_interval` without one.
+/// A type refused for its edge count is retried on its own deadline; see
+/// [`EdgeCapRetries`].
+#[derive(Clone, Copy, Debug)]
+struct ChangePolling {
+    min_interval: Duration,
+    poll_interval: Duration,
+}
+
+/// One (scope, cell, edge type) refused for holding more edges than
+/// `max_artifact_build_edges` admits.
+#[derive(Clone, Copy, Debug)]
+struct EdgeCapRetry {
+    /// The type's dirty sequence when it was refused. A later one means its
+    /// edges changed, and the refusal no longer says anything about them.
+    dirty_sequence: u64,
+    /// The cap it was refused under.
+    limit: u64,
+    /// The refusal's `error.class`, carried by each deferral it causes.
+    class: &'static str,
+    interval: Duration,
+    retry_at: tokio::time::Instant,
+}
+
+type EdgeCapKey = (String, String, String);
+
+/// When the change lane next tries each type refused for its edge count.
+///
+/// A refusal repeats until the cap or the type's edges change, and each try
+/// reads up to the cap's worth of edges before it is refused, so the change
+/// lane skips only that type until its deadline and serves every other type
+/// and scope as usual. The wait doubles from the transient retry interval on
+/// each refusal of the same edges under the same cap, and stops at the full
+/// sweep interval, at which the sweep visits the type anyway. A type that
+/// builds, or is found current, is forgotten.
+struct EdgeCapRetries {
+    max_interval: Duration,
+    entries: Mutex<BTreeMap<EdgeCapKey, EdgeCapRetry>>,
+}
+
+impl EdgeCapRetries {
+    fn new(max_interval: Duration) -> Self {
+        Self {
+            max_interval: max_interval.max(CHANGE_FAILURE_RETRY_INTERVAL),
+            entries: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn key(scope: &str, cell_id: &str, edge_type: &str) -> EdgeCapKey {
+        (scope.to_string(), cell_id.to_string(), edge_type.to_string())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<EdgeCapKey, EdgeCapRetry>> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The refusal the change lane is still waiting out for this type at
+    /// `dirty_sequence`, or `None` to build it now. A refusal of edges that
+    /// have since changed is forgotten.
+    fn deferred(&self, key: &EdgeCapKey, dirty_sequence: u64, now: tokio::time::Instant) -> Option<EdgeCapRetry> {
+        let mut entries = self.lock();
+        let retry = *entries.get(key)?;
+        if retry.dirty_sequence != dirty_sequence {
+            entries.remove(key);
+            return None;
+        }
+        (now < retry.retry_at).then_some(retry)
+    }
+
+    /// Record a refusal under `limit` and set the type's next deadline.
+    fn refused(&self, key: EdgeCapKey, dirty_sequence: u64, limit: u64, class: &'static str, now: tokio::time::Instant) -> EdgeCapRetry {
+        let mut entries = self.lock();
+        let interval = entries
+            .get(&key)
+            .filter(|previous| previous.dirty_sequence == dirty_sequence && previous.limit == limit)
+            .map_or(CHANGE_FAILURE_RETRY_INTERVAL, |previous| previous.interval.saturating_mul(2))
+            .min(self.max_interval);
+        let retry = EdgeCapRetry {
+            dirty_sequence,
+            limit,
+            class,
+            interval,
+            retry_at: now + interval,
+        };
+        entries.insert(key, retry);
+        retry
+    }
+
+    /// The type built, or was found current.
+    fn clear(&self, key: &EdgeCapKey) {
+        self.lock().remove(key);
+    }
+
+    /// The earliest deadline still ahead of `now`. One already past is the
+    /// next pass's to retry, if a change still names its scope, and must not
+    /// wake the lane again on its own.
+    fn next_retry_at(&self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        self.lock().values().map(|retry| retry.retry_at).filter(|at| *at > now).min()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_scope_change_worker(
+    scope_directory: ObjectStoreGraphScopeDirectory,
+    retain_previous: usize,
+    build_mode: IndexBuildMode,
+    incremental_min_edges: u64,
+    scope_concurrency: usize,
+    polling: ChangePolling,
+    scope_cache: Arc<IndexerScopeCache>,
+    metrics: Arc<IndexerMetrics>,
+    change_wake: Arc<Notify>,
+) -> (watch::Sender<bool>, JoinHandle<RuntimeResult<()>>) {
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let task = tokio::spawn(async move {
+        loop {
+            let pass_started = tokio::time::Instant::now();
+            let failures = run_scope_change_pass(
+                &scope_directory,
+                retain_previous,
+                build_mode,
+                incremental_min_edges,
+                scope_concurrency,
+                &scope_cache,
+                &metrics,
+            )
+            .await;
+            if !failures.is_empty() {
+                metrics
+                    .change_notification_failures
+                    .fetch_add(failures.len() as u64, Ordering::Relaxed);
+                tracing::warn!(
+                    failure_count = failures.len(),
+                    error = %failures,
+                    "graph index change fast lane failed; fair sweep will retry"
+                );
+                // Types refused for their edge count wait on their own
+                // deadlines, so they must not hold the lane from other scopes.
+                if !failures.all_over_edge_cap() {
+                    tokio::select! {
+                        changed = stop_rx.changed() => {
+                            if changed.is_err() || *stop_rx.borrow() {
+                                return Ok(());
+                            }
+                        }
+                        _ = tokio::time::sleep(polling.min_interval.max(CHANGE_FAILURE_RETRY_INTERVAL)) => {}
+                    }
+                    continue;
+                }
+            }
+
+            // The next pass starts on a wake, once the poll interval has run
+            // from the end of this pass, or when a type refused for its edge
+            // count is due again, and in any case no sooner than the minimum
+            // spacing from this pass's start. The waits overlap: a quiet poll
+            // takes the poll interval, not the sum of both.
+            let spaced_until = pass_started + polling.min_interval;
+            let now = tokio::time::Instant::now();
+            let poll_at = scope_cache
+                .edge_cap_retries
+                .next_retry_at(now)
+                .map_or(now + polling.poll_interval, |retry_at| retry_at.min(now + polling.poll_interval));
+            tokio::select! {
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        return Ok(());
+                    }
+                }
+                _ = change_wake.notified() => {}
+                _ = tokio::time::sleep_until(poll_at) => {}
+            }
+            tokio::select! {
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        return Ok(());
+                    }
+                }
+                _ = tokio::time::sleep_until(spaced_until) => {}
+            }
+        }
+    });
+    (stop_tx, task)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_scope_change_pass(
+    scope_directory: &ObjectStoreGraphScopeDirectory,
+    retain_previous: usize,
+    build_mode: IndexBuildMode,
+    incremental_min_edges: u64,
+    scope_concurrency: usize,
+    scope_cache: &IndexerScopeCache,
+    metrics: &IndexerMetrics,
+) -> CycleFailures {
+    let _pass_timer = metrics.time_stage(IndexWorkKind::Change, IndexStage::Pass);
+    let list_timer = metrics.time_stage(IndexWorkKind::Change, IndexStage::ListChanges);
+    let changes_result = scope_directory.list_changes().await;
+    drop(list_timer);
+    let changes = match changes_result {
+        Ok(changes) => changes,
+        Err(error) => {
+            let mut failures = CycleFailures::default();
+            failures.push(IndexFailure::kernel(
+                "scope_change_discovery",
+                "list changed graph scopes".to_string(),
+                &error,
+            ));
+            return failures;
+        }
+    };
+    metrics.pending_change_notifications.store(changes.len() as u64, Ordering::Release);
+    if changes.is_empty() {
+        return CycleFailures::default();
+    }
+    metrics
+        .change_notifications_observed
+        .fetch_add(changes.len() as u64, Ordering::Relaxed);
+
+    let mut grouped = BTreeMap::<GraphScope, Vec<GraphScopeChange>>::new();
+    for change in changes {
+        grouped.entry(change.scope.clone()).or_default().push(change);
+    }
+
+    let runs = futures::stream::iter(grouped)
+        .map(|(scope, changes)| async move {
+            let (already_covered, pending) = match partition_scope_changes(scope_directory, &changes).await {
+                Ok(partition) => partition,
+                Err(error) => {
+                    return ScopeChangeRun {
+                        scope,
+                        already_covered: Vec::new(),
+                        pending: changes,
+                        outcome: None,
+                        coverage_error: Some(error),
+                    };
+                }
+            };
+            let outcome = if pending.is_empty() {
+                None
+            } else {
+                Some(
+                    run_registered_scope(
+                        scope.clone(),
+                        retain_previous,
+                        build_mode,
+                        incremental_min_edges,
+                        scope_cache,
+                        metrics,
+                        IndexWorkKind::Change,
+                    )
+                    .await,
+                )
+            };
+            ScopeChangeRun {
+                scope,
+                already_covered,
+                pending,
+                outcome,
+                coverage_error: None,
+            }
+        })
+        .buffer_unordered(scope_concurrency);
+    let mut runs = std::pin::pin!(runs);
+    let mut failures = CycleFailures::default();
+    let mut cleared = 0u64;
+    while let Some(run) = runs.next().await {
+        let ScopeChangeRun {
+            scope,
+            mut already_covered,
+            pending,
+            outcome,
+            coverage_error,
+        } = run;
+        if let Some(error) = coverage_error {
+            failures.push(
+                IndexFailure::kernel(
+                    "scope_change_coverage_read",
+                    format!("read graph index change coverage for {scope}"),
+                    &error,
+                )
+                .with_scope(&scope.to_string()),
+            );
+            continue;
+        }
+
+        let mut processed = false;
+        if let Some(outcome) = outcome {
+            if !outcome.failures.is_empty() {
+                failures.absorb(outcome.failures);
+            } else {
+                processed = true;
+                let coverage = if outcome.empty {
+                    maximum_hint_sequences(&pending)
+                } else {
+                    outcome.covered_sequences
+                };
+                let mut acknowledged = BTreeMap::new();
+                for (cell_id, sequence) in coverage {
+                    match scope_directory.acknowledge_sequence(&scope, &cell_id, sequence).await {
+                        Ok(()) => {
+                            acknowledged.insert(cell_id, sequence);
+                        }
+                        Err(error) => failures.push(
+                            IndexFailure::kernel(
+                                "scope_change_coverage_write",
+                                format!("persist graph index change coverage for {scope}/{cell_id}"),
+                                &error,
+                            )
+                            .with_scope(&scope.to_string())
+                            .with_cell(&cell_id),
+                        ),
+                    }
+                }
+                already_covered.extend(pending.into_iter().filter(|change| match (&change.cell_id, change.sequence) {
+                    (Some(cell_id), Some(sequence)) => acknowledged.get(cell_id).is_some_and(|covered| *covered >= sequence),
+                    (None, None) => true,
+                    _ => false,
+                }));
+            }
+        }
+
+        if !already_covered.is_empty() {
+            let clear_timer = metrics.time_stage(IndexWorkKind::Change, IndexStage::ClearChanges);
+            let clear_result = scope_directory.clear_changes(&already_covered).await;
+            drop(clear_timer);
+            if let Err(error) = clear_result {
+                failures.push(
+                    IndexFailure::kernel(
+                        "scope_change_clear",
+                        format!("clear graph index change notifications for {scope}"),
+                        &error,
+                    )
+                    .with_scope(&scope.to_string()),
+                );
+                continue;
+            }
+            cleared = cleared.saturating_add(already_covered.len() as u64);
+        }
+
+        if processed {
+            let completed_at = unix_time_ms();
+            let oldest = already_covered
+                .iter()
+                .map(|change| change.created_at.timestamp_millis().max(0) as u64)
+                .min()
+                .unwrap_or(completed_at);
+            metrics.last_change_success_ms.store(completed_at, Ordering::Relaxed);
+            metrics
+                .last_change_lag_ms
+                .store(completed_at.saturating_sub(oldest), Ordering::Relaxed);
+            metrics.changed_scopes_processed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    metrics.change_notifications_cleared.fetch_add(cleared, Ordering::Relaxed);
+    metrics
+        .pending_change_notifications
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |pending| Some(pending.saturating_sub(cleared)))
+        .ok();
+    failures
+}
+
+async fn partition_scope_changes(
+    scope_directory: &ObjectStoreGraphScopeDirectory,
+    changes: &[GraphScopeChange],
+) -> hydradb::Result<(Vec<GraphScopeChange>, Vec<GraphScopeChange>)> {
+    let mut watermarks = BTreeMap::<String, Option<u64>>::new();
+    for change in changes {
+        if let Some(cell_id) = change.cell_id.as_ref() {
+            if !watermarks.contains_key(cell_id) {
+                watermarks.insert(cell_id.clone(), scope_directory.covered_sequence(&change.scope, cell_id).await?);
+            }
+        }
+    }
+    let mut covered = Vec::new();
+    let mut pending = Vec::new();
+    for change in changes.iter().cloned() {
+        let is_covered = match (&change.cell_id, change.sequence) {
+            (Some(cell_id), Some(sequence)) => watermarks
+                .get(cell_id)
+                .copied()
+                .flatten()
+                .is_some_and(|covered| covered >= sequence),
+            _ => false,
+        };
+        if is_covered {
+            covered.push(change);
+        } else {
+            pending.push(change);
+        }
+    }
+    Ok((covered, pending))
+}
+
+fn maximum_hint_sequences(changes: &[GraphScopeChange]) -> BTreeMap<String, u64> {
+    let mut maximum = BTreeMap::new();
+    for change in changes {
+        if let (Some(cell_id), Some(sequence)) = (&change.cell_id, change.sequence) {
+            maximum
+                .entry(cell_id.clone())
+                .and_modify(|current: &mut u64| *current = (*current).max(sequence))
+                .or_insert(sequence);
+        }
+    }
+    maximum
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1042,23 +2096,21 @@ async fn run_registered_scopes_cycle(
     scopes_per_cycle: usize,
     scope_cache: &Arc<IndexerScopeCache>,
     metrics: &IndexerMetrics,
-) -> Result<RegisteredScopesCycle, CycleFailures> {
+) -> RegisteredScopesCycleOutcome {
     let mut failures = CycleFailures::default();
     if !(1..=MAX_SCOPE_CONCURRENCY).contains(&scope_concurrency) {
         failures.push(IndexFailure::config(
             "scope_scheduler",
             format!("scope concurrency must be between 1 and {MAX_SCOPE_CONCURRENCY}"),
         ));
-        return Err(failures);
+        return RegisteredScopesCycleOutcome::failed(failures);
     }
     if !(scope_concurrency..=MAX_SCOPES_PER_CYCLE).contains(&scopes_per_cycle) {
         failures.push(IndexFailure::config(
             "scope_scheduler",
-            format!(
-                "scopes per cycle must be between scope concurrency ({scope_concurrency}) and {MAX_SCOPES_PER_CYCLE}"
-            ),
+            format!("scopes per cycle must be between scope concurrency ({scope_concurrency}) and {MAX_SCOPES_PER_CYCLE}"),
         ));
-        return Err(failures);
+        return RegisteredScopesCycleOutcome::failed(failures);
     }
 
     if schedule.scopes.is_empty() {
@@ -1068,11 +2120,7 @@ async fn run_registered_scopes_cycle(
             hydradb.outcome = Empty,
             error.class = Empty,
         );
-        schedule.scopes = match scope_directory
-            .list()
-            .instrument(discovery_span.clone())
-            .await
-        {
+        schedule.scopes = match scope_directory.list().instrument(discovery_span.clone()).await {
             Ok(mut scopes) => {
                 scopes.sort();
                 discovery_span.record("scope_count", scopes.len());
@@ -1080,25 +2128,33 @@ async fn run_registered_scopes_cycle(
                 scopes
             }
             Err(error) => {
-                let failure = IndexFailure::kernel(
-                    "scope_discovery",
-                    "list registered scopes".to_string(),
-                    &error,
-                );
+                let failure = IndexFailure::kernel("scope_discovery", "list registered scopes".to_string(), &error);
                 record_failure(&discovery_span, &failure);
                 failures.push(failure);
-                return Err(failures);
+                return RegisteredScopesCycleOutcome::failed(failures);
             }
         };
         schedule.scope_names = schedule.scopes.iter().map(ToString::to_string).collect();
+        if let Some(capacity_shortfall) = metrics.record_scope_cache_population(schedule.scopes.len(), scope_cache.max_open_scopes) {
+            tracing::warn!(
+                registered_scopes = schedule.scopes.len(),
+                scope_cache_capacity = scope_cache.max_open_scopes,
+                capacity_shortfall,
+                "indexer scope cache cannot retain every registered scope"
+            );
+        }
 
         let registered = schedule.scopes.iter().cloned().collect::<BTreeSet<_>>();
         scope_cache.retain_registered(&registered).await;
     }
     if schedule.scopes.is_empty() {
-        return Ok(RegisteredScopesCycle {
-            full_sweep_completed: true,
-        });
+        return RegisteredScopesCycleOutcome {
+            progress: RegisteredScopesCycle {
+                full_sweep_completed: true,
+                ..RegisteredScopesCycle::default()
+            },
+            failures,
+        };
     }
 
     let cursor_path = scope_cursor_path(data_path, scope_directory.root_scope());
@@ -1108,13 +2164,9 @@ async fn run_registered_scopes_cycle(
         match load_scope_cursor(&object_store, &cursor_path).await {
             Ok(cursor) => cursor,
             Err(error) => {
-                let failure = IndexFailure::kernel(
-                    "scope_cursor_load",
-                    format!("load indexer scope cursor {cursor_path}"),
-                    &error,
-                );
+                let failure = IndexFailure::kernel("scope_cursor_load", format!("load indexer scope cursor {cursor_path}"), &error);
                 failures.push(failure);
-                return Err(failures);
+                return RegisteredScopesCycleOutcome::failed(failures);
             }
         }
     };
@@ -1127,9 +2179,7 @@ async fn run_registered_scopes_cycle(
     });
     let starting_cursor_registered = starting_position.is_some();
     let final_registered_scope = schedule.scope_names.last().map(String::as_str);
-    let mut cursor_progressed = false;
-    let mut ending_cursor = cursor.last_scope.clone();
-    let mut cursor = Some(cursor);
+    let cursor = Some(cursor);
 
     let hot_budget = if scopes_per_cycle == 1 {
         0
@@ -1141,8 +2191,7 @@ async fn run_registered_scopes_cycle(
     };
     let mut hot_scopes = scope_cache.hot_scopes(hot_budget).await;
     let cold_budget = scopes_per_cycle.saturating_sub(hot_scopes.len());
-    let start_index =
-        starting_position.map_or(0, |position| (position + 1) % schedule.scopes.len());
+    let start_index = starting_position.map_or(0, |position| (position + 1) % schedule.scopes.len());
     let mut scopes = Vec::with_capacity(cold_budget.min(schedule.scopes.len()));
     for offset in 0..schedule.scopes.len() {
         let scope = &schedule.scopes[(start_index + offset) % schedule.scopes.len()];
@@ -1154,17 +2203,13 @@ async fn run_registered_scopes_cycle(
     let fair_set = scopes.iter().cloned().collect::<BTreeSet<_>>();
     hot_scopes.retain(|scope| !fair_set.contains(scope));
 
+    let registered_scopes = schedule.scopes.len();
     let processed = hot_scopes.len().saturating_add(scopes.len());
+    metrics.scopes_processed.fetch_add(processed as u64, Ordering::Relaxed);
+    metrics.hot_scope_rechecks.fetch_add(hot_scopes.len() as u64, Ordering::Relaxed);
     metrics
-        .scopes_processed
-        .fetch_add(processed as u64, Ordering::Relaxed);
-    metrics
-        .hot_scope_rechecks
-        .fetch_add(hot_scopes.len() as u64, Ordering::Relaxed);
-    metrics.scopes_deferred.fetch_add(
-        schedule.scopes.len().saturating_sub(processed) as u64,
-        Ordering::Relaxed,
-    );
+        .scopes_deferred
+        .fetch_add(schedule.scopes.len().saturating_sub(processed) as u64, Ordering::Relaxed);
 
     for batch in hot_scopes.chunks(scope_concurrency) {
         failures.absorb(
@@ -1181,57 +2226,26 @@ async fn run_registered_scopes_cycle(
         );
     }
 
-    for batch in scopes.chunks(scope_concurrency) {
-        let batch_last_scope = batch.last().map(ToString::to_string).unwrap_or_default();
-        failures.absorb(
-            run_scope_batch(
-                batch,
-                retain_previous,
-                build_mode,
-                incremental_min_edges,
-                scope_cache,
-                metrics,
-                scope_concurrency,
-            )
-            .await,
-        );
-
-        match advance_scope_cursor(
-            &object_store,
-            &cursor_path,
-            cursor
-                .take()
-                .expect("a valid cursor must precede every fair-scan batch"),
-            &batch_last_scope,
-        )
-        .await
-        {
-            Ok(ScopeCursorAdvance::Advanced(next)) => {
-                ending_cursor.clone_from(&next.last_scope);
-                cursor = Some(next);
-                cursor_progressed = true;
-            }
-            Ok(ScopeCursorAdvance::LostRace) => {
-                tracing::info!(
-                    cursor = %cursor_path,
-                    last_scope = %batch_last_scope,
-                    "another indexer advanced the scope cursor"
-                );
-                // Do not overwrite the winner with a cursor based on stale
-                // progress. Rediscovery on the next cycle resumes from the
-                // winner's durable boundary.
-                break;
-            }
-            Err(error) => {
-                failures.push(IndexFailure::kernel(
-                    "scope_cursor_advance",
-                    format!("advance indexer scope cursor {cursor_path}"),
-                    &error,
-                ));
-                break;
-            }
-        }
-    }
+    let FairScopeRun {
+        failures: fair_failures,
+        cursor,
+        ending_cursor,
+        cursor_progressed,
+        visited_scopes: fair_scopes,
+    } = run_fair_scope_stream(
+        &scopes,
+        retain_previous,
+        build_mode,
+        incremental_min_edges,
+        scope_cache,
+        metrics,
+        scope_concurrency,
+        &object_store,
+        &cursor_path,
+        cursor,
+    )
+    .await;
+    failures.absorb(fair_failures);
 
     let full_sweep_completed = completed_scope_sweep(
         cursor_progressed,
@@ -1241,15 +2255,20 @@ async fn run_registered_scopes_cycle(
         starting_cursor_registered,
     );
     schedule.cursor = cursor;
-    failures.into_result().map(|()| {
-        if full_sweep_completed {
-            schedule.scopes.clear();
-            schedule.scope_names.clear();
-        }
-        RegisteredScopesCycle {
+    // A rotation that completed with failures is still complete: the next
+    // cycle starts a new one against a fresh registry listing.
+    if full_sweep_completed {
+        schedule.scopes.clear();
+        schedule.scope_names.clear();
+    }
+    RegisteredScopesCycleOutcome {
+        progress: RegisteredScopesCycle {
             full_sweep_completed,
-        }
-    })
+            fair_scopes,
+            registered_scopes,
+        },
+        failures,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1272,14 +2291,123 @@ async fn run_scope_batch(
                 incremental_min_edges,
                 scope_cache,
                 metrics,
+                IndexWorkKind::Sweep,
             )
         })
         .buffer_unordered(scope_concurrency);
     let mut runs = std::pin::pin!(runs);
-    while let Some(scope_failures) = runs.next().await {
-        failures.absorb(scope_failures);
+    while let Some(scope_outcome) = runs.next().await {
+        failures.absorb(scope_outcome.failures);
     }
     failures
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_fair_scope_stream(
+    scopes: &[GraphScope],
+    retain_previous: usize,
+    build_mode: IndexBuildMode,
+    incremental_min_edges: u64,
+    scope_cache: &IndexerScopeCache,
+    metrics: &IndexerMetrics,
+    scope_concurrency: usize,
+    object_store: &Arc<dyn slatedb::object_store::ObjectStore>,
+    cursor_path: &Path,
+    mut cursor: Option<ScopeCursor>,
+) -> FairScopeRun {
+    let mut failures = CycleFailures::default();
+    let mut ending_cursor = cursor.as_ref().and_then(|current| current.last_scope.clone());
+    let mut cursor_progressed = false;
+    let mut visited_scopes = 0;
+    if scopes.is_empty() {
+        return FairScopeRun {
+            failures,
+            cursor,
+            ending_cursor,
+            cursor_progressed,
+            visited_scopes,
+        };
+    }
+
+    // Most retained scopes only need one read-only reader refresh to prove that
+    // their previously covered storage sequence is still current. Keep that
+    // high-latency object-store probe wider than the build gate; dirty scopes
+    // still acquire `scope_permits` before discovery or GraphBLAS work.
+    let probe_concurrency = scope_probe_concurrency(scope_concurrency);
+    let runs = futures::stream::iter(scopes.iter().cloned().enumerate())
+        .map(|(index, scope)| async move {
+            (
+                index,
+                run_registered_scope(
+                    scope,
+                    retain_previous,
+                    build_mode,
+                    incremental_min_edges,
+                    scope_cache,
+                    metrics,
+                    IndexWorkKind::Sweep,
+                )
+                .await,
+            )
+        })
+        .buffer_unordered(probe_concurrency);
+    let mut runs = std::pin::pin!(runs);
+    let mut completed = vec![false; scopes.len()];
+    let mut contiguous_completed = 0usize;
+    let checkpoint_stride = scope_concurrency.max(MIN_SCOPE_CURSOR_CHECKPOINT_SCOPES);
+    let mut next_checkpoint = Some(checkpoint_stride.min(scopes.len()));
+
+    'results: while let Some((index, scope_outcome)) = runs.next().await {
+        failures.absorb(scope_outcome.failures);
+        completed[index] = true;
+        visited_scopes += 1;
+        while contiguous_completed < completed.len() && completed[contiguous_completed] {
+            contiguous_completed += 1;
+        }
+
+        while let Some(checkpoint) = next_checkpoint.filter(|checkpoint| contiguous_completed >= *checkpoint) {
+            let last_scope = scopes[checkpoint - 1].to_string();
+            match advance_scope_cursor(
+                object_store,
+                cursor_path,
+                cursor.take().expect("a valid cursor must precede every fair-scan checkpoint"),
+                &last_scope,
+            )
+            .await
+            {
+                Ok(ScopeCursorAdvance::Advanced(next)) => {
+                    ending_cursor.clone_from(&next.last_scope);
+                    cursor = Some(next);
+                    cursor_progressed = true;
+                    next_checkpoint = (checkpoint < scopes.len()).then(|| checkpoint.saturating_add(checkpoint_stride).min(scopes.len()));
+                }
+                Ok(ScopeCursorAdvance::LostRace) => {
+                    tracing::info!(
+                        cursor = %cursor_path,
+                        last_scope,
+                        "another indexer advanced the scope cursor"
+                    );
+                    break 'results;
+                }
+                Err(error) => {
+                    failures.push(IndexFailure::kernel(
+                        "scope_cursor_advance",
+                        format!("advance indexer scope cursor {cursor_path}"),
+                        &error,
+                    ));
+                    break 'results;
+                }
+            }
+        }
+    }
+
+    FairScopeRun {
+        failures,
+        cursor,
+        ending_cursor,
+        cursor_progressed,
+        visited_scopes,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1290,8 +2418,20 @@ async fn run_registered_scope(
     incremental_min_edges: u64,
     scope_cache: &IndexerScopeCache,
     metrics: &IndexerMetrics,
-) -> CycleFailures {
+    work: IndexWorkKind,
+) -> RegisteredScopeOutcome {
+    let _scope_timer = metrics.time_stage(work, IndexStage::ScopeTotal);
+    // A changed-scope hint can overlap the fair recovery sweep. Serialize the
+    // same scope first. The global build permit is acquired only after a fair
+    // sweep proves that the scope changed, so remote refresh latency does not
+    // occupy scarce GraphBLAS/build capacity.
+    let queue_timer = metrics.time_stage(work, IndexStage::ScopeQueue);
+    let run_gate = scope_cache.scope_run_gate(&scope).await;
+    let _run_guard = run_gate.lock().await;
+    drop(queue_timer);
     let mut failures = CycleFailures::default();
+    let mut covered_sequences = BTreeMap::new();
+    let mut refreshed_sequences = BTreeMap::new();
     {
         let scope_name = scope.to_string();
         let scope_span = tracing::info_span!(
@@ -1301,56 +2441,55 @@ async fn run_registered_scope(
             error.class = Empty,
         );
 
-        let has_data_span = tracing::info_span!(
-            parent: &scope_span,
-            "index.scope_has_data",
-            hydradb.scope = %scope_name,
-            has_data = Empty,
-            hydradb.outcome = Empty,
-            error.class = Empty,
-        );
-        match scope_has_data(
-            &scope_cache.data_path,
-            &scope,
-            &scope_cache.cells,
-            &scope_cache.object_store,
-        )
-        .instrument(has_data_span.clone())
-        .await
-        {
-            Ok(true) => {
-                has_data_span.record("has_data", true);
-                record_success(&has_data_span);
-            }
-            Ok(false) => {
-                // An empty namespace is the healthy steady state, not an
-                // absence of work to report.
-                has_data_span.record("has_data", false);
-                has_data_span.record(semconv::OUTCOME, Outcome::Skipped.as_str());
-                scope_span.record(semconv::OUTCOME, Outcome::Skipped.as_str());
-                if let Err(error) = scope_cache.invalidate_scope(&scope).await {
-                    let failure = IndexFailure::kernel(
-                        "cluster_close",
-                        format!("close empty scope {scope_name}"),
-                        &error,
-                    )
-                    .with_scope(&scope_name);
-                    record_failure(&scope_span, &failure);
-                    failures.push(failure);
+        let cached_cluster = scope_cache.resident_cluster_for_scope(&scope).await;
+        if cached_cluster.is_none() {
+            let has_data_span = tracing::info_span!(
+                parent: &scope_span,
+                "index.scope_has_data",
+                hydradb.scope = %scope_name,
+                has_data = Empty,
+                hydradb.outcome = Empty,
+                error.class = Empty,
+            );
+            let has_data_timer = metrics.time_stage(work, IndexStage::ScopeHasData);
+            let has_data_result = scope_has_data(&scope_cache.data_path, &scope, &scope_cache.cells, &scope_cache.object_store)
+                .instrument(has_data_span.clone())
+                .await;
+            drop(has_data_timer);
+            match has_data_result {
+                Ok(true) => {
+                    has_data_span.record("has_data", true);
+                    record_success(&has_data_span);
                 }
-                return failures;
-            }
-            Err(error) => {
-                let failure = IndexFailure::kernel(
-                    "scope_has_data",
-                    format!("scan scope {scope_name}"),
-                    &error,
-                )
-                .with_scope(&scope_name);
-                record_failure(&has_data_span, &failure);
-                scope_span.record(semconv::OUTCOME, Outcome::Failed.as_str());
-                failures.push(failure);
-                return failures;
+                Ok(false) => {
+                    // An empty namespace is the healthy steady state, not an
+                    // absence of work to report.
+                    has_data_span.record("has_data", false);
+                    has_data_span.record(semconv::OUTCOME, Outcome::Skipped.as_str());
+                    scope_span.record(semconv::OUTCOME, Outcome::Skipped.as_str());
+                    if let Err(error) = scope_cache.invalidate_scope(&scope).await {
+                        let failure = IndexFailure::kernel("cluster_close", format!("close empty scope {scope_name}"), &error)
+                            .with_scope(&scope_name);
+                        record_failure(&scope_span, &failure);
+                        failures.push(failure);
+                    }
+                    return RegisteredScopeOutcome {
+                        failures,
+                        empty: true,
+                        ..RegisteredScopeOutcome::default()
+                    };
+                }
+                Err(error) => {
+                    let failure =
+                        IndexFailure::kernel("scope_has_data", format!("scan scope {scope_name}"), &error).with_scope(&scope_name);
+                    record_failure(&has_data_span, &failure);
+                    scope_span.record(semconv::OUTCOME, Outcome::Failed.as_str());
+                    failures.push(failure);
+                    return RegisteredScopeOutcome {
+                        failures,
+                        ..RegisteredScopeOutcome::default()
+                    };
+                }
             }
         }
 
@@ -1362,32 +2501,88 @@ async fn run_registered_scope(
             hydradb.outcome = Empty,
             error.class = Empty,
         );
-        let (cluster, cache_hit) = match scope_cache
-            .cluster_for_scope(&scope)
-            .instrument(open_span.clone())
-            .await
-        {
+        let open_timer = metrics.time_stage(work, IndexStage::ClusterOpen);
+        let cluster_result = if let Some(cluster) = cached_cluster {
+            Ok((cluster, ScopeCacheDisposition::Hit))
+        } else {
+            scope_cache.cluster_for_scope(&scope).instrument(open_span.clone()).await
+        };
+        drop(open_timer);
+        let (cluster, cache_disposition) = match cluster_result {
             Ok(cluster) => {
                 record_success(&open_span);
                 cluster
             }
             Err(error) => {
                 metrics.open_failures.fetch_add(1, Ordering::Relaxed);
-                let failure = IndexFailure::kernel(
-                    "cluster_open",
-                    format!("open scope {scope_name}"),
-                    &error,
-                )
-                .with_scope(&scope_name);
+                let failure = IndexFailure::kernel("cluster_open", format!("open scope {scope_name}"), &error).with_scope(&scope_name);
                 record_failure(&open_span, &failure);
                 scope_span.record(semconv::OUTCOME, Outcome::Failed.as_str());
                 failures.push(failure);
-                return failures;
+                return RegisteredScopeOutcome {
+                    failures,
+                    ..RegisteredScopeOutcome::default()
+                };
             }
         };
 
         let mut scope_failed = false;
+        let mut failed_only_over_edge_cap = false;
         let mut scope_built = false;
+        let known_covered_sequences = scope_cache.covered_sequences_for_scope(&scope, &cluster).await;
+
+        if work == IndexWorkKind::Sweep && known_covered_sequences.len() == scope_cache.cells.len() {
+            match refresh_covered_scope(&cluster, &scope_name, &scope_cache.cells, metrics, work)
+                .instrument(scope_span.clone())
+                .await
+            {
+                Ok(sequences)
+                    if sequences
+                        .iter()
+                        .all(|(cell_id, sequence)| known_covered_sequences.get(cell_id) == Some(sequence)) =>
+                {
+                    covered_sequences = sequences;
+                    // Before `finish_scope`, which closes a bypassed cluster; the
+                    // due check reads the header through this cluster.
+                    scope_cache
+                        .queue_due_statistics(&scope, &cluster, &scope_name, &covered_sequences, metrics)
+                        .instrument(scope_span.clone())
+                        .await;
+                    scope_cache.finish_scope(&scope, &cluster, cache_disposition, false).await;
+                    scope_cache.update_covered_sequences(&scope, &cluster, &covered_sequences).await;
+                    scope_span.record(semconv::OUTCOME, Outcome::Skipped.as_str());
+                    return RegisteredScopeOutcome {
+                        failures,
+                        covered_sequences,
+                        empty: false,
+                    };
+                }
+                Ok(sequences) => refreshed_sequences = sequences,
+                Err(inner) => {
+                    failures.absorb(inner);
+                    if let Err(error) = scope_cache.finish_failed_scope(&scope, &cluster, cache_disposition).await {
+                        failures.push(
+                            IndexFailure::kernel("cluster_close", format!("close failed scope {scope_name}"), &error)
+                                .with_scope(&scope_name),
+                        );
+                    }
+                    scope_span.record(semconv::OUTCOME, Outcome::Failed.as_str());
+                    return RegisteredScopeOutcome {
+                        failures,
+                        covered_sequences,
+                        empty: false,
+                    };
+                }
+            }
+        }
+
+        let build_queue_timer = metrics.time_stage(work, IndexStage::ScopeQueue);
+        let _permit = scope_cache
+            .scope_permits
+            .acquire()
+            .await
+            .expect("the indexer scope semaphore remains open for the runtime");
+        drop(build_queue_timer);
         // Instrumenting the call rather than parenting a span by hand is what
         // makes every `index.cell` below a child of this scope.
         match run_index_cycle(
@@ -1397,26 +2592,35 @@ async fn run_registered_scope(
             retain_previous,
             build_mode,
             incremental_min_edges,
+            &known_covered_sequences,
+            &refreshed_sequences,
+            &scope_cache.edge_cap_retries,
             metrics,
+            work,
         )
         .instrument(scope_span.clone())
         .await
         {
-            Ok(built) => scope_built = built,
+            Ok(cycle) => {
+                scope_built = cycle.built;
+                covered_sequences = cycle.covered_sequences;
+            }
             Err(inner) => {
                 scope_failed = true;
+                failed_only_over_edge_cap = inner.all_over_edge_cap();
                 failures.absorb(inner);
             }
         }
 
-        if scope_failed {
-            if let Err(error) = scope_cache.invalidate(&scope, &cluster).await {
-                let failure = IndexFailure::kernel(
-                    "cluster_close",
-                    format!("close failed scope {scope_name}"),
-                    &error,
-                )
-                .with_scope(&scope_name);
+        if failed_only_over_edge_cap {
+            // The cluster read everything it was asked to; only the cap refused
+            // a build. Closing it would make every change pass that lists the
+            // scope reopen it while its refused types wait out their retries.
+            scope_cache.finish_scope(&scope, &cluster, cache_disposition, false).await;
+        } else if scope_failed {
+            if let Err(error) = scope_cache.finish_failed_scope(&scope, &cluster, cache_disposition).await {
+                let failure =
+                    IndexFailure::kernel("cluster_close", format!("close failed scope {scope_name}"), &error).with_scope(&scope_name);
                 record_failure(&scope_span, &failure);
                 failures.push(failure);
             }
@@ -1425,37 +2629,887 @@ async fn run_registered_scope(
         if scope_failed {
             scope_span.record(semconv::OUTCOME, Outcome::Failed.as_str());
         } else {
+            // Statistics are queued, never built here: the worker builds them
+            // without this scope permit, so a slow count cannot hold the sweep.
             scope_cache
-                .finish_scope(&scope, &cluster, cache_hit, scope_built)
+                .queue_due_statistics(&scope, &cluster, &scope_name, &covered_sequences, metrics)
+                .instrument(scope_span.clone())
                 .await;
+            scope_cache.finish_scope(&scope, &cluster, cache_disposition, scope_built).await;
+            scope_cache.update_covered_sequences(&scope, &cluster, &covered_sequences).await;
             record_success(&scope_span);
         }
     }
-    failures
+    RegisteredScopeOutcome {
+        failures,
+        covered_sequences,
+        empty: false,
+    }
+}
+
+async fn refresh_covered_scope(
+    cluster: &GraphCluster,
+    scope: &str,
+    cells: &[String],
+    metrics: &IndexerMetrics,
+    work: IndexWorkKind,
+) -> Result<BTreeMap<String, u64>, CycleFailures> {
+    let mut failures = CycleFailures::default();
+    let mut refreshed_sequences = BTreeMap::new();
+
+    for cell_id in cells {
+        let Some(shard) = cluster.shard(cell_id) else {
+            failures.push(
+                IndexFailure::config("missing_cell", format!("index scope {scope}: missing configured cell {cell_id}"))
+                    .with_scope(scope)
+                    .with_cell(cell_id),
+            );
+            continue;
+        };
+        let refresh_span = tracing::info_span!(
+            "index.refresh_sequence",
+            hydradb.scope = %scope,
+            hydradb.cell_id = %cell_id,
+            hydradb.base_sequence = Empty,
+            hydradb.outcome = Empty,
+            error.class = Empty,
+        );
+        let refresh_timer = metrics.time_stage(work, IndexStage::RefreshSequence);
+        let refresh_result = shard.refresh_storage_sequence(cell_id).instrument(refresh_span.clone()).await;
+        drop(refresh_timer);
+        match refresh_result {
+            Ok(sequence) => {
+                refresh_span.record(semconv::BASE_SEQUENCE, sequence);
+                record_success(&refresh_span);
+                refreshed_sequences.insert(cell_id.clone(), sequence);
+            }
+            Err(error) => {
+                let failure = IndexFailure::kernel("refresh_sequence", format!("index scope {scope}: refresh {cell_id}"), &error)
+                    .with_scope(scope)
+                    .with_cell(cell_id);
+                record_failure(&refresh_span, &failure);
+                failures.push(failure);
+            }
+        }
+    }
+
+    failures.into_result().map(|()| refreshed_sequences)
+}
+
+/// Whether a cell's planner statistics should be rebuilt. With none published
+/// they always are. Otherwise only once the store moved past the sequence they
+/// were counted at *and* the refresh interval has passed since they were built:
+/// the counts steer cost estimates, so a little staleness is cheaper than a
+/// full index scan on every write. `!=` rather than `>` so a dropped and
+/// recreated cell, whose sequence restarts, is rebuilt too.
+///
+/// A failed attempt waits out the same interval before the next, whatever the
+/// header says: a build that keeps failing would otherwise rescan the whole
+/// cell under the scope permit on every sweep, since nothing published (or
+/// an old header) always looks due.
+fn planner_statistics_due(memo: PlannerStatisticsMemo, current_sequence: u64, now_ms: u64, min_interval: Duration) -> bool {
+    let elapsed = |since_ms: u64| u128::from(now_ms.saturating_sub(since_ms)) >= min_interval.as_millis();
+    if memo.failed_at_ms.is_some_and(|failed_at_ms| !elapsed(failed_at_ms)) {
+        return false;
+    }
+    match memo.header {
+        None => true,
+        Some((sequence, built_at_ms)) => sequence != current_sequence && elapsed(built_at_ms),
+    }
+}
+
+/// The memo a due check commits after reading `read` from the store, given
+/// the entry it saw before the read (`before`) and the one there now
+/// (`current`).
+///
+/// A statistics build takes no run gate, so it can write the entry while a
+/// sweep's read is out. What it wrote is newer than the read and stands: a
+/// failure it recorded keeps backing the cell off, a success it recorded
+/// clears that, and a header it published is kept over an older one the read
+/// returned. A corrupt object another check saw meanwhile stays marked when
+/// this read found no readable object either: the marker is what lets the
+/// next build replace it, and an older read that missed the corruption must
+/// not clear it. With no entry now (a superseded build or an invalidation
+/// forgot it), the read is what is published and `before`'s failure still
+/// holds.
+fn merge_read_memo(
+    before: Option<PlannerStatisticsMemo>,
+    current: Option<PlannerStatisticsMemo>,
+    read: PlannerStatisticsMemo,
+) -> PlannerStatisticsMemo {
+    let Some(current) = current else {
+        return PlannerStatisticsMemo {
+            failed_at_ms: before.and_then(|memo| memo.failed_at_ms),
+            ..read
+        };
+    };
+    let published_meanwhile = before.map(|memo| memo.header) != Some(current.header)
+        && current
+            .header
+            .is_some_and(|(sequence, _)| read.header.is_none_or(|(read_sequence, _)| sequence >= read_sequence));
+    if published_meanwhile {
+        PlannerStatisticsMemo {
+            read_at_ms: read.read_at_ms.max(current.read_at_ms),
+            ..current
+        }
+    } else {
+        let corrupt_meanwhile = before != Some(current) && current.unreadable && current.header == read.header;
+        PlannerStatisticsMemo {
+            unreadable: read.unreadable || corrupt_meanwhile,
+            failed_at_ms: current.failed_at_ms,
+            ..read
+        }
+    }
+}
+
+/// A cell whose planner statistics are due, as its due check left it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DueCell {
+    cell_id: String,
+    /// The sequence the cell was refreshed to.
+    sequence: u64,
+    /// The published object did not decode: a build replaces it even at the
+    /// same snapshot. Carried here so the build acts on what its own check
+    /// saw, not on the shared memo another check may have rewritten since.
+    unreadable: bool,
+}
+
+/// The cells of `sequences` whose planner statistics are due. Empty when the
+/// flag is off. Reads a cell's
+/// published header, then answers from memory until the memo is older than
+/// the refresh interval or a hinted build asks; an unreadable header is
+/// treated as absent so a corrupt object gets replaced.
+async fn planner_statistics_due_cells(
+    scope_cache: &IndexerScopeCache,
+    scope: &GraphScope,
+    cluster: &GraphCluster,
+    scope_name: &str,
+    sequences: &BTreeMap<String, u64>,
+    metrics: &IndexerMetrics,
+    mode: DueMode,
+) -> Vec<DueCell> {
+    let policy = scope_cache.planner_statistics;
+    if !policy.enabled {
+        return Vec::new();
+    }
+    let mut due = Vec::new();
+    for (cell_id, &sequence) in sequences {
+        let key = (scope.clone(), cell_id.clone());
+        let now_ms = unix_time_ms();
+        let known = scope_cache.planner_statistics_headers().get(&key).copied();
+        let fresh = |memo: &PlannerStatisticsMemo| {
+            mode == DueMode::Refresh && u128::from(now_ms.saturating_sub(memo.read_at_ms)) < policy.min_interval.as_millis()
+        };
+        let memo = match known {
+            Some(memo) if fresh(&memo) => memo,
+            known => {
+                let Some(shard) = cluster.shard(cell_id) else {
+                    continue;
+                };
+                let span = planner_statistics_span(scope_name, cell_id, sequence);
+                let mut unreadable = false;
+                let header = match shard.read_planner_statistics(cell_id).instrument(span.clone()).await {
+                    Ok(statistics) => statistics.map(|statistics| (statistics.storage_sequence, statistics.built_at_ms)),
+                    Err(error @ GraphError::CorruptValue { .. }) => {
+                        unreadable = true;
+                        span.in_scope(|| {
+                            tracing::warn!(
+                                hydradb.scope = %scope_name,
+                                hydradb.cell_id = %cell_id,
+                                error = %error,
+                                "published planner statistics are unreadable; rebuilding them"
+                            );
+                        });
+                        None
+                    }
+                    Err(error) => {
+                        metrics.planner_statistics_failures.fetch_add(1, Ordering::Relaxed);
+                        let failure = IndexFailure::kernel(
+                            "planner_statistics",
+                            format!("index scope {scope_name}: read planner statistics of {cell_id}"),
+                            &error,
+                        )
+                        .with_scope(scope_name)
+                        .with_cell(cell_id);
+                        record_failure(&span, &failure);
+                        continue;
+                    }
+                };
+                let read = PlannerStatisticsMemo {
+                    header,
+                    read_at_ms: now_ms,
+                    unreadable,
+                    failed_at_ms: None,
+                };
+                // The read ran without the memo's lock, and a build may have
+                // written the entry meanwhile: commit against what is there
+                // now, under the lock, not against `known`.
+                let mut headers = scope_cache.planner_statistics_headers();
+                let memo = merge_read_memo(known, headers.get(&key).copied(), read);
+                headers.insert(key, memo);
+                memo
+            }
+        };
+        let wanted = mode == DueMode::Build || memo.header.is_some();
+        if wanted && planner_statistics_due(memo, sequence, now_ms, policy.min_interval) {
+            due.push(DueCell {
+                cell_id: cell_id.clone(),
+                sequence,
+                unreadable: memo.unreadable,
+            });
+        }
+    }
+    due
+}
+
+fn planner_statistics_span(scope_name: &str, cell_id: &str, sequence: u64) -> tracing::Span {
+    tracing::info_span!(
+        "index.planner_statistics",
+        hydradb.scope = %scope_name,
+        hydradb.cell_id = %cell_id,
+        hydradb.base_sequence = sequence,
+        reason = Empty,
+        labels = Empty,
+        vertex_properties = Empty,
+        truncated = Empty,
+        hydradb.outcome = Empty,
+        error.class = Empty,
+    )
+}
+
+/// Build and publish the planner statistics of `cell_id`, counted from the
+/// snapshot at `sequence`, under the claim `publisher` holds. With
+/// `replace_unreadable`, the object the due check found corrupt is replaced
+/// even by a build of the same snapshot; otherwise only a newer snapshot is
+/// published.
+///
+/// Best effort, like generation GC: a failure is logged and counted but never
+/// joins the cycle's failures, because the statistics only inform planning
+/// and readiness must not depend on them. Callers hold a scope permit.
+#[allow(clippy::too_many_arguments)]
+async fn refresh_planner_statistics(
+    scope_cache: &IndexerScopeCache,
+    scope: &GraphScope,
+    cluster: &GraphCluster,
+    scope_name: &str,
+    cell_id: &str,
+    sequence: u64,
+    replace_unreadable: bool,
+    publisher: &mut PlannerStatisticsPublisher,
+    metrics: &IndexerMetrics,
+    reason: BuildReason,
+    deadline: tokio::time::Instant,
+) -> BuildOutcome {
+    let policy = scope_cache.planner_statistics;
+    let Some(shard) = cluster.shard(cell_id) else {
+        return BuildOutcome::Declined;
+    };
+    let key = (scope.clone(), cell_id.to_string());
+    let span = planner_statistics_span(scope_name, cell_id, sequence);
+    span.record("reason", reason.as_str());
+    let timer = metrics.time_stage(IndexWorkKind::Statistics, IndexStage::PlannerStatistics);
+    let started = Instant::now();
+    // The build stops itself a little before the hard deadline, keeping
+    // what it counted, so the publish still fits inside it.
+    let limits = PlannerStatisticsBuildLimits {
+        deadline: Some(deadline.checked_sub(policy.build_timeout / 10).unwrap_or(deadline).into_std()),
+        ..policy.limits
+    };
+    let result = tokio::time::timeout_at(deadline, async {
+        let statistics = shard.build_planner_statistics_with(cell_id, &limits).await?;
+        // A partial build replaces only an object it covers: nothing, or an
+        // earlier partial build of the same reach, so a cell past its budget
+        // keeps getting fresh counts. It never replaces one that counted more.
+        let narrower = |published: &PlannerStatistics| !statistics.covers(published);
+        if statistics.truncated && !replace_unreadable && shard.read_planner_statistics(cell_id).await?.as_ref().is_some_and(narrower) {
+            return Err(GraphError::AdmissionRejected {
+                operation: "planner_statistics_build",
+                actual: policy.limits.max_entries.saturating_add(1),
+                limit: policy.limits.max_entries,
+            });
+        }
+        let publish = if replace_unreadable {
+            publisher.republish(&statistics).await?
+        } else {
+            publisher.publish(&statistics).await?
+        };
+        Ok::<_, GraphError>((statistics, publish))
+    })
+    .instrument(span.clone())
+    .await;
+    drop(timer);
+    let error = match result {
+        Ok(Ok((statistics, PlannerStatisticsPublish::Published))) => {
+            span.record("labels", statistics.labels.len());
+            span.record("vertex_properties", statistics.vertex_properties.len());
+            span.record("truncated", statistics.truncated);
+            if statistics.truncated {
+                metrics.planner_statistics_builds_too_large.fetch_add(1, Ordering::Relaxed);
+            }
+            record_success(&span);
+            metrics.planner_statistics_published.fetch_add(1, Ordering::Relaxed);
+            scope_cache.planner_statistics_headers().insert(
+                key,
+                PlannerStatisticsMemo {
+                    header: Some((statistics.storage_sequence, statistics.built_at_ms)),
+                    read_at_ms: unix_time_ms(),
+                    unreadable: false,
+                    failed_at_ms: None,
+                },
+            );
+            return BuildOutcome::Published;
+        }
+        // Another indexer won: it published a build at least this new while
+        // this one ran, or it took the claim over because this one outlived
+        // its lease. Nothing of this build is kept, and the header is
+        // forgotten so the next due check reads what is current.
+        Ok(Ok((_, outcome @ (PlannerStatisticsPublish::Superseded { .. } | PlannerStatisticsPublish::Fenced)))) => {
+            metrics.planner_statistics_superseded.fetch_add(1, Ordering::Relaxed);
+            scope_cache.planner_statistics_headers().remove(&key);
+            span.record(semconv::OUTCOME, Outcome::Skipped.as_str());
+            match outcome {
+                PlannerStatisticsPublish::Superseded { current_sequence } => tracing::info!(
+                    hydradb.scope = %scope_name,
+                    hydradb.cell_id = %cell_id,
+                    hydradb.base_sequence = sequence,
+                    current_sequence,
+                    "planner statistics build superseded by a newer publication"
+                ),
+                _ => tracing::warn!(
+                    hydradb.scope = %scope_name,
+                    hydradb.cell_id = %cell_id,
+                    hydradb.base_sequence = sequence,
+                    "planner statistics build outlived its claim and was fenced"
+                ),
+            }
+            return BuildOutcome::Superseded;
+        }
+        Ok(Err(error)) => {
+            if matches!(
+                &error,
+                GraphError::AdmissionRejected {
+                    operation: "planner_statistics_build",
+                    ..
+                }
+            ) {
+                metrics.planner_statistics_builds_too_large.fetch_add(1, Ordering::Relaxed);
+            }
+            error
+        }
+        Err(_elapsed) => {
+            metrics.planner_statistics_builds_timed_out.fetch_add(1, Ordering::Relaxed);
+            GraphError::AdmissionRejected {
+                operation: "planner_statistics_build_timeout",
+                actual: started.elapsed().as_millis() as u64,
+                limit: policy.build_timeout.as_millis() as u64,
+            }
+        }
+    };
+    // The old object, if any, stays; the memo backs off for the interval
+    // so a build that cannot finish is not retried on every wake.
+    metrics.planner_statistics_failures.fetch_add(1, Ordering::Relaxed);
+    scope_cache.planner_statistics_headers().entry(key).or_default().failed_at_ms = Some(unix_time_ms());
+    let failure = IndexFailure::kernel(
+        "planner_statistics",
+        format!("index scope {scope_name}: refresh planner statistics of {cell_id}"),
+        &error,
+    )
+    .with_scope(scope_name)
+    .with_cell(cell_id);
+    record_failure(&span, &failure);
+    BuildOutcome::Failed
+}
+
+/// Why a (scope, cell) is queued for a statistics build.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BuildReason {
+    /// A node asked: no object exists and queries keep planning without one.
+    Hinted,
+    /// An object exists, the scope changed, and the refresh interval passed.
+    Refresh,
+}
+
+impl BuildReason {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hinted => "hinted",
+            Self::Refresh => "refresh",
+        }
+    }
+}
+
+/// One queued build. A hint's marker is cleared once the build is done with,
+/// successfully or not, so a stale request does not re-queue forever; the
+/// node asks again if it still has no statistics.
+#[derive(Clone, Debug)]
+struct QueuedBuild {
+    reason: BuildReason,
+    request: Option<PlannerStatisticsRequest>,
+}
+
+/// The statistics worker's queue: deduped by (scope, cell), hinted builds
+/// ahead of refreshes, oldest first within a reason. A sweep never waits on
+/// it: the sweep and the change path only enqueue.
+#[derive(Default)]
+struct PlannerStatisticsQueue {
+    pending: BTreeMap<(GraphScope, String), QueuedBuild>,
+    /// Arrival order, so a scope asked for first is built first.
+    order: std::collections::VecDeque<(GraphScope, String)>,
+    /// Builds a worker task holds right now, so a re-enqueue while one runs
+    /// waits for it rather than racing it.
+    running: BTreeSet<(GraphScope, String)>,
+}
+
+impl PlannerStatisticsQueue {
+    /// Returns true when the key was not already pending.
+    fn push(&mut self, scope: GraphScope, cell_id: String, build: QueuedBuild) -> bool {
+        let key = (scope, cell_id);
+        match self.pending.get_mut(&key) {
+            Some(existing) => {
+                // A hint outranks a refresh; keep the marker either way.
+                if build.reason == BuildReason::Hinted {
+                    existing.reason = BuildReason::Hinted;
+                }
+                if existing.request.is_none() {
+                    existing.request = build.request;
+                }
+                false
+            }
+            None => {
+                self.order.push_back(key.clone());
+                self.pending.insert(key, build);
+                true
+            }
+        }
+    }
+
+    /// The next build to run, or `None`. `held` names keys that must stay
+    /// pending for now: a key whose last attempt could not start waits out
+    /// its retry delay here too, however it was queued.
+    fn pop(&mut self, held: impl Fn(&(GraphScope, String)) -> bool) -> Option<((GraphScope, String), QueuedBuild)> {
+        // Hinted first: scan the arrival order for the first hinted key that
+        // is not running, else the first key of any reason not running.
+        for wanted in [Some(BuildReason::Hinted), None] {
+            let position = self.order.iter().position(|key| {
+                !self.running.contains(key)
+                    && !held(key)
+                    && self
+                        .pending
+                        .get(key)
+                        .is_some_and(|build| wanted.is_none_or(|reason| build.reason == reason))
+            });
+            if let Some(position) = position {
+                let key = self.order.remove(position).expect("position came from the queue");
+                let build = self.pending.remove(&key).expect("every ordered key is pending");
+                self.running.insert(key.clone());
+                return Some((key, build));
+            }
+        }
+        None
+    }
+
+    fn finish(&mut self, key: &(GraphScope, String)) {
+        self.running.remove(key);
+    }
+
+    fn depth(&self) -> usize {
+        self.pending.len()
+    }
+}
+
+/// Builds planner statistics off the sweep.
+///
+/// The sweep and the change path hand it (scope, cell)s whose object is
+/// due, nodes hand it scopes they want one for, and it builds them under
+/// its own concurrency and per-build caps. Holding none of the sweep's scope
+/// permits and none of its run gates, it can never stall a cycle; reading
+/// through a reader of its own, it never races the sweep for the cached one.
+struct PlannerStatisticsWorker {
+    queue: Mutex<PlannerStatisticsQueue>,
+    wake: Arc<Notify>,
+    scope_cache: Arc<IndexerScopeCache>,
+    scope_directory: ObjectStoreGraphScopeDirectory,
+    metrics: Arc<IndexerMetrics>,
+    policy: PlannerStatisticsPolicy,
+    /// Keys whose last build ended before it could start, and when each may
+    /// be listed again. The request marker stays; only its pickup waits.
+    transient_backoff: Mutex<BTreeMap<(GraphScope, String), Instant>>,
+    /// This process, as the holder of build claims: the pod name when there
+    /// is one, made unique per start.
+    owner: String,
+}
+
+impl PlannerStatisticsWorker {
+    fn new(
+        scope_cache: Arc<IndexerScopeCache>,
+        scope_directory: ObjectStoreGraphScopeDirectory,
+        metrics: Arc<IndexerMetrics>,
+        policy: PlannerStatisticsPolicy,
+        wake: Arc<Notify>,
+    ) -> Self {
+        Self {
+            queue: Mutex::new(PlannerStatisticsQueue::default()),
+            wake,
+            scope_cache,
+            scope_directory,
+            metrics,
+            policy,
+            transient_backoff: Mutex::new(BTreeMap::new()),
+            owner: format!(
+                "{}-{}",
+                std::env::var("POD_NAME").unwrap_or_else(|_| "indexer".to_string()),
+                ulid::Ulid::new()
+            ),
+        }
+    }
+
+    fn lock_queue(&self) -> std::sync::MutexGuard<'_, PlannerStatisticsQueue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Hold `key` back from listings and from the queue until `now` plus the
+    /// retry delay.
+    fn record_transient(&self, key: (GraphScope, String), now: Instant) {
+        self.transient_backoff
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, now + PLANNER_STATISTICS_TRANSIENT_RETRY_DELAY);
+    }
+
+    /// Whether `key` is still held back at `now`; expired entries are dropped.
+    fn in_transient_backoff(&self, key: &(GraphScope, String), now: Instant) -> bool {
+        let mut backoff = self.transient_backoff.lock().unwrap_or_else(PoisonError::into_inner);
+        backoff.retain(|_, until| *until > now);
+        backoff.contains_key(key)
+    }
+
+    /// The next build that is not held back at `now`.
+    fn pop_ready(&self, now: Instant) -> Option<((GraphScope, String), QueuedBuild)> {
+        self.lock_queue().pop(|key| self.in_transient_backoff(key, now))
+    }
+
+    /// Queue a build. Nothing happens with the flag off.
+    fn enqueue(&self, scope: GraphScope, cell_id: String, reason: BuildReason, request: Option<PlannerStatisticsRequest>) {
+        if !self.policy.enabled {
+            return;
+        }
+        let depth = {
+            let mut queue = self.lock_queue();
+            queue.push(scope, cell_id, QueuedBuild { reason, request });
+            queue.depth()
+        };
+        self.metrics.planner_statistics_queue_depth.store(depth as u64, Ordering::Release);
+        self.wake.notify_one();
+    }
+
+    /// Read the request markers nodes wrote and queue each one. Markers are
+    /// cleared when their build finishes, so a listing repeats a pending
+    /// request harmlessly: the queue dedupes it. With the flag off nothing
+    /// is listed: the markers are left for an indexer that builds, so a
+    /// mixed rollout cannot have a disabled one consume them.
+    async fn ingest_requests(&self) -> Result<(), GraphError> {
+        if !self.policy.enabled {
+            return Ok(());
+        }
+        let requests = self.scope_directory.list_planner_statistics_requests().await?;
+        let now = Instant::now();
+        for request in requests {
+            if self.in_transient_backoff(&(request.scope.clone(), request.cell_id.clone()), now) {
+                continue;
+            }
+            let fresh = {
+                let mut queue = self.lock_queue();
+                queue.push(
+                    request.scope.clone(),
+                    request.cell_id.clone(),
+                    QueuedBuild {
+                        reason: BuildReason::Hinted,
+                        request: Some(request.clone()),
+                    },
+                )
+            };
+            if fresh {
+                self.metrics.planner_statistics_hints_received.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let depth = self.lock_queue().depth();
+        self.metrics.planner_statistics_queue_depth.store(depth as u64, Ordering::Release);
+        Ok(())
+    }
+
+    /// Build one queued (scope, cell): open the scope's reader, check the
+    /// object is still due against the sequence now durable, build under
+    /// the caps, publish, and clear the request marker.
+    async fn build(self: &Arc<Self>, key: (GraphScope, String), queued: QueuedBuild) {
+        let (scope, cell_id) = key.clone();
+        let scope_name = scope.to_string();
+        let outcome = self.build_inner(&scope, &cell_id, &scope_name, queued.reason).await;
+        if matches!(outcome, BuildOutcome::Transient | BuildOutcome::Claimed) {
+            self.record_transient(key.clone(), Instant::now());
+        }
+        if let Some(request) = &queued.request {
+            // Served, declined or failed with backoff: the node asks again
+            // if it still needs one. Only a transient error keeps the marker,
+            // and its pickup waits out the retry delay. Another indexer's
+            // claim keeps it too: the holder clears it.
+            if !matches!(outcome, BuildOutcome::Transient | BuildOutcome::Claimed) {
+                if let Err(error) = self
+                    .scope_directory
+                    .clear_planner_statistics_requests(std::slice::from_ref(request))
+                    .await
+                {
+                    tracing::warn!(
+                        hydradb.scope = %scope_name,
+                        hydradb.cell_id = %cell_id,
+                        error = %error,
+                        "could not clear a served planner statistics request"
+                    );
+                }
+            }
+        }
+        let depth = {
+            let mut queue = self.lock_queue();
+            queue.finish(&key);
+            queue.depth()
+        };
+        self.metrics.planner_statistics_queue_depth.store(depth as u64, Ordering::Release);
+    }
+
+    /// One deadline covers the whole attempt: opening the cell, claiming
+    /// it, refreshing its reader, the due check, counting and publishing.
+    ///
+    /// The build reads through a reader of its own, opened here and closed
+    /// after, and takes no run gate: the sweep can refresh, rebuild or close
+    /// the scope's cached reader meanwhile and never waits on a count. The
+    /// count reads one pinned snapshot, and the claim and publish go to the
+    /// object store, so nothing else is shared.
+    ///
+    /// One indexer builds a cell at a time: the cell is claimed for a lease
+    /// before the due check, the others skip it and leave its request for
+    /// the holder, and the claim is released after. A lease bounds a crashed
+    /// holder; the publish covers what a lease cannot, two builds that both
+    /// ran, by refusing a snapshot at or below the published one.
+    async fn build_inner(&self, scope: &GraphScope, cell_id: &str, scope_name: &str, reason: BuildReason) -> BuildOutcome {
+        let scope_cache = &self.scope_cache;
+        let metrics = &self.metrics;
+        let deadline = tokio::time::Instant::now() + self.policy.build_timeout;
+        let _scope_timer = metrics.time_stage(IndexWorkKind::Statistics, IndexStage::ScopeTotal);
+        let open_timer = metrics.time_stage(IndexWorkKind::Statistics, IndexStage::ClusterOpen);
+        let opened = tokio::time::timeout_at(deadline, scope_cache.open_cell_reader(scope, cell_id)).await;
+        drop(open_timer);
+        let cluster = match opened {
+            Ok(Ok(Some(cluster))) => cluster,
+            Ok(Ok(None)) => return BuildOutcome::Declined,
+            Ok(Err(error)) => {
+                metrics.open_failures.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(hydradb.scope = %scope_name, error = %error, "planner statistics build could not open the scope");
+                return BuildOutcome::Transient;
+            }
+            Err(_elapsed) => {
+                metrics.planner_statistics_builds_timed_out.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(hydradb.scope = %scope_name, "planner statistics build timed out opening the scope");
+                return BuildOutcome::Transient;
+            }
+        };
+        let lease = self.policy.build_timeout.saturating_mul(2) + PLANNER_STATISTICS_CLAIM_SLACK;
+        let mut claim: Option<PlannerStatisticsPublisher> = None;
+        let attempt = tokio::time::timeout_at(deadline, async {
+            let Some(shard) = cluster.shard(cell_id) else {
+                return BuildOutcome::Declined;
+            };
+            let publisher = match shard.claim_planner_statistics_build(cell_id, &self.owner, lease).await {
+                Ok(Some(publisher)) => claim.insert(publisher),
+                Ok(None) => {
+                    metrics.planner_statistics_builds_claimed_elsewhere.fetch_add(1, Ordering::Relaxed);
+                    return BuildOutcome::Claimed;
+                }
+                Err(error) => {
+                    tracing::warn!(hydradb.scope = %scope_name, hydradb.cell_id = %cell_id, error = %error, "planner statistics build could not claim the cell");
+                    return BuildOutcome::Transient;
+                }
+            };
+            let sequence = match shard.refresh_storage_sequence(cell_id).await {
+                Ok(sequence) => sequence,
+                Err(error) => {
+                    tracing::warn!(hydradb.scope = %scope_name, hydradb.cell_id = %cell_id, error = %error, "planner statistics build could not refresh the cell");
+                    return BuildOutcome::Transient;
+                }
+            };
+            let due = planner_statistics_due_cells(
+                scope_cache,
+                scope,
+                &cluster,
+                scope_name,
+                &BTreeMap::from([(cell_id.to_string(), sequence)]),
+                metrics,
+                DueMode::Build,
+            )
+            .await;
+            let Some(due) = due.first() else {
+                return BuildOutcome::Declined;
+            };
+            refresh_planner_statistics(
+                scope_cache,
+                scope,
+                &cluster,
+                scope_name,
+                cell_id,
+                due.sequence,
+                due.unreadable,
+                publisher,
+                metrics,
+                reason,
+                deadline,
+            )
+            .await
+        })
+        .await;
+        let outcome = match attempt {
+            Ok(outcome) => outcome,
+            // The refresh or due check ran out the deadline before counting
+            // began: the same backoff as a build that did.
+            Err(_elapsed) => {
+                metrics.planner_statistics_builds_timed_out.fetch_add(1, Ordering::Relaxed);
+                metrics.planner_statistics_failures.fetch_add(1, Ordering::Relaxed);
+                scope_cache
+                    .planner_statistics_headers()
+                    .entry((scope.clone(), cell_id.to_string()))
+                    .or_default()
+                    .failed_at_ms = Some(unix_time_ms());
+                tracing::warn!(hydradb.scope = %scope_name, hydradb.cell_id = %cell_id, "planner statistics build timed out before counting");
+                BuildOutcome::Failed
+            }
+        };
+        // The release runs after the deadline, so it gets a bound of its
+        // own: a store that stops answering must not hold the build slot past
+        // it. A claim not given back expires with its lease.
+        if let Some(publisher) = claim.take() {
+            let bound = self.policy.build_timeout.min(PLANNER_STATISTICS_CLAIM_SLACK);
+            match tokio::time::timeout(bound, publisher.release()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(hydradb.scope = %scope_name, hydradb.cell_id = %cell_id, error = %error, "could not release a planner statistics build claim; it expires with its lease");
+                }
+                Err(_elapsed) => {
+                    tracing::warn!(hydradb.scope = %scope_name, hydradb.cell_id = %cell_id, bound_ms = bound.as_millis() as u64, "releasing a planner statistics build claim did not finish; it expires with its lease");
+                }
+            }
+        }
+        if let Err(error) = cluster.close().await {
+            scope_cache.record_close_failure(scope, "planner_statistics", &error);
+        }
+        outcome
+    }
+
+    /// Drain the queue with `concurrency` builds in flight, and ingest the
+    /// request markers whenever woken (a node's wake, a finished build or the
+    /// poll interval), but list them no more than once per `min_interval`:
+    /// every change wake also wakes this worker.
+    async fn run(self: Arc<Self>, mut stop_rx: watch::Receiver<bool>, poll_interval: Duration, min_interval: Duration) {
+        if !self.policy.enabled {
+            // Nothing to build and nothing to list: the markers stay for an
+            // indexer that has the flag on.
+            while stop_rx.changed().await.is_ok() {
+                if *stop_rx.borrow() {
+                    break;
+                }
+            }
+            return;
+        }
+        let concurrency = self.policy.concurrency.max(1);
+        let in_flight = Arc::new(Semaphore::new(concurrency));
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut ingest = WakePacer::new(min_interval);
+        loop {
+            if ingest.take_due(tokio::time::Instant::now()) {
+                if let Err(error) = self.ingest_requests().await {
+                    metrics_warn_ingest(&self.metrics, &error);
+                }
+            }
+            loop {
+                let Ok(permit) = Arc::clone(&in_flight).try_acquire_owned() else {
+                    break;
+                };
+                let Some((key, queued)) = self.pop_ready(Instant::now()) else {
+                    drop(permit);
+                    break;
+                };
+                let worker = Arc::clone(&self);
+                tasks.spawn(async move {
+                    worker.build(key, queued).await;
+                    drop(permit);
+                });
+            }
+            // What is waiting, not what is running: a started build left the queue.
+            let depth = self.lock_queue().depth();
+            self.metrics.planner_statistics_queue_depth.store(depth as u64, Ordering::Release);
+            let deferred = ingest.deferred_until();
+            tokio::select! {
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = self.wake.notified() => ingest.wake(),
+                _ = tasks.join_next(), if !tasks.is_empty() => ingest.wake(),
+                _ = tokio::time::sleep(poll_interval) => ingest.wake(),
+                _ = tokio::time::sleep_until(deferred.unwrap_or_else(tokio::time::Instant::now)), if deferred.is_some() => {}
+            }
+        }
+        while tasks.join_next().await.is_some() {}
+    }
+}
+
+fn metrics_warn_ingest(metrics: &IndexerMetrics, error: &GraphError) {
+    metrics.planner_statistics_failures.fetch_add(1, Ordering::Relaxed);
+    tracing::warn!(error = %error, "could not list planner statistics requests");
+}
+
+/// How a queued build ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BuildOutcome {
+    Published,
+    /// Nothing to do: not due, or the cell is not configured.
+    Declined,
+    /// Another indexer holds the cell's build claim; it clears the request.
+    Claimed,
+    /// Built, but another indexer's publication or claim won; its object
+    /// serves the request.
+    Superseded,
+    /// Over a cap, or the build or publish failed; the memo backs off.
+    Failed,
+    /// The scope could not be opened or refreshed: retried on the next wake.
+    Transient,
+}
+
+fn start_planner_statistics_worker(
+    worker: Arc<PlannerStatisticsWorker>,
+    poll_interval: Duration,
+    min_interval: Duration,
+) -> (watch::Sender<bool>, JoinHandle<()>) {
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let task = tokio::spawn(worker.run(stop_rx, poll_interval, min_interval));
+    (stop_tx, task)
+}
+
+/// Which absences make a cell due.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DueMode {
+    /// Only a published object that the cell has moved past: what the sweep
+    /// and the change path queue. A cell with no object waits for a hint.
+    Refresh,
+    /// Also a cell with no object: what a hint asks for.
+    Build,
+}
+
+fn scope_probe_concurrency(scope_concurrency: usize) -> usize {
+    scope_concurrency
+        .saturating_mul(SCOPE_PROBE_CONCURRENCY_MULTIPLIER)
+        .min(MAX_SCOPE_PROBE_CONCURRENCY)
 }
 
 fn scope_cursor_path(data_path: &str, root_scope: GraphScope) -> Path {
-    Path::from(format!(
-        "{data_path}/_graph_indexer/v1/{root_scope}/scope-cursor"
-    ))
-}
-
-#[cfg(test)]
-fn rotate_scopes_after(scopes: &mut [GraphScope], last_scope: Option<&str>) {
-    if scopes.is_empty() {
-        return;
-    }
-    let Some(last_scope) = last_scope else {
-        return;
-    };
-    let Some(position) = scopes
-        .iter()
-        .position(|scope| scope.to_string() == last_scope)
-    else {
-        return;
-    };
-    let next = position.saturating_add(1) % scopes.len();
-    scopes.rotate_left(next);
+    Path::from(format!("{data_path}/_graph_indexer/v1/{root_scope}/scope-cursor"))
 }
 
 fn completed_scope_sweep(
@@ -1486,10 +3540,7 @@ fn completed_scope_sweep(
         )
 }
 
-async fn load_scope_cursor(
-    object_store: &Arc<dyn slatedb::object_store::ObjectStore>,
-    path: &Path,
-) -> slatedb_graph_kernel::Result<ScopeCursor> {
+async fn load_scope_cursor(object_store: &Arc<dyn slatedb::object_store::ObjectStore>, path: &Path) -> hydradb::Result<ScopeCursor> {
     match object_store.get(path).await {
         Ok(result) => {
             let update_version = UpdateVersion {
@@ -1500,17 +3551,13 @@ async fn load_scope_cursor(
             if value.len() > MAX_SCOPE_CURSOR_BYTES {
                 return Err(GraphError::CorruptValue {
                     key: path.to_string(),
-                    reason: format!(
-                        "indexer scope cursor is {} bytes; maximum is {MAX_SCOPE_CURSOR_BYTES}",
-                        value.len()
-                    ),
+                    reason: format!("indexer scope cursor is {} bytes; maximum is {MAX_SCOPE_CURSOR_BYTES}", value.len()),
                 });
             }
-            let last_scope =
-                std::str::from_utf8(&value).map_err(|error| GraphError::CorruptValue {
-                    key: path.to_string(),
-                    reason: format!("indexer scope cursor is not UTF-8: {error}"),
-                })?;
+            let last_scope = std::str::from_utf8(&value).map_err(|error| GraphError::CorruptValue {
+                key: path.to_string(),
+                reason: format!("indexer scope cursor is not UTF-8: {error}"),
+            })?;
             Ok(ScopeCursor {
                 last_scope: Some(last_scope.to_string()),
                 update_version: Some(update_version),
@@ -1529,16 +3576,10 @@ async fn advance_scope_cursor(
     path: &Path,
     cursor: ScopeCursor,
     last_scope: &str,
-) -> slatedb_graph_kernel::Result<ScopeCursorAdvance> {
-    let mode = cursor
-        .update_version
-        .map_or(PutMode::Create, PutMode::Update);
+) -> hydradb::Result<ScopeCursorAdvance> {
+    let mode = cursor.update_version.map_or(PutMode::Create, PutMode::Update);
     match object_store
-        .put_opts(
-            path,
-            Bytes::copy_from_slice(last_scope.as_bytes()).into(),
-            mode.into(),
-        )
+        .put_opts(path, Bytes::copy_from_slice(last_scope.as_bytes()).into(), mode.into())
         .await
     {
         Ok(result) => Ok(ScopeCursorAdvance::Advanced(ScopeCursor {
@@ -1560,23 +3601,18 @@ async fn scope_has_data(
     scope: &GraphScope,
     cells: &[String],
     object_store: &Arc<dyn slatedb::object_store::ObjectStore>,
-) -> slatedb_graph_kernel::Result<bool> {
+) -> hydradb::Result<bool> {
     let scope_path = scope.scoped_store_path(data_path);
     for cell_id in cells {
         let prefix = Path::from(format!("{scope_path}/{cell_id}"));
-        if object_store
-            .list(Some(&prefix))
-            .next()
-            .await
-            .transpose()?
-            .is_some()
-        {
+        if object_store.list(Some(&prefix)).next().await.transpose()?.is_some() {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_index_cycle(
     cluster: &GraphCluster,
     scope: &str,
@@ -1584,10 +3620,15 @@ async fn run_index_cycle(
     retain_previous: usize,
     build_mode: IndexBuildMode,
     incremental_min_edges: u64,
+    known_covered_sequences: &BTreeMap<String, u64>,
+    refreshed_sequences: &BTreeMap<String, u64>,
+    edge_cap_retries: &EdgeCapRetries,
     metrics: &IndexerMetrics,
-) -> Result<bool, CycleFailures> {
+    work: IndexWorkKind,
+) -> Result<IndexCycleOutcome, CycleFailures> {
     let mut failures = CycleFailures::default();
     let mut built_any = false;
+    let mut covered_sequences = BTreeMap::new();
     for cell_id in cells {
         let cell_span = tracing::info_span!(
             "index.cell",
@@ -1599,48 +3640,54 @@ async fn run_index_cycle(
         );
 
         let Some(shard) = cluster.shard(cell_id) else {
-            let failure = IndexFailure::config(
-                "missing_cell",
-                format!("index scope {scope}: missing configured cell {cell_id}"),
-            )
-            .with_scope(scope)
-            .with_cell(cell_id);
+            let failure = IndexFailure::config("missing_cell", format!("index scope {scope}: missing configured cell {cell_id}"))
+                .with_scope(scope)
+                .with_cell(cell_id);
             record_failure(&cell_span, &failure);
             failures.push(failure);
             continue;
         };
 
-        let refresh_span = tracing::info_span!(
-            parent: &cell_span,
-            "index.refresh_sequence",
-            hydradb.scope = %scope,
-            hydradb.cell_id = %cell_id,
-            hydradb.base_sequence = Empty,
-            hydradb.outcome = Empty,
-            error.class = Empty,
-        );
-        match shard
-            .refresh_storage_sequence(cell_id)
-            .instrument(refresh_span.clone())
-            .await
+        let refreshed_sequence = if let Some(sequence) = refreshed_sequences.get(cell_id) {
+            *sequence
+        } else {
+            let refresh_span = tracing::info_span!(
+                parent: &cell_span,
+                "index.refresh_sequence",
+                hydradb.scope = %scope,
+                hydradb.cell_id = %cell_id,
+                hydradb.base_sequence = Empty,
+                hydradb.outcome = Empty,
+                error.class = Empty,
+            );
+            let refresh_timer = metrics.time_stage(work, IndexStage::RefreshSequence);
+            let refresh_result = shard.refresh_storage_sequence(cell_id).instrument(refresh_span.clone()).await;
+            drop(refresh_timer);
+            match refresh_result {
+                Ok(sequence) => {
+                    refresh_span.record(semconv::BASE_SEQUENCE, sequence);
+                    record_success(&refresh_span);
+                    sequence
+                }
+                Err(error) => {
+                    let failure = IndexFailure::kernel("refresh_sequence", format!("index scope {scope}: refresh {cell_id}"), &error)
+                        .with_scope(scope)
+                        .with_cell(cell_id);
+                    record_failure(&refresh_span, &failure);
+                    cell_span.record(semconv::OUTCOME, Outcome::Failed.as_str());
+                    failures.push(failure);
+                    continue;
+                }
+            }
+        };
+
+        if known_covered_sequences
+            .get(cell_id)
+            .is_some_and(|covered| *covered == refreshed_sequence)
         {
-            Ok(sequence) => {
-                refresh_span.record(semconv::BASE_SEQUENCE, sequence);
-                record_success(&refresh_span);
-            }
-            Err(error) => {
-                let failure = IndexFailure::kernel(
-                    "refresh_sequence",
-                    format!("index scope {scope}: refresh {cell_id}"),
-                    &error,
-                )
-                .with_scope(scope)
-                .with_cell(cell_id);
-                record_failure(&refresh_span, &failure);
-                cell_span.record(semconv::OUTCOME, Outcome::Failed.as_str());
-                failures.push(failure);
-                continue;
-            }
+            covered_sequences.insert(cell_id.clone(), refreshed_sequence);
+            cell_span.record(semconv::OUTCOME, Outcome::Skipped.as_str());
+            continue;
         }
 
         let discover_span = tracing::info_span!(
@@ -1652,11 +3699,10 @@ async fn run_index_cycle(
             hydradb.outcome = Empty,
             error.class = Empty,
         );
-        let dirty = match shard
-            .dirty_graph_index_edge_types(cell_id)
-            .instrument(discover_span.clone())
-            .await
-        {
+        let discover_timer = metrics.time_stage(work, IndexStage::DiscoverDirty);
+        let dirty_result = shard.dirty_graph_index_edge_types(cell_id).instrument(discover_span.clone()).await;
+        drop(discover_timer);
+        let dirty = match dirty_result {
             Ok(dirty) => {
                 discover_span.record("dirty_count", dirty.len());
                 record_success(&discover_span);
@@ -1694,6 +3740,27 @@ async fn run_index_cycle(
                 error.class = Empty,
             );
 
+            // Only the change lane defers: the sweep is the fair visit that
+            // retries every type on its own slow pace.
+            let retry_key = EdgeCapRetries::key(scope, cell_id, &edge_type);
+            if work == IndexWorkKind::Change {
+                let now = tokio::time::Instant::now();
+                if let Some(retry) = edge_cap_retries.deferred(&retry_key, dirty_sequence, now) {
+                    let failure = IndexFailure::deferred_over_edge_cap(
+                        format!("index scope {scope}: build index {cell_id}/{edge_type}"),
+                        &retry,
+                        now,
+                    )
+                    .with_scope(scope)
+                    .with_cell(cell_id)
+                    .with_edge_type(&edge_type);
+                    record_failure(&edge_span, &failure);
+                    cell_failed = true;
+                    failures.push(failure);
+                    continue;
+                }
+            }
+
             let read_span = tracing::info_span!(
                 parent: &edge_span,
                 "index.read_current",
@@ -1706,11 +3773,10 @@ async fn run_index_cycle(
                 hydradb.outcome = Empty,
                 error.class = Empty,
             );
-            let current = match shard
-                .current_graph_index(cell_id, &edge_type)
-                .instrument(read_span.clone())
-                .await
-            {
+            let read_timer = metrics.time_stage(work, IndexStage::ReadCurrent);
+            let current_result = shard.current_graph_index(cell_id, &edge_type).instrument(read_span.clone()).await;
+            drop(read_timer);
+            let current = match current_result {
                 Ok(current) => {
                     read_span.record("present", current.is_some());
                     if let Some(generation) = current.as_ref() {
@@ -1737,10 +3803,7 @@ async fn run_index_cycle(
                 }
             };
 
-            if let Some(generation) = current
-                .as_ref()
-                .filter(|generation| generation.base_sequence >= dirty_sequence)
-            {
+            if let Some(generation) = current.as_ref().filter(|generation| generation.base_sequence >= dirty_sequence) {
                 // The normal case, and until now completely invisible: an idle
                 // but healthy indexer and a stopped one produced identical
                 // output, which is nothing. An explicit `skipped` outcome is
@@ -1761,6 +3824,7 @@ async fn run_index_cycle(
                         "graph index generation already current"
                     );
                 });
+                edge_cap_retries.clear(&retry_key);
                 continue;
             }
 
@@ -1789,22 +3853,23 @@ async fn run_index_cycle(
                 && current
                     .as_ref()
                     .is_some_and(|generation| generation.edge_count >= incremental_min_edges);
-            let outcome: Result<(GraphIndexGeneration, GraphIndexBuildPath), GraphError> =
-                if attempt_incremental {
-                    shard
-                        .build_graph_index_auto(cell_id, &edge_type)
-                        .instrument(build_span.clone())
-                        .await
-                } else {
-                    shard
-                        .build_graph_index(cell_id, &edge_type)
-                        .instrument(build_span.clone())
-                        .await
-                        .map(|generated| {
-                            let edge_count = generated.edge_count;
-                            (generated, GraphIndexBuildPath::Full { edges: edge_count })
-                        })
-                };
+            let build_timer = metrics.time_stage(work, IndexStage::ArtifactBuild);
+            let outcome: Result<(GraphIndexGeneration, GraphIndexBuildPath), GraphError> = if attempt_incremental {
+                shard
+                    .build_graph_index_auto(cell_id, &edge_type)
+                    .instrument(build_span.clone())
+                    .await
+            } else {
+                shard
+                    .build_graph_index(cell_id, &edge_type)
+                    .instrument(build_span.clone())
+                    .await
+                    .map(|generated| {
+                        let edge_count = generated.edge_count;
+                        (generated, GraphIndexBuildPath::Full { edges: edge_count })
+                    })
+            };
+            drop(build_timer);
             let generation = match outcome {
                 Ok((generation, build_path)) => {
                     build_span.record(semconv::GENERATION, generation.generation.as_str());
@@ -1820,19 +3885,19 @@ async fn run_index_cycle(
                             }
                         }
                         GraphIndexBuildPath::Incremental { delta_edges } => {
-                            metrics.record_incremental_delta_edges(
-                                cell_id,
-                                &edge_type,
-                                delta_edges,
-                            );
+                            metrics.record_incremental_delta_edges(cell_id, &edge_type, delta_edges);
                         }
                         GraphIndexBuildPath::Current => {}
                     }
                     record_success(&build_span);
+                    edge_cap_retries.clear(&retry_key);
                     generation
                 }
                 Err(error) => {
                     metrics.record_generation_failure(cell_id, &edge_type);
+                    if let Some(limit) = over_edge_cap_limit(&error) {
+                        edge_cap_retries.refused(retry_key, dirty_sequence, limit, error.class(), tokio::time::Instant::now());
+                    }
                     let failure = IndexFailure::kernel(
                         "artifact_build",
                         format!("index scope {scope}: build index {cell_id}/{edge_type}"),
@@ -1860,14 +3925,8 @@ async fn run_index_cycle(
             // that ended up current, so a returned generation identical to the
             // one `index.read_current` saw means the pointer never moved and
             // some other writer's generation is ahead of ours.
-            let pointer_advanced = current
-                .as_ref()
-                .is_none_or(|previous| previous.generation != generation.generation);
-            let publish_outcome = if pointer_advanced {
-                Outcome::Success
-            } else {
-                Outcome::Skipped
-            };
+            let pointer_advanced = current.as_ref().is_none_or(|previous| previous.generation != generation.generation);
+            let publish_outcome = if pointer_advanced { Outcome::Success } else { Outcome::Skipped };
             let publish_span = tracing::info_span!(
                 parent: &edge_span,
                 "artifact.publish",
@@ -1914,11 +3973,13 @@ async fn run_index_cycle(
                 hydradb.outcome = Empty,
                 error.class = Empty,
             );
-            match shard
+            let gc_timer = metrics.time_stage(work, IndexStage::ArtifactGc);
+            let gc_result = shard
                 .gc_graph_index_generations(cell_id, &edge_type, retain_previous)
                 .instrument(gc_span.clone())
-                .await
-            {
+                .await;
+            drop(gc_timer);
+            match gc_result {
                 Ok(deleted) => {
                     gc_span.record("deleted", deleted);
                     gc_span.record(
@@ -1935,14 +3996,11 @@ async fn run_index_cycle(
                     // Unchanged in effect: cleanup that fails has never failed
                     // the cycle, because the generation it was tidying up after
                     // is already published and readable.
-                    let failure = IndexFailure::kernel(
-                        "artifact_gc",
-                        format!("index scope {scope}: cleanup {cell_id}/{edge_type}"),
-                        &error,
-                    )
-                    .with_scope(scope)
-                    .with_cell(cell_id)
-                    .with_edge_type(&edge_type);
+                    let failure =
+                        IndexFailure::kernel("artifact_gc", format!("index scope {scope}: cleanup {cell_id}/{edge_type}"), &error)
+                            .with_scope(scope)
+                            .with_cell(cell_id)
+                            .with_edge_type(&edge_type);
                     record_failure(&gc_span, &failure);
                 }
             }
@@ -1962,11 +4020,13 @@ async fn run_index_cycle(
                 hydradb.outcome = Empty,
                 error.class = Empty,
             );
-            match shard
+            let xlog_gc_timer = metrics.time_stage(work, IndexStage::XlogGc);
+            let xlog_gc_result = shard
                 .gc_topology_changelog(cell_id, &edge_type)
                 .instrument(xlog_gc_span.clone())
-                .await
-            {
+                .await;
+            drop(xlog_gc_timer);
+            match xlog_gc_result {
                 Ok(deleted) => {
                     xlog_gc_span.record("deleted", deleted);
                     xlog_gc_span.record(
@@ -1999,23 +4059,40 @@ async fn run_index_cycle(
             cell_span.record(semconv::OUTCOME, Outcome::Failed.as_str());
         } else if cell_built {
             built_any = true;
+            covered_sequences.insert(cell_id.clone(), refreshed_sequence);
             record_success(&cell_span);
         } else {
+            covered_sequences.insert(cell_id.clone(), refreshed_sequence);
             cell_span.record(semconv::OUTCOME, Outcome::Skipped.as_str());
         }
     }
 
-    failures.into_result().map(|()| built_any)
+    failures.into_result().map(|()| IndexCycleOutcome {
+        built: built_any,
+        covered_sequences,
+    })
 }
 
 impl IndexerAdminServer {
-    async fn bind(addr: SocketAddr, metrics: Arc<IndexerMetrics>) -> std::io::Result<Self> {
+    async fn bind(
+        addr: SocketAddr,
+        metrics: Arc<IndexerMetrics>,
+        change_wake: Arc<Notify>,
+        statistics_wake: Arc<Notify>,
+        wake_token: String,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(addr).await?;
         let router = Router::new()
             .route("/livez", get(|| async { StatusCode::OK }))
             .route("/readyz", get(indexer_readiness))
             .route("/metrics", get(indexer_metrics))
-            .with_state(metrics);
+            .route("/v1/changes:process", post(process_index_changes))
+            .with_state(IndexerAdminState {
+                metrics,
+                change_wake,
+                statistics_wake,
+                wake_token: Arc::from(wake_token),
+            });
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let task = tokio::spawn(async move {
             axum::serve(listener, router)
@@ -2038,23 +4115,47 @@ impl IndexerAdminServer {
     }
 }
 
-async fn indexer_readiness(State(metrics): State<Arc<IndexerMetrics>>) -> StatusCode {
-    if metrics.ready.load(Ordering::Acquire) {
+async fn indexer_readiness(State(state): State<IndexerAdminState>) -> StatusCode {
+    if state.metrics.ready.load(Ordering::Acquire) {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     }
 }
 
-async fn indexer_metrics(State(metrics): State<Arc<IndexerMetrics>>) -> Response {
+async fn indexer_metrics(State(state): State<IndexerAdminState>) -> Response {
     (
         [
             ("content-type", "text/plain; version=0.0.4; charset=utf-8"),
             ("cache-control", "no-store"),
         ],
-        render_metrics(&metrics),
+        render_metrics(&state.metrics),
     )
         .into_response()
+}
+
+async fn process_index_changes(State(state): State<IndexerAdminState>, headers: HeaderMap) -> StatusCode {
+    if !valid_wake_bearer(&headers, &state.wake_token) {
+        state.metrics.change_push_rejections.fetch_add(1, Ordering::Relaxed);
+        return StatusCode::UNAUTHORIZED;
+    }
+    // `Notify` holds at most one permit, so a burst of wakes coalesces into
+    // one pending pass, and the change worker spaces passes by its minimum
+    // interval. Neither drops a wake.
+    state.metrics.change_push_wakes.fetch_add(1, Ordering::Relaxed);
+    state.change_wake.notify_one();
+    state.statistics_wake.notify_one();
+    StatusCode::ACCEPTED
+}
+
+fn valid_wake_bearer(headers: &HeaderMap, expected: &str) -> bool {
+    let Some(value) = headers.get(AUTHORIZATION).and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    let Some((scheme, supplied)) = value.split_once(' ') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("bearer") && !supplied.is_empty() && bool::from(supplied.as_bytes().ct_eq(expected.as_bytes()))
 }
 
 /// The `/metrics` body.
@@ -2065,7 +4166,11 @@ async fn indexer_metrics(State(metrics): State<Arc<IndexerMetrics>>) -> Response
 /// were scalars, so a diff of the output shows labels appearing and no series
 /// moving.
 fn render_metrics(metrics: &IndexerMetrics) -> String {
-    let mut output = format!(
+    // Same series, same labels, first in the body — see the graph-node side in
+    // `graph_node/admin.rs`. A build-info gauge only pays for itself if every
+    // service in the fleet reports it identically.
+    let mut output = hydradb_telemetry::build_info::prometheus_gauge();
+    output.push_str(&format!(
         concat!(
             "# TYPE graph_indexer_ready gauge\n",
             "graph_indexer_ready {}\n",
@@ -2093,10 +4198,54 @@ fn render_metrics(metrics: &IndexerMetrics) -> String {
             "graph_indexer_scope_cache_misses {}\n",
             "# TYPE graph_indexer_scope_cache_evictions counter\n",
             "graph_indexer_scope_cache_evictions {}\n",
+            "# TYPE graph_indexer_scope_cache_admission_bypasses counter\n",
+            "graph_indexer_scope_cache_admission_bypasses {}\n",
+            "# TYPE graph_indexer_scope_cache_promotions counter\n",
+            "graph_indexer_scope_cache_promotions {}\n",
+            "# TYPE graph_indexer_scope_cache_idle_demotions counter\n",
+            "graph_indexer_scope_cache_idle_demotions {}\n",
             "# TYPE graph_indexer_scope_cache_close_failures counter\n",
             "graph_indexer_scope_cache_close_failures {}\n",
             "# TYPE graph_indexer_scope_cache_entries gauge\n",
             "graph_indexer_scope_cache_entries {}\n",
+            "# TYPE graph_indexer_scope_cache_capacity gauge\n",
+            "graph_indexer_scope_cache_capacity {}\n",
+            "# TYPE graph_indexer_registered_scopes gauge\n",
+            "graph_indexer_registered_scopes {}\n",
+            "# TYPE graph_indexer_change_notifications_observed counter\n",
+            "graph_indexer_change_notifications_observed {}\n",
+            "# TYPE graph_indexer_change_notifications_cleared counter\n",
+            "graph_indexer_change_notifications_cleared {}\n",
+            "# TYPE graph_indexer_changed_scopes_processed counter\n",
+            "graph_indexer_changed_scopes_processed {}\n",
+            "# TYPE graph_indexer_change_notification_failures counter\n",
+            "graph_indexer_change_notification_failures {}\n",
+            "# TYPE graph_indexer_change_push_wakes counter\n",
+            "graph_indexer_change_push_wakes {}\n",
+            "# TYPE graph_indexer_change_push_rejections counter\n",
+            "graph_indexer_change_push_rejections {}\n",
+            "# TYPE graph_indexer_pending_change_notifications gauge\n",
+            "graph_indexer_pending_change_notifications {}\n",
+            "# TYPE graph_indexer_last_change_success_ms gauge\n",
+            "graph_indexer_last_change_success_ms {}\n",
+            "# TYPE graph_indexer_last_change_lag_ms gauge\n",
+            "graph_indexer_last_change_lag_ms {}\n",
+            "# TYPE graph_indexer_planner_statistics_published counter\n",
+            "graph_indexer_planner_statistics_published {}\n",
+            "# TYPE graph_indexer_planner_statistics_failures counter\n",
+            "graph_indexer_planner_statistics_failures {}\n",
+            "# TYPE graph_indexer_planner_statistics_hints_received counter\n",
+            "graph_indexer_planner_statistics_hints_received {}\n",
+            "# TYPE graph_indexer_planner_statistics_queue_depth gauge\n",
+            "graph_indexer_planner_statistics_queue_depth {}\n",
+            "# TYPE graph_indexer_planner_statistics_builds_timed_out counter\n",
+            "graph_indexer_planner_statistics_builds_timed_out {}\n",
+            "# TYPE graph_indexer_planner_statistics_builds_too_large counter\n",
+            "graph_indexer_planner_statistics_builds_too_large {}\n",
+            "# TYPE graph_indexer_planner_statistics_superseded counter\n",
+            "graph_indexer_planner_statistics_superseded {}\n",
+            "# TYPE graph_indexer_planner_statistics_builds_claimed_elsewhere counter\n",
+            "graph_indexer_planner_statistics_builds_claimed_elsewhere {}\n",
         ),
         u8::from(metrics.ready.load(Ordering::Acquire)),
         metrics.cycles.load(Ordering::Relaxed),
@@ -2111,10 +4260,33 @@ fn render_metrics(metrics: &IndexerMetrics) -> String {
         metrics.scope_cache_hits.load(Ordering::Relaxed),
         metrics.scope_cache_misses.load(Ordering::Relaxed),
         metrics.scope_cache_evictions.load(Ordering::Relaxed),
+        metrics.scope_cache_admission_bypasses.load(Ordering::Relaxed),
+        metrics.scope_cache_promotions.load(Ordering::Relaxed),
+        metrics.scope_cache_idle_demotions.load(Ordering::Relaxed),
         metrics.scope_cache_close_failures.load(Ordering::Relaxed),
         metrics.scope_cache_entries.load(Ordering::Acquire),
-    );
+        metrics.scope_cache_capacity.load(Ordering::Acquire),
+        metrics.registered_scopes.load(Ordering::Acquire),
+        metrics.change_notifications_observed.load(Ordering::Relaxed),
+        metrics.change_notifications_cleared.load(Ordering::Relaxed),
+        metrics.changed_scopes_processed.load(Ordering::Relaxed),
+        metrics.change_notification_failures.load(Ordering::Relaxed),
+        metrics.change_push_wakes.load(Ordering::Relaxed),
+        metrics.change_push_rejections.load(Ordering::Relaxed),
+        metrics.pending_change_notifications.load(Ordering::Acquire),
+        metrics.last_change_success_ms.load(Ordering::Relaxed),
+        metrics.last_change_lag_ms.load(Ordering::Relaxed),
+        metrics.planner_statistics_published.load(Ordering::Relaxed),
+        metrics.planner_statistics_failures.load(Ordering::Relaxed),
+        metrics.planner_statistics_hints_received.load(Ordering::Relaxed),
+        metrics.planner_statistics_queue_depth.load(Ordering::Acquire),
+        metrics.planner_statistics_builds_timed_out.load(Ordering::Relaxed),
+        metrics.planner_statistics_builds_too_large.load(Ordering::Relaxed),
+        metrics.planner_statistics_superseded.load(Ordering::Relaxed),
+        metrics.planner_statistics_builds_claimed_elsewhere.load(Ordering::Relaxed),
+    ));
     append_dimensioned(&mut output, &metrics.dimensioned_snapshot());
+    append_stage_timings(&mut output, &metrics.stage_timings_snapshot());
     output.push_str(&format!(
         concat!(
             "# TYPE graph_indexer_last_success_ms gauge\n",
@@ -2128,16 +4300,37 @@ fn render_metrics(metrics: &IndexerMetrics) -> String {
     output
 }
 
+fn append_stage_timings(output: &mut String, timings: &BTreeMap<(IndexWorkKind, IndexStage), StageTiming>) {
+    output.push_str("# TYPE graph_indexer_stage_duration_seconds summary\n");
+    for ((work, stage), timing) in timings {
+        let labels = format!("work=\"{}\",stage=\"{}\"", work.as_str(), stage.as_str());
+        output.push_str(&format!(
+            "graph_indexer_stage_duration_seconds_sum{{{labels}}} {:.6}\n",
+            timing.elapsed_micros as f64 / 1_000_000.0
+        ));
+        output.push_str(&format!(
+            "graph_indexer_stage_duration_seconds_count{{{labels}}} {}\n",
+            timing.count
+        ));
+    }
+    output.push_str("# TYPE graph_indexer_stage_duration_seconds_max gauge\n");
+    for ((work, stage), timing) in timings {
+        output.push_str(&format!(
+            "graph_indexer_stage_duration_seconds_max{{work=\"{}\",stage=\"{}\"}} {:.6}\n",
+            work.as_str(),
+            stage.as_str(),
+            timing.max_micros as f64 / 1_000_000.0
+        ));
+    }
+}
+
 /// The three `{cell_id, edge_type}` families, plus the gauge that says how much
 /// of the cardinality budget they are using.
 ///
 /// Family-major, and the `# TYPE` line comes from the same enumeration the
 /// samples do, so a family with no pairs yet still declares itself instead of
 /// vanishing from the scrape until the first generation is built.
-fn append_dimensioned(
-    output: &mut String,
-    counters: &BTreeMap<(String, String), DimensionedCounters>,
-) {
+fn append_dimensioned(output: &mut String, counters: &BTreeMap<(String, String), DimensionedCounters>) {
     let cell = CELL_ID_LABEL.0;
     let edge = EDGE_TYPE_LABEL.0;
     for (slot, (name, _)) in DimensionedCounters::default().series().iter().enumerate() {
@@ -2146,19 +4339,14 @@ fn append_dimensioned(
             let (_, count) = value.series()[slot];
             let cell_value = escape_label_value(cell_id);
             let edge_value = escape_label_value(edge_type);
-            output.push_str(&format!(
-                "{name}{{{cell}=\"{cell_value}\",{edge}=\"{edge_value}\"}} {count}\n"
-            ));
+            output.push_str(&format!("{name}{{{cell}=\"{cell_value}\",{edge}=\"{edge_value}\"}} {count}\n"));
         }
     }
     // Additive, and the reason the cap is safe to have: without it, a fleet
     // that has quietly saturated `MAX_DIMENSIONS` and is folding everything
     // into `__overflow__` looks exactly like one that has not.
     output.push_str(&format!(
-        concat!(
-            "# TYPE graph_indexer_dimensions gauge\n",
-            "graph_indexer_dimensions {}\n",
-        ),
+        concat!("# TYPE graph_indexer_dimensions gauge\n", "graph_indexer_dimensions {}\n",),
         counters.len(),
     ));
 }
@@ -2172,10 +4360,7 @@ fn append_dimensioned(
 /// being wrong — an unescaped `"` in a label value does not error, it produces
 /// an exposition the scraper rejects wholesale.
 fn escape_label_value(value: &str) -> Cow<'_, str> {
-    if !value
-        .bytes()
-        .any(|byte| matches!(byte, b'\\' | b'"' | b'\n'))
-    {
+    if !value.bytes().any(|byte| matches!(byte, b'\\' | b'"' | b'\n')) {
         return Cow::Borrowed(value);
     }
     let mut escaped = String::with_capacity(value.len() + 8);
@@ -2200,20 +4385,21 @@ fn unix_time_ms() -> u64 {
 }
 
 fn graph_scope() -> RuntimeResult<GraphScope> {
-    let namespace = NamespacePath::new(
-        env_value("GRAPH_NAMESPACE", "default")
-            .split('/')
-            .map(|segment| NamespaceId::new(segment.to_string()))
-            .collect::<slatedb_graph_kernel::Result<Vec<_>>>()?,
-    )?;
-    Ok(GraphScope::new(
-        namespace,
-        GraphId::new(env_value("GRAPH_ID", "default"))?,
-    ))
+    let namespace = NamespacePath::parse(&env_value("GRAPH_NAMESPACE", "default"))?;
+    Ok(GraphScope::new(namespace, GraphId::new(env_value("GRAPH_ID", "default"))?))
 }
 
 fn env_value(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_string())
+}
+
+fn read_indexer_wake_token() -> RuntimeResult<String> {
+    let path = env_value("GRAPH_AUTH_TOKEN_FILE", "/var/run/secrets/slatedb-graph/auth-token");
+    let token = std::fs::read_to_string(&path)?.trim().to_string();
+    if token.len() < 32 || token.eq_ignore_ascii_case("change-me") {
+        return Err(format!("GRAPH_AUTH_TOKEN_FILE {path} must contain at least 32 non-placeholder characters").into());
+    }
+    Ok(token)
 }
 
 /// How a cycle builds a dirty edge type's index, set by
@@ -2247,11 +4433,7 @@ impl IndexBuildMode {
         match value.trim().to_ascii_lowercase().as_str() {
             "full" => Ok(Self::Full),
             "incremental" => Ok(Self::Incremental),
-            other => Err(format!(
-                "{} must be `full` or `incremental`, got `{other}`",
-                Self::VAR
-            )
-            .into()),
+            other => Err(format!("{} must be `full` or `incremental`, got `{other}`", Self::VAR).into()),
         }
     }
 
@@ -2263,11 +4445,105 @@ impl IndexBuildMode {
     }
 }
 
+/// `GRAPH_PLANNER_STATISTICS` and `GRAPH_PLANNER_STATISTICS_REFRESH_INTERVAL_MS`.
+///
+/// Off by default, so deploying this binary publishes nothing new. On, each
+/// sweep builds a cell's planner statistics when none are published, or when
+/// its sequence moved and the interval has passed since the last build.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PlannerStatisticsPolicy {
+    enabled: bool,
+    min_interval: Duration,
+    /// Builds in flight at once on the statistics worker.
+    concurrency: usize,
+    /// A build past this is abandoned; the old object stays.
+    build_timeout: Duration,
+    limits: PlannerStatisticsBuildLimits,
+}
+
+impl Default for PlannerStatisticsPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_interval: Self::DEFAULT_INTERVAL,
+            concurrency: Self::DEFAULT_CONCURRENCY,
+            build_timeout: Self::DEFAULT_BUILD_TIMEOUT,
+            limits: PlannerStatisticsBuildLimits::default(),
+        }
+    }
+}
+
+impl PlannerStatisticsPolicy {
+    const VAR: &'static str = "GRAPH_PLANNER_STATISTICS";
+    const INTERVAL_VAR: &'static str = "GRAPH_PLANNER_STATISTICS_REFRESH_INTERVAL_MS";
+    const CONCURRENCY_VAR: &'static str = "GRAPH_PLANNER_STATISTICS_CONCURRENCY";
+    const TIMEOUT_VAR: &'static str = "GRAPH_PLANNER_STATISTICS_BUILD_TIMEOUT_MS";
+    const MAX_ENTRIES_VAR: &'static str = "GRAPH_PLANNER_STATISTICS_MAX_ENTRIES";
+    const EXACT_CAP_VAR: &'static str = "GRAPH_PLANNER_STATISTICS_EXACT_CAP";
+    const DEFAULT_INTERVAL: Duration = Duration::from_secs(30 * 60);
+    const DEFAULT_CONCURRENCY: usize = 2;
+    const DEFAULT_BUILD_TIMEOUT: Duration = Duration::from_secs(120);
+
+    fn from_env() -> RuntimeResult<Self> {
+        let defaults = PlannerStatisticsBuildLimits::default();
+        Self::parse(
+            &env_value(Self::VAR, "false"),
+            &env_value(Self::INTERVAL_VAR, &Self::DEFAULT_INTERVAL.as_millis().to_string()),
+        )?
+        .with_build_settings(
+            &env_value(Self::CONCURRENCY_VAR, &Self::DEFAULT_CONCURRENCY.to_string()),
+            &env_value(Self::TIMEOUT_VAR, &Self::DEFAULT_BUILD_TIMEOUT.as_millis().to_string()),
+            &env_value(Self::MAX_ENTRIES_VAR, &defaults.max_entries.to_string()),
+            &env_value(Self::EXACT_CAP_VAR, &defaults.exact_entries.to_string()),
+        )
+    }
+
+    fn with_build_settings(mut self, concurrency: &str, timeout_ms: &str, max_entries: &str, exact_cap: &str) -> RuntimeResult<Self> {
+        let positive = |name: &str, value: &str| -> RuntimeResult<u64> {
+            let parsed = value
+                .trim()
+                .parse::<u64>()
+                .map_err(|error| format!("{name} must be a whole number: {error}"))?;
+            if parsed == 0 {
+                return Err(format!("{name} must be greater than zero").into());
+            }
+            Ok(parsed)
+        };
+        let concurrency = positive(Self::CONCURRENCY_VAR, concurrency)? as usize;
+        if concurrency > MAX_PLANNER_STATISTICS_CONCURRENCY {
+            return Err(format!("{} must be at most {MAX_PLANNER_STATISTICS_CONCURRENCY}", Self::CONCURRENCY_VAR).into());
+        }
+        self.concurrency = concurrency;
+        self.build_timeout = Duration::from_millis(positive(Self::TIMEOUT_VAR, timeout_ms)?);
+        self.limits.max_entries = positive(Self::MAX_ENTRIES_VAR, max_entries)?;
+        self.limits.exact_entries = positive(Self::EXACT_CAP_VAR, exact_cap)?;
+        Ok(self)
+    }
+
+    /// Split from [`Self::from_env`] for the same reason as
+    /// [`IndexBuildMode::parse`].
+    fn parse(enabled: &str, interval_ms: &str) -> RuntimeResult<Self> {
+        let enabled = match enabled.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => true,
+            "false" | "0" => false,
+            other => return Err(format!("{} must be `true` or `false`, got `{other}`", Self::VAR).into()),
+        };
+        let interval_ms = interval_ms
+            .trim()
+            .parse::<u64>()
+            .map_err(|error| format!("{} must be a whole number of milliseconds: {error}", Self::INTERVAL_VAR))?;
+        Ok(Self {
+            enabled,
+            min_interval: Duration::from_millis(interval_ms),
+            ..Self::default()
+        })
+    }
+}
+
 async fn shutdown_signal() -> RuntimeResult<()> {
     #[cfg(unix)]
     {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         tokio::select! {
             result = tokio::signal::ctrl_c() => result?,
             _ = terminate.recv() => {}
@@ -2276,664 +4552,4 @@ async fn shutdown_signal() -> RuntimeResult<()> {
     #[cfg(not(unix))]
     tokio::signal::ctrl_c().await?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use slatedb::object_store::memory::InMemory;
-    use slatedb_graph_kernel::EdgeMutation;
-
-    use super::*;
-
-    fn test_scope_cache(
-        object_store: Arc<dyn slatedb::object_store::ObjectStore>,
-        metrics: Arc<IndexerMetrics>,
-        max_open_scopes: usize,
-    ) -> Arc<IndexerScopeCache> {
-        Arc::new(IndexerScopeCache::new(
-            "graph/data".to_string(),
-            vec!["cell-0".to_string()],
-            object_store,
-            GraphOpenOptions::default(),
-            max_open_scopes,
-            metrics,
-        ))
-    }
-
-    /// The kill switch defaults to the pre-existing behaviour, and refuses a
-    /// spelling it does not understand rather than silently choosing one — an
-    /// operator who typos `incremenal` during an incident must be told, not
-    /// quietly left on the other path.
-    #[test]
-    fn index_build_mode_parses_known_spellings_and_rejects_the_rest() {
-        assert_eq!(IndexBuildMode::default(), IndexBuildMode::Full);
-        assert_eq!(IndexBuildMode::parse("full").unwrap(), IndexBuildMode::Full);
-        assert_eq!(
-            IndexBuildMode::parse("  Incremental ").unwrap(),
-            IndexBuildMode::Incremental,
-            "case and surrounding whitespace must not change the meaning"
-        );
-        let error = IndexBuildMode::parse("incremenal")
-            .expect_err("a misspelling must not resolve to a mode")
-            .to_string();
-        assert!(
-            error.contains(IndexBuildMode::VAR) && error.contains("incremenal"),
-            "the error must name the variable and the offending value: {error}"
-        );
-    }
-
-    #[test]
-    fn scope_order_resumes_after_the_durable_cursor() {
-        let root = NamespacePath::root(NamespaceId::new("production").unwrap());
-        let graph_id = GraphId::new("hydradb").unwrap();
-        let scope = |tenant: &str| {
-            GraphScope::new(
-                root.child(NamespaceId::new(tenant).unwrap()).unwrap(),
-                graph_id.clone(),
-            )
-        };
-        let first = scope("tenant-a");
-        let second = scope("tenant-b");
-        let third = scope("tenant-c");
-        let mut scopes = vec![first.clone(), second.clone(), third.clone()];
-
-        rotate_scopes_after(&mut scopes, Some(&second.to_string()));
-
-        assert_eq!(scopes, vec![third, first, second]);
-    }
-
-    #[test]
-    fn full_sweep_detects_a_non_divisible_rotation_boundary() {
-        assert!(completed_scope_sweep(
-            true,
-            Some("scope-b"),
-            Some("scope-a"),
-            Some("scope-c"),
-            true,
-        ));
-        assert!(!completed_scope_sweep(
-            true,
-            Some("scope-c"),
-            Some("scope-a"),
-            Some("scope-c"),
-            true,
-        ));
-        assert!(!completed_scope_sweep(
-            true,
-            Some("removed-scope"),
-            Some("scope-a"),
-            Some("scope-c"),
-            false,
-        ));
-    }
-
-    #[tokio::test]
-    async fn scope_cursor_cas_never_overwrites_another_indexer() {
-        let object_store = Arc::new(InMemory::new()) as Arc<dyn slatedb::object_store::ObjectStore>;
-        let path = Path::from("graph/data/_graph_indexer/test/scope-cursor");
-        let first_observer = load_scope_cursor(&object_store, &path).await.unwrap();
-        let stale_observer = load_scope_cursor(&object_store, &path).await.unwrap();
-
-        let ScopeCursorAdvance::Advanced(first_cursor) =
-            advance_scope_cursor(&object_store, &path, first_observer, "scope-a")
-                .await
-                .unwrap()
-        else {
-            panic!("the first indexer must create the cursor");
-        };
-        assert!(matches!(
-            advance_scope_cursor(&object_store, &path, stale_observer, "scope-b")
-                .await
-                .unwrap(),
-            ScopeCursorAdvance::LostRace
-        ));
-        assert_eq!(
-            load_scope_cursor(&object_store, &path)
-                .await
-                .unwrap()
-                .last_scope
-                .as_deref(),
-            Some("scope-a"),
-            "a stale indexer must not replace the winning cursor"
-        );
-
-        assert!(matches!(
-            advance_scope_cursor(&object_store, &path, first_cursor, "scope-b")
-                .await
-                .unwrap(),
-            ScopeCursorAdvance::Advanced(_)
-        ));
-    }
-
-    #[tokio::test]
-    async fn scope_cache_reuses_and_evicts_idle_readers() {
-        let object_store = Arc::new(InMemory::new()) as Arc<dyn slatedb::object_store::ObjectStore>;
-        let metrics = Arc::new(IndexerMetrics::default());
-        let cache = test_scope_cache(object_store, Arc::clone(&metrics), 1);
-        let root = NamespacePath::root(NamespaceId::new("production").unwrap());
-        let first_scope = GraphScope::new(
-            root.child(NamespaceId::new("tenant-a").unwrap()).unwrap(),
-            GraphId::new("hydradb").unwrap(),
-        );
-        let second_scope = GraphScope::new(
-            root.child(NamespaceId::new("tenant-b").unwrap()).unwrap(),
-            GraphId::new("hydradb").unwrap(),
-        );
-
-        let (first, first_hit) = cache.cluster_for_scope(&first_scope).await.unwrap();
-        let (reused, reused_hit) = cache.cluster_for_scope(&first_scope).await.unwrap();
-        assert!(!first_hit);
-        assert!(reused_hit);
-        assert!(Arc::ptr_eq(&first, &reused));
-        drop(first);
-        drop(reused);
-
-        let (second, second_hit) = cache.cluster_for_scope(&second_scope).await.unwrap();
-        assert!(!second_hit);
-        drop(second);
-
-        assert_eq!(metrics.scope_cache_hits.load(Ordering::Relaxed), 1);
-        assert_eq!(metrics.scope_cache_misses.load(Ordering::Relaxed), 2);
-        assert_eq!(metrics.scope_cache_evictions.load(Ordering::Relaxed), 1);
-        assert_eq!(metrics.scope_cache_entries.load(Ordering::Acquire), 1);
-        cache.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn idle_scan_misses_do_not_evict_hot_scope_readers() {
-        let object_store = Arc::new(InMemory::new()) as Arc<dyn slatedb::object_store::ObjectStore>;
-        let metrics = Arc::new(IndexerMetrics::default());
-        let cache = test_scope_cache(object_store, Arc::clone(&metrics), 2);
-        let root = NamespacePath::root(NamespaceId::new("production").unwrap());
-        let scope = |tenant: &str| {
-            GraphScope::new(
-                root.child(NamespaceId::new(tenant).unwrap()).unwrap(),
-                GraphId::new("hydradb").unwrap(),
-            )
-        };
-        let hot_scope = scope("hot");
-        let idle_scope = scope("idle");
-
-        let (hot, hot_hit) = cache.cluster_for_scope(&hot_scope).await.unwrap();
-        cache.finish_scope(&hot_scope, &hot, hot_hit, true).await;
-        let (idle, idle_hit) = cache.cluster_for_scope(&idle_scope).await.unwrap();
-        cache
-            .finish_scope(&idle_scope, &idle, idle_hit, false)
-            .await;
-
-        assert_eq!(cache.hot_scopes(10).await, vec![hot_scope.clone()]);
-        assert_eq!(metrics.scope_cache_entries.load(Ordering::Acquire), 1);
-        let (reused, reused_hit) = cache.cluster_for_scope(&hot_scope).await.unwrap();
-        assert!(reused_hit);
-        assert!(Arc::ptr_eq(&hot, &reused));
-        cache.close().await.unwrap();
-    }
-
-    #[test]
-    fn readiness_tolerates_one_transient_cycle_failure() {
-        let metrics = IndexerMetrics::default();
-        metrics.ready.store(true, Ordering::Release);
-
-        assert_eq!(record_failed_cycle_readiness(&metrics, 3), (1, false));
-        assert!(metrics.ready.load(Ordering::Acquire));
-        assert_eq!(record_failed_cycle_readiness(&metrics, 3), (2, false));
-        assert!(metrics.ready.load(Ordering::Acquire));
-        assert_eq!(record_failed_cycle_readiness(&metrics, 3), (3, true));
-        assert!(!metrics.ready.load(Ordering::Acquire));
-    }
-
-    #[tokio::test]
-    async fn scheduler_processes_only_the_configured_fair_slice() {
-        let object_store = Arc::new(InMemory::new()) as Arc<dyn slatedb::object_store::ObjectStore>;
-        let root = NamespacePath::root(NamespaceId::new("production").unwrap());
-        let graph_id = GraphId::new("hydradb").unwrap();
-        let directory = ObjectStoreGraphScopeDirectory::new(
-            "graph/data",
-            root.clone(),
-            graph_id.clone(),
-            Arc::clone(&object_store),
-        );
-        let mut scopes = Vec::new();
-        for tenant in ["tenant-a", "tenant-b", "tenant-c", "tenant-d", "tenant-e"] {
-            let scope = GraphScope::new(
-                root.child(NamespaceId::new(tenant).unwrap()).unwrap(),
-                graph_id.clone(),
-            );
-            directory.register(&scope).await.unwrap();
-            scopes.push(scope);
-        }
-        scopes.sort();
-        let metrics = Arc::new(IndexerMetrics::default());
-        let cache = test_scope_cache(Arc::clone(&object_store), Arc::clone(&metrics), 1);
-        let mut registered_scopes = RegisteredScopeSchedule::default();
-
-        let first_cycle = run_registered_scopes_cycle(
-            "graph/data",
-            &directory,
-            &mut registered_scopes,
-            Arc::clone(&object_store),
-            1,
-            IndexBuildMode::Full,
-            250_000,
-            1,
-            2,
-            &cache,
-            &metrics,
-        )
-        .await
-        .unwrap();
-        assert!(!first_cycle.full_sweep_completed);
-
-        assert_eq!(metrics.scopes_processed.load(Ordering::Relaxed), 2);
-        assert_eq!(metrics.scopes_deferred.load(Ordering::Relaxed), 3);
-        assert_eq!(registered_scopes.scopes.len(), 5);
-        assert!(registered_scopes.cursor.is_some());
-        let cursor = load_scope_cursor(
-            &object_store,
-            &scope_cursor_path("graph/data", directory.root_scope()),
-        )
-        .await
-        .unwrap();
-        let expected_scope = scopes[1].to_string();
-        assert_eq!(cursor.last_scope.as_deref(), Some(expected_scope.as_str()));
-
-        let mut completed = false;
-        for _ in 0..2 {
-            completed = run_registered_scopes_cycle(
-                "graph/data",
-                &directory,
-                &mut registered_scopes,
-                Arc::clone(&object_store),
-                1,
-                IndexBuildMode::Full,
-                250_000,
-                1,
-                2,
-                &cache,
-                &metrics,
-            )
-            .await
-            .unwrap()
-            .full_sweep_completed;
-        }
-        assert!(completed);
-        assert!(registered_scopes.scopes.is_empty());
-        cache.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn scope_scheduler_rejects_unsafe_concurrency_without_panicking() {
-        let object_store = Arc::new(InMemory::new()) as Arc<dyn slatedb::object_store::ObjectStore>;
-        let root = NamespacePath::root(NamespaceId::new("production").unwrap());
-        let directory = ObjectStoreGraphScopeDirectory::new(
-            "graph/data",
-            root,
-            GraphId::new("hydradb").unwrap(),
-            Arc::clone(&object_store),
-        );
-        let metrics = Arc::new(IndexerMetrics::default());
-        let cache = test_scope_cache(Arc::clone(&object_store), Arc::clone(&metrics), 1);
-        let mut registered_scopes = RegisteredScopeSchedule::default();
-
-        for invalid in [0, MAX_SCOPE_CONCURRENCY + 1] {
-            let failures = run_registered_scopes_cycle(
-                "graph/data",
-                &directory,
-                &mut registered_scopes,
-                Arc::clone(&object_store),
-                1,
-                IndexBuildMode::Full,
-                250_000,
-                invalid,
-                1,
-                &cache,
-                &metrics,
-            )
-            .await
-            .expect_err("unsafe concurrency must be rejected before chunking scopes");
-
-            assert_eq!(
-                failures.first().map(|failure| failure.stage),
-                Some("scope_scheduler")
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn indexer_discovers_registered_scopes_and_ignores_empty_ones() {
-        let object_store = Arc::new(InMemory::new()) as Arc<dyn slatedb::object_store::ObjectStore>;
-        let root = NamespacePath::root(NamespaceId::new("production").unwrap());
-        let graph_id = GraphId::new("hydradb").unwrap();
-        let scope = GraphScope::new(
-            root.child(NamespaceId::new("dGVuYW50LWE").unwrap())
-                .unwrap()
-                .child(NamespaceId::new("Y29sbGVjdGlvbi1h").unwrap())
-                .unwrap(),
-            graph_id.clone(),
-        );
-        let directory = ObjectStoreGraphScopeDirectory::new(
-            "graph/data",
-            root,
-            graph_id,
-            Arc::clone(&object_store),
-        );
-        directory.register(&scope).await.unwrap();
-        let metrics = Arc::new(IndexerMetrics::default());
-        let cache = test_scope_cache(Arc::clone(&object_store), Arc::clone(&metrics), 1);
-        let mut registered_scopes = RegisteredScopeSchedule::default();
-
-        run_registered_scopes_cycle(
-            "graph/data",
-            &directory,
-            &mut registered_scopes,
-            Arc::clone(&object_store),
-            1,
-            IndexBuildMode::Full,
-            250_000,
-            1,
-            1,
-            &cache,
-            &metrics,
-        )
-        .await
-        .unwrap();
-        assert_eq!(metrics.open_failures.load(Ordering::Relaxed), 0);
-
-        let writer = GraphCluster::open_cells_standalone_writers_scoped(
-            "graph/data",
-            scope.clone(),
-            ["cell-0"],
-            Arc::clone(&object_store),
-        )
-        .await
-        .unwrap();
-        writer
-            .shard("cell-0")
-            .unwrap()
-            .write_edge(EdgeMutation {
-                cell_id: "cell-0".to_string(),
-                edge_type: "FOLLOWS".to_string(),
-                src: 1,
-                dst: 2,
-                idempotency_key: "indexer-scope-write".to_string(),
-            })
-            .await
-            .unwrap();
-        writer.close().await.unwrap();
-
-        run_registered_scopes_cycle(
-            "graph/data",
-            &directory,
-            &mut registered_scopes,
-            Arc::clone(&object_store),
-            1,
-            IndexBuildMode::Full,
-            250_000,
-            1,
-            1,
-            &cache,
-            &metrics,
-        )
-        .await
-        .unwrap();
-
-        let writer = GraphCluster::open_cells_standalone_writers_scoped(
-            "graph/data",
-            scope.clone(),
-            ["cell-0"],
-            Arc::clone(&object_store),
-        )
-        .await
-        .unwrap();
-        writer
-            .shard("cell-0")
-            .unwrap()
-            .write_edge(EdgeMutation {
-                cell_id: "cell-0".to_string(),
-                edge_type: "FOLLOWS".to_string(),
-                src: 2,
-                dst: 3,
-                idempotency_key: "indexer-scope-later-write".to_string(),
-            })
-            .await
-            .unwrap();
-        writer.close().await.unwrap();
-
-        run_registered_scopes_cycle(
-            "graph/data",
-            &directory,
-            &mut registered_scopes,
-            Arc::clone(&object_store),
-            1,
-            IndexBuildMode::Full,
-            250_000,
-            1,
-            1,
-            &cache,
-            &metrics,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            metrics.dimensioned_snapshot(),
-            BTreeMap::from([(
-                ("cell-0".to_string(), "FOLLOWS".to_string()),
-                DimensionedCounters {
-                    generations_published: 2,
-                    generation_failures: 0,
-                    generations_deleted: 0,
-                    // The warm cached reader must refresh before the second
-                    // build, so it scans one edge and then both edges.
-                    full_build_edges: 3,
-                    incremental_delta_edges: 0,
-                    incremental_fallbacks: 0,
-                },
-            )]),
-            "the publish should be attributed to the cell and edge type that produced it",
-        );
-        assert_eq!(metrics.scope_cache_misses.load(Ordering::Relaxed), 1);
-        assert_eq!(metrics.scope_cache_hits.load(Ordering::Relaxed), 1);
-        assert_eq!(metrics.scope_cache_entries.load(Ordering::Acquire), 1);
-
-        let reader = GraphCluster::open_cells_scoped(
-            "graph/data",
-            scope,
-            ["cell-0"],
-            Arc::clone(&object_store),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            reader
-                .shard("cell-0")
-                .unwrap()
-                .current_graph_index("cell-0", "FOLLOWS")
-                .await
-                .unwrap()
-                .map(|generation| generation.edge_count),
-            Some(2)
-        );
-        reader.close().await.unwrap();
-        cache.close().await.unwrap();
-    }
-
-    /// Every series a scrape sees when nothing has been indexed yet.
-    ///
-    /// Pinned in full rather than probed, because the point of this change is
-    /// that the process-global half did *not* move: `ready` through
-    /// `open_failures` and `last_success_ms` keep their exact names, their
-    /// absence of labels and their positions, and the six families that carry
-    /// labels still declare a `# TYPE` line with no samples under it.
-    #[test]
-    fn an_idle_indexer_declares_every_family() {
-        let metrics = IndexerMetrics::default();
-        metrics.ready.store(true, Ordering::Release);
-        metrics.cycles.store(3, Ordering::Relaxed);
-
-        assert_eq!(
-            render_metrics(&metrics),
-            concat!(
-                "# TYPE graph_indexer_ready gauge\n",
-                "graph_indexer_ready 1\n",
-                "# TYPE graph_indexer_cycles counter\n",
-                "graph_indexer_cycles 3\n",
-                "# TYPE graph_indexer_successful_cycles counter\n",
-                "graph_indexer_successful_cycles 0\n",
-                "# TYPE graph_indexer_failed_cycles counter\n",
-                "graph_indexer_failed_cycles 0\n",
-                "# TYPE graph_indexer_full_sweeps counter\n",
-                "graph_indexer_full_sweeps 0\n",
-                "# TYPE graph_indexer_consecutive_failed_cycles gauge\n",
-                "graph_indexer_consecutive_failed_cycles 0\n",
-                "# TYPE graph_indexer_scopes_processed counter\n",
-                "graph_indexer_scopes_processed 0\n",
-                "# TYPE graph_indexer_scopes_deferred counter\n",
-                "graph_indexer_scopes_deferred 0\n",
-                "# TYPE graph_indexer_hot_scope_rechecks counter\n",
-                "graph_indexer_hot_scope_rechecks 0\n",
-                "# TYPE graph_indexer_open_failures counter\n",
-                "graph_indexer_open_failures 0\n",
-                "# TYPE graph_indexer_scope_cache_hits counter\n",
-                "graph_indexer_scope_cache_hits 0\n",
-                "# TYPE graph_indexer_scope_cache_misses counter\n",
-                "graph_indexer_scope_cache_misses 0\n",
-                "# TYPE graph_indexer_scope_cache_evictions counter\n",
-                "graph_indexer_scope_cache_evictions 0\n",
-                "# TYPE graph_indexer_scope_cache_close_failures counter\n",
-                "graph_indexer_scope_cache_close_failures 0\n",
-                "# TYPE graph_indexer_scope_cache_entries gauge\n",
-                "graph_indexer_scope_cache_entries 0\n",
-                "# TYPE graph_indexer_generations_published counter\n",
-                "# TYPE graph_indexer_generation_failures counter\n",
-                "# TYPE graph_indexer_generations_deleted counter\n",
-                "# TYPE graph_indexer_full_build_edges counter\n",
-                "# TYPE graph_indexer_incremental_delta_edges counter\n",
-                "# TYPE graph_indexer_incremental_fallbacks counter\n",
-                "# TYPE graph_indexer_dimensions gauge\n",
-                "graph_indexer_dimensions 0\n",
-                "# TYPE graph_indexer_last_success_ms gauge\n",
-                "graph_indexer_last_success_ms 0\n",
-                "# TYPE graph_indexer_last_full_sweep_ms gauge\n",
-                "graph_indexer_last_full_sweep_ms 0\n",
-            )
-        );
-    }
-
-    #[test]
-    fn the_three_failure_families_carry_cell_and_edge_type() {
-        let metrics = IndexerMetrics::default();
-        metrics.record_generation_published("cell-0", "FOLLOWS");
-        metrics.record_generation_published("cell-1", "RELATES");
-        metrics.record_generation_failure("cell-1", "RELATES");
-        metrics.record_generations_deleted("cell-0", "FOLLOWS", 4);
-
-        let output = render_metrics(&metrics);
-        for expected in [
-            "graph_indexer_generations_published{cell_id=\"cell-0\",edge_type=\"FOLLOWS\"} 1\n",
-            "graph_indexer_generations_published{cell_id=\"cell-1\",edge_type=\"RELATES\"} 1\n",
-            "graph_indexer_generation_failures{cell_id=\"cell-0\",edge_type=\"FOLLOWS\"} 0\n",
-            "graph_indexer_generation_failures{cell_id=\"cell-1\",edge_type=\"RELATES\"} 1\n",
-            "graph_indexer_generations_deleted{cell_id=\"cell-0\",edge_type=\"FOLLOWS\"} 4\n",
-            "graph_indexer_dimensions 2\n",
-        ] {
-            assert!(
-                output.contains(expected),
-                "missing {expected:?} in\n{output}"
-            );
-        }
-    }
-
-    /// §1.3's rule, asserted against the exposition rather than trusted.
-    ///
-    /// `scope` is one value per tenant and unbounded by product decision, and
-    /// the indexer sweeps every registered scope, so it is the single label a
-    /// well-meaning change is most likely to add here. `MetricLabel` stops the
-    /// declared route; this closes the undeclared one.
-    #[test]
-    fn no_indexer_series_carries_scope() {
-        let metrics = IndexerMetrics::default();
-        metrics.record_generation_published("cell-0", "FOLLOWS");
-
-        let output = render_metrics(&metrics);
-        assert!(!output.contains("scope="), "scope leaked into\n{output}");
-        assert!(
-            !output.contains(semconv::SCOPE),
-            "scope leaked into\n{output}"
-        );
-    }
-
-    #[test]
-    fn the_two_dimensions_are_registry_metric_labels() {
-        for (prometheus, label) in [CELL_ID_LABEL, EDGE_TYPE_LABEL] {
-            assert!(
-                semconv::METRIC_LABELS.contains(&label),
-                "{label} is not classified as a metric label",
-            );
-            assert_eq!(
-                label.key(),
-                format!("hydradb.{prometheus}"),
-                "the Prometheus name and the registry key have drifted",
-            );
-        }
-    }
-
-    /// Past the cap, attribution degrades and the totals do not.
-    ///
-    /// The second assertion is the one that matters: an operator who has
-    /// saturated the budget still gets a correct `sum(...)` over the family,
-    /// which is what every alert on these counters is built from.
-    #[test]
-    fn the_dimension_map_is_capped_and_the_totals_survive() {
-        let metrics = IndexerMetrics::default();
-        let recorded = MAX_DIMENSIONS + 64;
-        for index in 0..recorded {
-            metrics.record_generation_published("cell-0", &format!("EDGE-{index}"));
-        }
-        // Every pair already tracked keeps its own series, cap or no cap.
-        metrics.record_generation_published("cell-0", "EDGE-0");
-
-        let snapshot = metrics.dimensioned_snapshot();
-        assert_eq!(
-            snapshot.len(),
-            MAX_DIMENSIONS + 1,
-            "the map should hold the cap plus one overflow bucket",
-        );
-        assert_eq!(
-            snapshot
-                .values()
-                .map(|counters| counters.generations_published)
-                .sum::<u64>(),
-            recorded as u64 + 1,
-            "folding into the overflow bucket must not drop an increment",
-        );
-        assert_eq!(
-            snapshot[&(OVERFLOW_LABEL.to_string(), OVERFLOW_LABEL.to_string())],
-            DimensionedCounters {
-                generations_published: 64,
-                generation_failures: 0,
-                generations_deleted: 0,
-                full_build_edges: 0,
-                incremental_delta_edges: 0,
-                incremental_fallbacks: 0,
-            },
-        );
-        assert_eq!(
-            snapshot[&("cell-0".to_string(), "EDGE-0".to_string())].generations_published,
-            2,
-            "a tracked pair should keep counting after the cap is reached",
-        );
-        assert!(render_metrics(&metrics).contains(&format!(
-            "graph_indexer_dimensions {}\n",
-            MAX_DIMENSIONS + 1
-        )));
-    }
-
-    #[test]
-    fn label_values_are_escaped() {
-        assert!(matches!(
-            escape_label_value("cell-0"),
-            Cow::Borrowed("cell-0")
-        ));
-        assert_eq!(escape_label_value("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
-    }
 }

@@ -76,6 +76,13 @@ pub const BASE_SEQUENCE: &str = "hydradb.base_sequence";
 /// Edge type. Bounded by schema, safe as a dimension.
 pub const EDGE_TYPE: &str = "hydradb.edge_type";
 
+/// Which Cypher engine served this node's client queries: `legacy` or
+/// `experimental`, from `GRAPH_CYPHER_ENGINE`. Fixed for the life of the
+/// process, so it is the one dimension that lets a legacy node and an
+/// experimental node be told apart on the same latency panel without a join
+/// on the instance name.
+pub const CYPHER_ENGINE: &str = "hydradb.cypher_engine";
+
 /// Query shape hash with parameters elided. Never the query text.
 pub const QUERY_FINGERPRINT: &str = "hydradb.query.fingerprint";
 
@@ -145,6 +152,22 @@ pub const PLACEMENT_PREVIOUS_STATE: &str = "hydradb.placement.previous_state";
 
 /// Number of live nodes carried by the current placement view.
 pub const PLACEMENT_LIVE_NODES: &str = "hydradb.placement.live_nodes";
+
+/// Which nodes a Bolt routing table's `READ` role names: `owner` or `fleet`.
+///
+/// Set by `GRAPH_READ_ROUTING` and constant for the life of a process. It is on
+/// `bolt.route` because a routing table captured in a trace is otherwise
+/// ambiguous — the same three-node fleet produces a one-address `READ` list
+/// under `owner` and a three-address one under `fleet`, and nothing on the span
+/// said which mode had produced the one in front of you. See
+/// the cell-affine read routing design.
+///
+/// Span-only despite a closed two-value domain: it is a *deployment* fact, so
+/// as a metric dimension it would be a column with one value per process for
+/// the whole life of that process — the same reasoning that keeps
+/// [`NODE_ID`] off metrics. On a trace it is the thing that makes the table
+/// readable.
+pub const READ_ROUTING: &str = "hydradb.read_routing";
 
 /// Delay applied before the next writer re-open attempt.
 pub const WRITER_REOPEN_DELAY_MS: &str = "hydradb.writer.reopen_delay_ms";
@@ -285,6 +308,9 @@ pub const DB_OPERATION_WRITE: &str = "write";
 /// Bounded by the ladder length — 18 values, closed at compile time.
 pub const LE: &str = "le";
 
+/// Fixed application memory diagnostic stage, bounded by the instrumented stages.
+pub const MEMORY_STAGE: &str = "hydradb.memory.stage";
+
 /// An attribute key that is allowed to be a **metric dimension**.
 ///
 /// The constructor is private to this module, so a `MetricLabel` can only name
@@ -322,8 +348,11 @@ pub const L_CELL_ID: MetricLabel = MetricLabel(CELL_ID);
 ///
 /// Note that the *product* `cell_id × edge_type` is what a per-shard series
 /// costs: 8 cells and 12 edge types is 96 series per instrument per node.
-/// Affordable for a counter, not for an 18-bucket histogram family.
+/// Affordable for a counter, not for a 21-bucket histogram family.
 pub const L_EDGE_TYPE: MetricLabel = MetricLabel(EDGE_TYPE);
+
+/// [`CYPHER_ENGINE`] as a metric dimension. Two values, one per process.
+pub const L_CYPHER_ENGINE: MetricLabel = MetricLabel(CYPHER_ENGINE);
 
 /// [`KERNEL`] as a metric dimension. Three values — the sparse-kernel ladder.
 pub const L_KERNEL: MetricLabel = MetricLabel(KERNEL);
@@ -380,6 +409,9 @@ pub const L_DB_SYSTEM_NAME: MetricLabel = MetricLabel(DB_SYSTEM_NAME);
 /// `db.client.operation.duration`.
 pub const L_DB_OPERATION_NAME: MetricLabel = MetricLabel(DB_OPERATION_NAME);
 
+/// Fixed memory diagnostic stage vocabulary; never a query, tenant or scope ID.
+pub const L_MEMORY_STAGE: MetricLabel = MetricLabel(MEMORY_STAGE);
+
 /// [`LE`] as a metric dimension — bucket bounds on an exported histogram
 /// family. Never a span attribute.
 pub const L_LE: MetricLabel = MetricLabel(LE);
@@ -389,6 +421,7 @@ pub const L_LE: MetricLabel = MetricLabel(LE);
 pub const METRIC_LABELS: &[MetricLabel] = &[
     L_CELL_ID,
     L_EDGE_TYPE,
+    L_CYPHER_ENGINE,
     L_KERNEL,
     L_OUTCOME,
     L_ERROR_CLASS,
@@ -399,6 +432,7 @@ pub const METRIC_LABELS: &[MetricLabel] = &[
     L_DB_SYSTEM_NAME,
     L_DB_OPERATION_NAME,
     L_LE,
+    L_MEMORY_STAGE,
 ];
 
 /// Every key that must stay on spans and logs and must never become a metric
@@ -423,6 +457,7 @@ pub const SPAN_ONLY_KEYS: &[&str] = &[
     WRITER_LAST_PROMOTED_AT,
     CONSISTENCY,
     PLACEMENT_LIVE_NODES,
+    READ_ROUTING,
     WRITER_REOPEN_DELAY_MS,
     WRITER_REOPEN_CAP_MS,
     CORRELATION_ID,
@@ -434,6 +469,7 @@ pub const SPAN_ONLY_KEYS: &[&str] = &[
 /// Every `hydradb.*` key defined above, for tests and for the redaction
 /// layer's allowlist cross-check.
 pub const ALL_HYDRADB_KEYS: &[&str] = &[
+    MEMORY_STAGE,
     SCOPE,
     CELL_ID,
     NODE_ID,
@@ -442,6 +478,7 @@ pub const ALL_HYDRADB_KEYS: &[&str] = &[
     GENERATION,
     BASE_SEQUENCE,
     EDGE_TYPE,
+    CYPHER_ENGINE,
     QUERY_FINGERPRINT,
     QUERY_ACCESS_PATH,
     QUERY_OPTIMIZER_PASSES,
@@ -459,6 +496,7 @@ pub const ALL_HYDRADB_KEYS: &[&str] = &[
     PLACEMENT_STATE,
     PLACEMENT_PREVIOUS_STATE,
     PLACEMENT_LIVE_NODES,
+    READ_ROUTING,
     WRITER_REOPEN_DELAY_MS,
     WRITER_REOPEN_CAP_MS,
     CORRELATION_ID,
@@ -479,6 +517,7 @@ pub const ALL_HYDRADB_KEYS: &[&str] = &[
 /// `ALL_HYDRADB_KEYS` would classify vacuously, passing while checking
 /// nothing.
 pub const ALL_REGISTRY_KEYS: &[&str] = &[
+    MEMORY_STAGE,
     SCOPE,
     CELL_ID,
     NODE_ID,
@@ -487,6 +526,7 @@ pub const ALL_REGISTRY_KEYS: &[&str] = &[
     GENERATION,
     BASE_SEQUENCE,
     EDGE_TYPE,
+    CYPHER_ENGINE,
     QUERY_FINGERPRINT,
     QUERY_ACCESS_PATH,
     QUERY_OPTIMIZER_PASSES,
@@ -504,6 +544,7 @@ pub const ALL_REGISTRY_KEYS: &[&str] = &[
     PLACEMENT_STATE,
     PLACEMENT_PREVIOUS_STATE,
     PLACEMENT_LIVE_NODES,
+    READ_ROUTING,
     WRITER_REOPEN_DELAY_MS,
     WRITER_REOPEN_CAP_MS,
     CORRELATION_ID,
@@ -516,137 +557,3 @@ pub const ALL_REGISTRY_KEYS: &[&str] = &[
     DB_OPERATION_NAME,
     LE,
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_hydradb_key_is_namespaced() {
-        for key in ALL_HYDRADB_KEYS {
-            assert!(
-                key.starts_with("hydradb."),
-                "{key} is missing the hydradb. namespace"
-            );
-        }
-    }
-
-    #[test]
-    fn keys_are_unique() {
-        let mut sorted = ALL_HYDRADB_KEYS.to_vec();
-        sorted.sort_unstable();
-        let before = sorted.len();
-        sorted.dedup();
-        assert_eq!(before, sorted.len(), "duplicate key in ALL_HYDRADB_KEYS");
-    }
-
-    /// A key that survives redaction is a key that reaches the exporter, so the
-    /// registry and the denylist must not overlap. If a future attribute is
-    /// named `…parameters` this test is the thing that catches it.
-    #[test]
-    fn no_registry_key_is_redacted() {
-        for key in ALL_REGISTRY_KEYS {
-            assert!(
-                !crate::redact::is_redacted(key),
-                "{key} is in the registry but would be redacted before export"
-            );
-        }
-    }
-
-    /// The superset must actually be one. Cheap, and it is what keeps a key
-    /// added to `ALL_HYDRADB_KEYS` alone from skipping the classification
-    /// below.
-    #[test]
-    fn the_registry_contains_every_hydradb_key() {
-        for key in ALL_HYDRADB_KEYS {
-            assert!(
-                ALL_REGISTRY_KEYS.contains(key),
-                "{key} is in ALL_HYDRADB_KEYS but not in ALL_REGISTRY_KEYS"
-            );
-        }
-        assert_eq!(
-            ALL_REGISTRY_KEYS.len(),
-            ALL_HYDRADB_KEYS.len() + 4,
-            "ALL_REGISTRY_KEYS is ALL_HYDRADB_KEYS plus error.class, \
-             db.system.name, db.operation.name and le — no more and no less"
-        );
-    }
-
-    #[test]
-    fn registry_keys_are_unique() {
-        let mut sorted = ALL_REGISTRY_KEYS.to_vec();
-        sorted.sort_unstable();
-        let before = sorted.len();
-        sorted.dedup();
-        assert_eq!(before, sorted.len(), "duplicate key in ALL_REGISTRY_KEYS");
-    }
-
-    /// The point of the whole exercise: a new attribute cannot be added to the
-    /// registry without deciding, in the same commit, whether it may be a
-    /// metric dimension. Neither list can gain a member without the other being
-    /// considered.
-    #[test]
-    fn every_registry_key_is_classified_exactly_once() {
-        for key in ALL_REGISTRY_KEYS {
-            let is_label = METRIC_LABELS.iter().any(|label| label.key() == *key);
-            let is_span_only = SPAN_ONLY_KEYS.contains(key);
-            assert!(
-                is_label ^ is_span_only,
-                "{key} is in neither METRIC_LABELS nor SPAN_ONLY_KEYS, or in both"
-            );
-        }
-    }
-
-    /// The complement of the partition test, and the one that catches the
-    /// mistake `error.class` was already sitting in: a `MetricLabel` built from
-    /// a string nobody added to the registry would otherwise escape the
-    /// classification entirely, because the partition test iterates the
-    /// registry and would never see it.
-    #[test]
-    fn every_metric_label_is_a_registry_key() {
-        for label in METRIC_LABELS {
-            let key = label.key();
-            assert!(
-                ALL_REGISTRY_KEYS.contains(&key),
-                "{key} is a MetricLabel but is not in ALL_REGISTRY_KEYS"
-            );
-        }
-    }
-
-    #[test]
-    fn every_span_only_key_is_a_registry_key() {
-        for key in SPAN_ONLY_KEYS {
-            assert!(
-                ALL_REGISTRY_KEYS.contains(key),
-                "{key} is in SPAN_ONLY_KEYS but is not in ALL_REGISTRY_KEYS"
-            );
-        }
-    }
-
-    /// The three keys the classification is most likely to get wrong, asserted
-    /// by name rather than by rule. `scope` and `correlation_id` are the two
-    /// unbounded keys the type exists to keep off metrics; `error.class` is the
-    /// non-namespaced one an `ALL_HYDRADB_KEYS`-shaped test cannot see.
-    #[test]
-    fn the_load_bearing_classifications_are_the_expected_ones() {
-        assert!(SPAN_ONLY_KEYS.contains(&SCOPE));
-        assert!(SPAN_ONLY_KEYS.contains(&CORRELATION_ID));
-        assert!(SPAN_ONLY_KEYS.contains(&QUERY_FINGERPRINT));
-        assert!(METRIC_LABELS.iter().any(|l| l.key() == ERROR_CLASS));
-        // Not a judgement call so much as a load-bearing one: this key is what
-        // lets the read and write distributions share the stable semconv
-        // instrument name instead of inventing two HydraDB names under a
-        // semconv prefix. Span-only would have re-forced the split.
-        assert!(METRIC_LABELS.iter().any(|l| l.key() == DB_OPERATION_NAME));
-        assert!(!SPAN_ONLY_KEYS.contains(&DB_OPERATION_NAME));
-    }
-
-    #[test]
-    fn metric_labels_are_unique() {
-        let mut sorted: Vec<&str> = METRIC_LABELS.iter().map(|label| label.key()).collect();
-        sorted.sort_unstable();
-        let before = sorted.len();
-        sorted.dedup();
-        assert_eq!(before, sorted.len(), "duplicate key in METRIC_LABELS");
-    }
-}

@@ -2,11 +2,11 @@
 name = "hydradb-placement"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.91"
+rust-version = "1.99"
 description = "Rendezvous placement and node liveness for HydraDB cell writers"
 publish = false
 
-# Still no dependency on `slatedb-graph-kernel`: placement must not know about
+# Still no dependency on `hydradb`: placement must not know about
 # graphs, shards or queries, which is what keeps it testable against `InMemory`
 # alone.
 #
@@ -19,13 +19,21 @@ publish = false
 # manifest so the member cannot drift from the kernel — `slatedb` especially,
 # since the whole point of depending on it is that `Arc<dyn ObjectStore>` names
 # the same type on both sides of the crate boundary.
+#
+# Everything that touches the object store sits behind `store`, on by default
+# for the kernel. The turbolay proxy turns it off: it needs the hash and the
+# node address list and nothing else, and must not link slatedb.
 [dependencies]
-chrono = { workspace = true }
-futures = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-slatedb = { workspace = true }
+chrono = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+slatedb = { workspace = true, optional = true }
 thiserror = { workspace = true }
+
+[features]
+default = ["store"]
+store = ["dep:chrono", "dep:futures", "dep:serde", "dep:serde_json", "dep:slatedb"]
 
 # `async-trait` is a dev-dependency and must stay one. `ObjectStore` is an
 # `#[async_trait]` trait, so the only thing in this crate that needs the macro is

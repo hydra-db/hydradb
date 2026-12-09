@@ -1,13 +1,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use slatedb_graph_kernel::{
-    object_store_from_env, BoltServerConfig, ClientBoltServer, ClientQueryService,
-    ClientQueryServiceConfig, ClientQueryTarget, GraphBackpressurePolicy, GraphCacheConfig,
-    GraphCachePolicy, GraphIndexPolicy, GraphLimits, GraphOpenOptions, GraphScope,
-    ObjectStoreNodeDirectory, PlacementConfig, PlacementView, QueryTransportAction,
-    QueryTransportScopeGrant, RoutedGraphCluster, StaticClientDatabaseResolver,
-    StaticQueryTransportScopeAuthorizer, StorageSequence,
+use hydradb::{
+    object_store_from_env, BoltServerConfig, ClientBoltServer, ClientQueryService, ClientQueryServiceConfig, ClientQueryTarget,
+    GraphBackpressurePolicy, GraphCacheConfig, GraphCachePolicy, GraphIndexPolicy, GraphLimits, GraphOpenOptions, GraphScope,
+    ObjectStoreNodeDirectory, PlacementConfig, PlacementView, QueryTransportAction, QueryTransportScopeGrant, RoutedGraphCluster,
+    StaticClientDatabaseResolver, StaticQueryTransportScopeAuthorizer, StorageSequence,
 };
 
 type BenchResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -37,11 +35,7 @@ async fn main() -> BenchResult<()> {
             ObjectStoreNodeDirectory::new([CELL_ID], ["benchmark-node"])?,
             // A single-node fleet: this benchmark is the only writer, so it
             // owns every cell.
-            PlacementView::new(
-                "benchmark-node",
-                ["benchmark-node"],
-                PlacementConfig::default(),
-            )?,
+            PlacementView::new("benchmark-node", ["benchmark-node"], PlacementConfig::default())?,
             object_store,
             graph_options(fanout, max_hop, cache_dir.into()),
         )
@@ -76,8 +70,7 @@ async fn main() -> BenchResult<()> {
     )?;
     let service_metrics_before = service.metrics();
     let service_metrics = service.clone();
-    let resolver =
-        StaticClientDatabaseResolver::single("default", ClientQueryTarget::new(scope, CELL_ID)?)?;
+    let resolver = StaticClientDatabaseResolver::single("default", ClientQueryTarget::new(scope, CELL_ID)?)?;
     let server = ClientBoltServer::bind(
         addr,
         service,
@@ -103,9 +96,7 @@ async fn main() -> BenchResult<()> {
     let metrics_after = shard.graph_operational_metrics();
     let cache_resident = shard.graph_cache_resident_bytes().await;
     let (process_rss_kib, process_peak_rss_kib) = process_memory_kib();
-    let graph_compute_tasks = metrics_after
-        .graph_compute_tasks
-        .saturating_sub(metrics_before.graph_compute_tasks);
+    let graph_compute_tasks = metrics_after.graph_compute_tasks.saturating_sub(metrics_before.graph_compute_tasks);
     let report = serde_json::json!({
         "graphblas_compiled": true,
         "verified_matrix_artifacts": 1,
@@ -174,14 +165,11 @@ async fn seed_graph(cluster: &RoutedGraphCluster, fanout: u64, max_hop: u8) -> B
             EDGE_TYPE,
             layered_edges(fanout, max_hop),
             &format!("s3-bolt-seed-{fanout}-{max_hop}"),
-            slatedb_graph_kernel::DEFAULT_TRUSTED_APPEND_CHUNK_EDGES,
+            hydradb::DEFAULT_TRUSTED_APPEND_CHUNK_EDGES,
         )
         .await?;
 
     let shard = cluster.shard(CELL_ID)?;
-    shard
-        .refresh_edge_type_query_stats(CELL_ID, EDGE_TYPE)
-        .await?;
     let epoch = shard.current_epoch(CELL_ID).await?;
     let index = shard.build_graph_index(CELL_ID, EDGE_TYPE).await?;
     if index.base_sequence != epoch {
@@ -195,17 +183,12 @@ async fn seed_graph(cluster: &RoutedGraphCluster, fanout: u64, max_hop: u8) -> B
     Ok(())
 }
 
-async fn verify_graphblas_artifacts(
-    cluster: &RoutedGraphCluster,
-    read_epoch: StorageSequence,
-) -> BenchResult<()> {
+async fn verify_graphblas_artifacts(cluster: &RoutedGraphCluster, read_epoch: StorageSequence) -> BenchResult<()> {
     let shard = cluster.shard(CELL_ID)?;
     let artifact = shard
         .discover_graph_index(CELL_ID, EDGE_TYPE)
         .await?
-        .ok_or_else(|| {
-            format!("missing graph index for edge type {EDGE_TYPE} at sequence {read_epoch}")
-        })?;
+        .ok_or_else(|| format!("missing graph index for edge type {EDGE_TYPE} at sequence {read_epoch}"))?;
     if artifact.base_sequence != read_epoch {
         return Err(format!(
             "stale graph index for edge type {EDGE_TYPE}: base sequence {}, read sequence {read_epoch}",
@@ -223,40 +206,39 @@ async fn verify_graphblas_artifacts(
 fn graph_options(fanout: u64, max_hop: u8, cache_dir: std::path::PathBuf) -> GraphOpenOptions {
     let edges = fanout.saturating_mul(u64::from(max_hop));
     {
-        let mut options = GraphOpenOptions::default();
-        options.limits = GraphLimits {
-            max_bulk_import_edges: usize::try_from(edges.saturating_add(10_000))
-                .unwrap_or(usize::MAX),
-            max_artifact_source_epochs: u64::MAX,
-            max_traversal_hops: max_hop,
-            max_artifact_build_edges: edges.saturating_add(1),
-            max_query_result_vertices: usize::try_from(fanout.saturating_add(1_024))
-                .unwrap_or(usize::MAX),
-            max_query_intermediate_rows: usize::try_from(edges.saturating_add(1_024))
-                .unwrap_or(usize::MAX),
-            max_query_index_candidates: usize::try_from(edges.saturating_add(1_024))
-                .unwrap_or(usize::MAX),
-            max_query_scan_edges: edges.saturating_mul(2).max(1),
-            max_query_runtime_ms: Some(180_000),
-            ..GraphLimits::default()
-        };
-        options.cache =
-            GraphCacheConfig::disk_cache_without_preload(cache_dir, 2 * 1024 * 1024 * 1024);
-        options.cache_policy = {
-            let mut cache_policy = GraphCachePolicy::default();
-            cache_policy.max_matrix_adjacencies = 0;
-            cache_policy.max_graphblas_matrices = 1;
-            cache_policy.max_entries_per_cell = None;
-            cache_policy.pin_matrix_min_edges = 0;
-            cache_policy.max_concurrent_hydrations = 1;
-            cache_policy
-        };
-        options.backpressure_policy = GraphBackpressurePolicy {
-            max_concurrent_graph_writes: 1,
-            ..Default::default()
-        };
-        options.index_policy = GraphIndexPolicy::Full;
-        options
+        let options = GraphOpenOptions::default();
+        GraphOpenOptions {
+            limits: GraphLimits {
+                max_bulk_import_edges: usize::try_from(edges.saturating_add(10_000)).unwrap_or(usize::MAX),
+                max_artifact_source_epochs: u64::MAX,
+                max_traversal_hops: max_hop,
+                max_artifact_build_edges: edges.saturating_add(1),
+                max_query_result_vertices: usize::try_from(fanout.saturating_add(1_024)).unwrap_or(usize::MAX),
+                max_query_intermediate_rows: usize::try_from(edges.saturating_add(1_024)).unwrap_or(usize::MAX),
+                max_query_index_candidates: usize::try_from(edges.saturating_add(1_024)).unwrap_or(usize::MAX),
+                max_query_scan_edges: edges.saturating_mul(2).max(1),
+                max_query_runtime_ms: Some(180_000),
+                ..GraphLimits::default()
+            },
+            cache: GraphCacheConfig::disk_cache_without_preload(cache_dir, 2 * 1024 * 1024 * 1024),
+            cache_policy: {
+                let cache_policy = GraphCachePolicy::default();
+                GraphCachePolicy {
+                    max_matrix_adjacencies: 0,
+                    max_graphblas_matrices: 1,
+                    max_entries_per_cell: None,
+                    pin_matrix_min_edges: 0,
+                    max_concurrent_hydrations: 1,
+                    ..cache_policy
+                }
+            },
+            backpressure_policy: GraphBackpressurePolicy {
+                max_concurrent_graph_writes: 1,
+                ..Default::default()
+            },
+            index_policy: GraphIndexPolicy::Full,
+            ..options
+        }
     }
 }
 
@@ -297,10 +279,7 @@ fn process_memory_kib() -> (Option<u64>, Option<u64>) {
     let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
         return (None, None);
     };
-    (
-        proc_status_kib(&status, "VmRSS:"),
-        proc_status_kib(&status, "VmHWM:"),
-    )
+    (proc_status_kib(&status, "VmRSS:"), proc_status_kib(&status, "VmHWM:"))
 }
 
 fn proc_status_kib(status: &str, field: &str) -> Option<u64> {

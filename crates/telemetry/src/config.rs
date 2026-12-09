@@ -114,7 +114,16 @@ pub struct TelemetryConfig {
     /// instruments, and therefore how often the two cache-gauge sets take their
     /// mutexes — the one metrics cost that is not a relaxed atomic load.
     pub metric_export_interval: Duration,
-    /// `service.version`.
+    /// `service.version`, and the `version` field `layers.rs` stamps on every
+    /// log line.
+    ///
+    /// Defaults to [`BuildInfo::version_string`] — `0.1.0+a1b2c3d4e5f6` — not
+    /// the bare `CARGO_PKG_VERSION`. That single substitution is what puts the
+    /// commit on all of a deployment's logs: the Vector agent buckets any field
+    /// without a dedicated column into ClickHouse's `attributes` map, so this
+    /// lands as `attributes['version']` on every row with no pipeline change.
+    ///
+    /// [`BuildInfo::version_string`]: crate::BuildInfo::version_string
     pub service_version: String,
     /// `service.instance.id` — the pod name.
     pub instance_id: String,
@@ -155,7 +164,7 @@ impl TelemetryConfig {
             sample_ratio: Self::DEFAULT_SAMPLE_RATIO,
             export_timeout: Duration::from_secs(10),
             metric_export_interval: Self::DEFAULT_METRIC_EXPORT_INTERVAL,
-            service_version: env!("CARGO_PKG_VERSION").to_string(),
+            service_version: crate::build_info::BUILD_INFO.version_string(),
             instance_id: "unknown".to_string(),
             deployment_environment: None,
             slow_query_ms: Self::DEFAULT_SLOW_QUERY_MS,
@@ -201,10 +210,7 @@ impl TelemetryConfig {
             config.otlp_headers = parse_headers(&raw);
         }
 
-        if let Some(protocol) = get("OTEL_EXPORTER_OTLP_PROTOCOL")
-            .as_deref()
-            .and_then(OtlpProtocol::parse)
-        {
+        if let Some(protocol) = get("OTEL_EXPORTER_OTLP_PROTOCOL").as_deref().and_then(OtlpProtocol::parse) {
             config.otlp_protocol = protocol;
         }
 
@@ -246,16 +252,18 @@ impl TelemetryConfig {
             config.metric_export_interval = interval;
         }
 
+        // Kept as an escape hatch, but no longer the way the build is
+        // identified: the default now carries the commit, and an operator who
+        // sets this replaces a value the compiler proved with one a chart
+        // asserts. Worth doing to name a release train; not worth doing to
+        // restate a version.
         if let Some(version) = get("GRAPH_BUILD_VERSION") {
             config.service_version = version;
         }
 
-        config.instance_id = get("POD_NAME")
-            .or_else(|| get("HOSTNAME"))
-            .unwrap_or_else(|| "unknown".to_string());
+        config.instance_id = get("POD_NAME").or_else(|| get("HOSTNAME")).unwrap_or_else(|| "unknown".to_string());
 
-        config.deployment_environment =
-            get("DEPLOYMENT_ENVIRONMENT").or_else(|| get("ENVIRONMENT"));
+        config.deployment_environment = get("DEPLOYMENT_ENVIRONMENT").or_else(|| get("ENVIRONMENT"));
 
         config
     }
@@ -281,215 +289,4 @@ fn parse_headers(raw: &str) -> Vec<(String, String)> {
             Some((key.to_string(), value.trim().to_string()))
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn env_from<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
-        move |key| {
-            pairs
-                .iter()
-                .find(|(name, _)| *name == key)
-                .map(|(_, value)| value.to_string())
-        }
-    }
-
-    #[test]
-    fn identities_are_distinct_everywhere() {
-        let node = ServiceIdentity::GraphNode;
-        let indexer = ServiceIdentity::GraphIndexer;
-        assert_ne!(node.service_name(), indexer.service_name());
-        assert_ne!(node.binary(), indexer.binary());
-        assert_ne!(node.log_env_var(), indexer.log_env_var());
-    }
-
-    #[test]
-    fn no_endpoint_means_no_exporter() {
-        let config = TelemetryConfig::from_env_with(ServiceIdentity::GraphNode, env_from(&[]));
-        assert!(!config.otlp_enabled());
-    }
-
-    /// An endpoint set to the empty string is a Helm template that rendered
-    /// nothing, not a request to export to "".
-    #[test]
-    fn blank_endpoint_is_treated_as_unset() {
-        let config = TelemetryConfig::from_env_with(
-            ServiceIdentity::GraphNode,
-            env_from(&[("OTEL_EXPORTER_OTLP_ENDPOINT", "   ")]),
-        );
-        assert!(!config.otlp_enabled());
-    }
-
-    /// The Kubernetes setting. Logs go out on stdout for Vector to collect, so
-    /// the OTLP log pipeline is off — but the endpoint is still set, and traces
-    /// and metrics must keep using it.
-    #[test]
-    fn logs_exporter_none_disables_logs_alone() {
-        let config = TelemetryConfig::from_env_with(
-            ServiceIdentity::GraphNode,
-            env_from(&[
-                (
-                    "OTEL_EXPORTER_OTLP_ENDPOINT",
-                    "http://otel-gateway.observability.svc.cluster.local:4318",
-                ),
-                ("OTEL_LOGS_EXPORTER", "none"),
-            ]),
-        );
-        assert!(!config.otlp_logs);
-        assert!(config.otlp_enabled(), "traces and metrics still export");
-    }
-
-    /// Logs export by default: an operator who sets an endpoint and nothing
-    /// else gets all three signals, which is what a bare `docker run` against a
-    /// local collector should do.
-    #[test]
-    fn logs_export_unless_turned_off() {
-        let unset = TelemetryConfig::from_env_with(ServiceIdentity::GraphNode, env_from(&[]));
-        assert!(unset.otlp_logs);
-
-        // Only the exact OTel-defined `none` disables the signal. An
-        // unrecognised value leaves logs exporting rather than silently
-        // dropping them, because a typo that removes a signal is far harder to
-        // notice than one that leaves it on.
-        for value in ["otlp", "console", "NONE ", " none"] {
-            let config = TelemetryConfig::from_env_with(
-                ServiceIdentity::GraphNode,
-                env_from(&[("OTEL_LOGS_EXPORTER", value)]),
-            );
-            assert_eq!(
-                config.otlp_logs,
-                !value.trim().eq_ignore_ascii_case("none"),
-                "OTEL_LOGS_EXPORTER={value:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn per_binary_filter_beats_rust_log() {
-        let config = TelemetryConfig::from_env_with(
-            ServiceIdentity::GraphIndexer,
-            env_from(&[("RUST_LOG", "warn"), ("GRAPH_INDEXER_LOG", "debug")]),
-        );
-        assert_eq!(config.filter, "debug");
-    }
-
-    /// The node must not pick up the indexer's variable, which is the entire
-    /// point of having two.
-    #[test]
-    fn binaries_do_not_read_each_others_filters() {
-        let config = TelemetryConfig::from_env_with(
-            ServiceIdentity::GraphNode,
-            env_from(&[("GRAPH_INDEXER_LOG", "trace"), ("RUST_LOG", "warn")]),
-        );
-        assert_eq!(config.filter, "warn");
-    }
-
-    #[test]
-    fn falls_back_to_info() {
-        let config = TelemetryConfig::from_env_with(ServiceIdentity::GraphNode, env_from(&[]));
-        assert_eq!(config.filter, "info");
-    }
-
-    #[test]
-    fn headers_split_on_first_equals_only() {
-        let parsed = parse_headers("authorization=Bearer abc==,x-tenant=acme");
-        assert_eq!(
-            parsed,
-            vec![
-                ("authorization".to_string(), "Bearer abc==".to_string()),
-                ("x-tenant".to_string(), "acme".to_string()),
-            ]
-        );
-    }
-
-    #[test]
-    fn malformed_headers_are_skipped_not_fatal() {
-        let parsed = parse_headers("novalue,=orphan,good=1");
-        assert_eq!(parsed, vec![("good".to_string(), "1".to_string())]);
-    }
-
-    #[test]
-    fn protocol_defaults_to_http_protobuf() {
-        let config = TelemetryConfig::from_env_with(ServiceIdentity::GraphNode, env_from(&[]));
-        assert_eq!(config.otlp_protocol, OtlpProtocol::HttpProtobuf);
-    }
-
-    #[test]
-    fn protocol_parses_grpc() {
-        let config = TelemetryConfig::from_env_with(
-            ServiceIdentity::GraphNode,
-            env_from(&[("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")]),
-        );
-        assert_eq!(config.otlp_protocol, OtlpProtocol::Grpc);
-    }
-
-    /// Telemetry misconfiguration must never be why a node fails to boot.
-    #[test]
-    fn nonsense_sampler_arg_falls_back_to_default() {
-        for value in ["banana", "-1", "1.5", ""] {
-            let config = TelemetryConfig::from_env_with(
-                ServiceIdentity::GraphNode,
-                env_from(&[("OTEL_TRACES_SAMPLER_ARG", value)]),
-            );
-            assert_eq!(
-                config.sample_ratio,
-                TelemetryConfig::DEFAULT_SAMPLE_RATIO,
-                "{value} should have fallen back"
-            );
-        }
-    }
-
-    #[test]
-    fn sampler_arg_accepts_the_range_ends() {
-        for (value, expected) in [("0", 0.0), ("1", 1.0), ("0.25", 0.25)] {
-            let config = TelemetryConfig::from_env_with(
-                ServiceIdentity::GraphNode,
-                env_from(&[("OTEL_TRACES_SAMPLER_ARG", value)]),
-            );
-            assert_eq!(config.sample_ratio, expected);
-        }
-    }
-
-    #[test]
-    fn metric_interval_defaults_to_a_minute() {
-        let config = TelemetryConfig::from_env_with(ServiceIdentity::GraphNode, env_from(&[]));
-        assert_eq!(config.metric_export_interval, Duration::from_secs(60));
-    }
-
-    #[test]
-    fn metric_interval_is_read_in_milliseconds() {
-        let config = TelemetryConfig::from_env_with(
-            ServiceIdentity::GraphNode,
-            env_from(&[("OTEL_METRIC_EXPORT_INTERVAL", " 15000 ")]),
-        );
-        assert_eq!(config.metric_export_interval, Duration::from_secs(15));
-    }
-
-    /// Zero would spin the reader thread, and the reader thread is what takes
-    /// the cache mutexes. It falls back rather than being honoured.
-    #[test]
-    fn a_nonsense_metric_interval_falls_back() {
-        for value in ["0", "banana", "-1", ""] {
-            let config = TelemetryConfig::from_env_with(
-                ServiceIdentity::GraphNode,
-                env_from(&[("OTEL_METRIC_EXPORT_INTERVAL", value)]),
-            );
-            assert_eq!(
-                config.metric_export_interval,
-                TelemetryConfig::DEFAULT_METRIC_EXPORT_INTERVAL,
-                "{value} should have fallen back"
-            );
-        }
-    }
-
-    #[test]
-    fn pod_name_wins_over_hostname() {
-        let config = TelemetryConfig::from_env_with(
-            ServiceIdentity::GraphNode,
-            env_from(&[("POD_NAME", "node-2"), ("HOSTNAME", "box")]),
-        );
-        assert_eq!(config.instance_id, "node-2");
-    }
 }

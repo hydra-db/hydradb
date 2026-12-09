@@ -24,6 +24,7 @@ mkdir -p "$ROOT/store" "$ROOT/node-data-cache"
 TOKEN="runtime-smoke-auth-token-32-characters-long"
 printf '%s\n' "$TOKEN" >"$ROOT/auth-token"
 
+export GRAPH_USAGE_REPORT_ENABLED=false
 export CLOUD_PROVIDER=local
 export LOCAL_PATH="$ROOT/store"
 export GRAPH_NAMESPACE=smoke
@@ -52,20 +53,33 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# A server already on one of these ports would answer the checks below in place
+# of the node this script starts, which cannot bind and exits.
+for port in 17687 18443 19091; do
+  if (: <"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+    echo "port $port is already in use; stop whatever is listening on it and retry" >&2
+    exit 1
+  fi
+done
+
 target/debug/graph-node >"$ROOT/node.log" 2>&1 &
 node_pid=$!
 for _ in $(seq 1 160); do
-  if curl -fsS http://127.0.0.1:19091/readyz >/dev/null 2>&1; then
-    break
-  fi
   if ! kill -0 "$node_pid" 2>/dev/null; then
     cat "$ROOT/node.log" >&2
     exit 1
   fi
+  if curl -fsS http://127.0.0.1:19091/readyz >/dev/null 2>&1; then
+    break
+  fi
   sleep 0.25
 done
 curl -fsS http://127.0.0.1:19091/readyz >/dev/null
-curl -fsS http://127.0.0.1:19091/metrics | grep -q graph_runtime_ready
+# Fetch first, then search: under pipefail, `curl | grep -q` fails with curl's
+# exit 23 whenever grep matches and exits before a large /metrics body is
+# fully written.
+curl -fsS http://127.0.0.1:19091/metrics >"$ROOT/metrics.prom"
+grep -q graph_runtime_ready "$ROOT/metrics.prom"
 
 if ! "$PYTHON" -c 'import neo4j' >/dev/null 2>&1; then
   echo "python neo4j package is required for runtime smoke" >&2
