@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RUST_MIN_STACK=33554432` (chart value `runtime.rustMinStack`). Without it,
   a `0.4.x` node can abort with `has overflowed its stack` on a normal write.
   ([issue 177](https://github.com/hydra-db/hydradb/issues/177))
+- **Local store writes after a restart.** With `CLOUD_PROVIDER=local`, a node
+  that was killed while it held the writer lease, or that took longer to stop
+  than `docker stop` allows, could not write again: every write failed with
+  `PutMode::Update not yet implemented by LocalFileSystem`, also after more
+  restarts. The local store now does conditional updates itself, so the new
+  process takes over the expired lease and writes continue (#318).
 
 ## [0.5.0] - 2026-11-18
 
