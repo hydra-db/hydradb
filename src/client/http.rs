@@ -1033,8 +1033,16 @@ fn authenticate_http(service: &ClientQueryService, headers: &HeaderMap) -> std::
 }
 
 fn http_graph_scope(headers: &HeaderMap, graph_id: String, allow_default_namespace: bool) -> std::result::Result<GraphScope, HttpApiError> {
-    let namespace = headers.get(GRAPH_NAMESPACE_HEADER).and_then(|value| value.to_str().ok());
-    hydradb_scope::http::http_graph_scope(namespace, &graph_id, allow_default_namespace).map_err(|error| match error {
+    let namespace = headers.get_all(GRAPH_NAMESPACE_HEADER).iter().map(|value| value.as_bytes());
+    hydradb_scope::http::http_graph_scope_from_header_values(namespace, &graph_id, allow_default_namespace).map_err(|error| match error {
+        HttpScopeError::InvalidNamespaceHeader(reason) => HttpApiError {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_namespace",
+            message: format!("{GRAPH_NAMESPACE_HEADER} {reason}"),
+            owner: None,
+            authenticate: false,
+            gql: None,
+        },
         HttpScopeError::MissingNamespace => HttpApiError {
             status: StatusCode::BAD_REQUEST,
             code: "missing_namespace",

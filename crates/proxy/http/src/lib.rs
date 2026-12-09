@@ -21,7 +21,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use hydradb_protocol::http::{parse_access, HttpAccess, HttpErrorBody, HttpErrorEnvelope, GRAPH_ACCESS_HEADER, GRAPH_OWNER_HEADER};
-use hydradb_scope::http::{http_graph_scope, HttpScopeError, GRAPH_NAMESPACE_HEADER};
+use hydradb_scope::http::{http_graph_scope_from_header_values, HttpScopeError, GRAPH_NAMESPACE_HEADER};
 use moka::sync::Cache;
 use pingora_core::upstreams::peer::HttpPeer;
 use pingora_error::{Error, ErrorType, Result};
@@ -295,8 +295,8 @@ impl<P: Placement> ProxyHttp for HttpProxy<P> {
         };
         let graph_id = graph_id.into_owned();
         let header = session.req_header();
-        let namespace = header.headers.get(GRAPH_NAMESPACE_HEADER).and_then(|value| value.to_str().ok());
-        let key = http_graph_scope(namespace, &graph_id, self.config.allow_default_namespace)
+        let namespace = header.headers.get_all(GRAPH_NAMESPACE_HEADER).iter().map(|value| value.as_bytes());
+        let key = http_graph_scope_from_header_values(namespace, &graph_id, self.config.allow_default_namespace)
             .and_then(|scope| Ok(RouteKey::new(&scope, &self.config.cell_id)?));
         let key = match key {
             Ok(key) => key,
@@ -308,6 +308,11 @@ impl<P: Placement> ProxyHttp for HttpProxy<P> {
                         "missing_namespace",
                         format!("{GRAPH_NAMESPACE_HEADER} header is required"),
                     )
+                    .await
+            }
+            Err(HttpScopeError::InvalidNamespaceHeader(reason)) => {
+                return self
+                    .reject(session, 400, "invalid_namespace", format!("{GRAPH_NAMESPACE_HEADER} {reason}"))
                     .await
             }
             Err(HttpScopeError::Invalid(error)) => return self.reject(session, 400, "invalid_request", error.to_string()).await,
