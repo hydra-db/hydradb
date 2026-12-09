@@ -8,3 +8,13 @@ target
 *.log
 *.svg
 *.txt
+
+# Root-level prose (README.md, CHANGELOG.md, CONTRIBUTING.md, architecture.md,
+# ...). `COPY . .` sits ahead of the application build, so editing any of these
+# invalidates that layer and rebuilds graph-node and graph-indexer from source
+# for a change that compiles to nothing.
+#
+# Root-level only: `*` does not cross a path separator, so per-crate READMEs
+# are untouched. Nothing in the build reads these files; `readme = "README.md"`
+# in Cargo.toml is packaging metadata on a `publish = false` package.
+*.md
