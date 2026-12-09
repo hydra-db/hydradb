@@ -8,6 +8,8 @@ use slatedb::object_store::{path::Path, ObjectStore};
 use slatedb::{DbTransaction, IsolationLevel};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
+#[cfg(any(feature = "query-transport", feature = "indexer-runtime"))]
+mod bearer;
 #[cfg(feature = "client-api")]
 mod client;
 mod core;
@@ -24,6 +26,11 @@ mod offline_image;
 mod query;
 mod sparse_kernel;
 
+// Public only because the binaries under `src/bin/` are separate crates from
+// this library. Not part of the API.
+#[cfg(any(feature = "query-transport", feature = "indexer-runtime"))]
+#[doc(hidden)]
+pub use bearer::constant_time_secret_eq;
 #[cfg(feature = "bolt-server")]
 pub use client::bolt::{
     BoltReadRouting, BoltRoutingServer, BoltRoutingTable, BoltRoutingTableProvider, BoltServerConfig, BoltServerHandle, ClientBoltServer,
