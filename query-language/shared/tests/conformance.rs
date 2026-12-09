@@ -207,6 +207,27 @@ async fn row_results_answer_to_the_row_cap_not_the_vertex_cap() {
             );
         }
     }
+
+    // A traversal from a bound source runs on the graph kernel, which answers
+    // with one row per reached vertex. The vertex cap still bounds the
+    // traversal, so only the row cap side applies here.
+    for dst in 11..=14 {
+        let create = format!("CREATE (s:K {{id: 10}})-[:F]->(t:K {{id: {dst}}})");
+        row_tight
+            .execute_cypher(QueryContext::new("cell-0", format!("row-cap-kernel-{dst}")), &create)
+            .await
+            .expect("seed edge");
+    }
+    for limit in [None, Some(4)] {
+        let context = QueryContext::new("cell-0", "row-cap-kernel").with_result_window(0, limit);
+        let rejected = row_tight
+            .execute_cypher_rows(context, "MATCH (s {id: 10})-[:F*1..2]->(t) RETURN t.id AS id")
+            .await;
+        assert!(
+            matches!(rejected, Err(GraphError::AdmissionRejected { .. })),
+            "kernel {limit:?}: four reached vertices must fail a row cap of three: {rejected:?}"
+        );
+    }
     vertex_tight.close().await.expect("close shard");
     row_tight.close().await.expect("close shard");
 }

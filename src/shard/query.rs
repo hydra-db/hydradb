@@ -1596,6 +1596,9 @@ impl GraphShard {
             )));
         }
         if request.projection == GraphKernelProjection::NodeId && request.edge.dst.id.is_none() && !window.is_default() && !query.distinct {
+            // The traversal checks this window against the vertex cap; the
+            // rows it answers with also answer to the row cap.
+            validate_query_result_window(window, self.limits.max_query_result_rows)?;
             let (vertices, edge_visits) = self
                 .reachable_vertices_window_in_hop_range_at(ReachableWindowRequest {
                     cell_id,
