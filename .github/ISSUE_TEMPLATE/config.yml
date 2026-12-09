@@ -1,4 +1,0 @@
-# GitHub adds its own "Report a security vulnerability" chooser entry from
-# SECURITY.md, linking to the same security policy page. A contact_link here
-# shows up as a second entry with the same destination.
-blank_issues_enabled: true
