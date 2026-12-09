@@ -1596,8 +1596,9 @@ impl GraphShard {
             )));
         }
         if request.projection == GraphKernelProjection::NodeId && request.edge.dst.id.is_none() && !window.is_default() && !query.distinct {
-            // The traversal checks this window against the vertex cap; the
-            // rows it answers with also answer to the row cap.
+            // The traversal checks this window against the vertex cap. Its rows
+            // answer to the row cap too: the limit up front, as other row
+            // windows do, and the count after, since a skip alone has no limit.
             validate_query_result_window(window, self.limits.max_query_result_rows)?;
             let (vertices, edge_visits) = self
                 .reachable_vertices_window_in_hop_range_at(ReachableWindowRequest {
@@ -1614,6 +1615,7 @@ impl GraphShard {
             self.ensure_query_scan_edges("cypher_graph_kernel_window_edge_visits", edge_visits)?;
             self.ensure_query_intermediate_rows("cypher_graph_kernel_window_rows", vertices.len())?;
             let rows = graph_kernel_node_id_rows(vertices, budget)?;
+            ensure_limit("query_result_rows", rows.len() as u64, self.limits.max_query_result_rows as u64)?;
             return Ok(Some(QueryResultSet::new(query.columns.clone(), rows)));
         }
 
