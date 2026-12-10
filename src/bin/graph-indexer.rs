@@ -1299,7 +1299,14 @@ async fn main() -> RuntimeResult<()> {
 
     let data_path = env_value("GRAPH_DATA_PATH", "graph/data")?;
     let root_scope = graph_scope()?;
-    let cells = env_value("GRAPH_CELLS", "cell-0")?
+    // graph-node falls back to GRAPH_CELL_ID, not to a fixed cell-0 (`value()`
+    // in src/bin/graph_node/config.rs). Both read the same ConfigMap, so a node
+    // given GRAPH_CELL_ID=cell-7 and no GRAPH_CELLS wrote to cell-7 while the
+    // indexer watched cell-0, found nothing and recorded the scope as skipped,
+    // with no warning. No containment check as graph-node has: an indexer
+    // serves no cell of its own, it builds for the set it is given.
+    let cell_id = env_value("GRAPH_CELL_ID", "cell-0")?;
+    let cells = env_value("GRAPH_CELLS", &cell_id)?
         .split(',')
         .map(str::trim)
         .filter(|value| !value.is_empty())
