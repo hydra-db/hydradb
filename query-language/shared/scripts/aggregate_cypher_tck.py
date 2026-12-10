@@ -202,6 +202,10 @@ def aggregate(
                 f"cleanup failure {(record['case_id'], record['engine'], record['step'], record['layer'])}: "
                 f"{record['evidence']['cleanup_failure']}"
             )
+        if record["verdict"] == "blocked":
+            errors.append(
+                f"unexpected blocked verdict {(record['case_id'], record['engine'], record['step'], record['layer'])}"
+            )
         if record["verdict"] == "skipped":
             errors.append(
                 f"unexpected skipped verdict {(record['case_id'], record['engine'], record['step'], record['layer'])}"
