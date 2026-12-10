@@ -1651,7 +1651,6 @@ fn parse_mutation_atomicity_override(body: &[u8]) -> std::result::Result<Option<
 }
 
 pub(crate) fn valid_control_bearer(headers: &HeaderMap, expected: &str) -> bool {
-    use subtle::ConstantTimeEq as _;
     let Some((scheme, supplied)) = headers
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())

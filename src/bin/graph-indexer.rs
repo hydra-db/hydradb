@@ -4888,10 +4888,7 @@ mod bearer_tests {
 
     fn authorization(value: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
-        headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(value).expect("valid header value"),
-        );
+        headers.insert(AUTHORIZATION, HeaderValue::from_str(value).expect("valid header value"));
         headers
     }
 
@@ -4904,46 +4901,28 @@ mod bearer_tests {
 
     #[test]
     fn accepts_the_configured_token() {
-        assert!(valid_wake_bearer(
-            &authorization(&format!("Bearer {TOKEN}")),
-            TOKEN
-        ));
+        assert!(valid_wake_bearer(&authorization(&format!("Bearer {TOKEN}")), TOKEN));
     }
 
     #[test]
     fn accepts_any_case_of_the_bearer_scheme() {
-        assert!(valid_wake_bearer(
-            &authorization(&format!("bearer {TOKEN}")),
-            TOKEN
-        ));
-        assert!(valid_wake_bearer(
-            &authorization(&format!("BEARER {TOKEN}")),
-            TOKEN
-        ));
+        assert!(valid_wake_bearer(&authorization(&format!("bearer {TOKEN}")), TOKEN));
+        assert!(valid_wake_bearer(&authorization(&format!("BEARER {TOKEN}")), TOKEN));
     }
 
     #[test]
     fn rejects_a_wrong_token_of_the_same_length() {
         let wrong = same_length_wrong_token();
         assert_eq!(wrong.len(), TOKEN.len());
-        assert!(!valid_wake_bearer(
-            &authorization(&format!("Bearer {wrong}")),
-            TOKEN
-        ));
+        assert!(!valid_wake_bearer(&authorization(&format!("Bearer {wrong}")), TOKEN));
     }
 
     #[test]
     fn rejects_shorter_and_longer_tokens() {
         let shorter = &TOKEN[..TOKEN.len() - 1];
         let longer = format!("{TOKEN}x");
-        assert!(!valid_wake_bearer(
-            &authorization(&format!("Bearer {shorter}")),
-            TOKEN
-        ));
-        assert!(!valid_wake_bearer(
-            &authorization(&format!("Bearer {longer}")),
-            TOKEN
-        ));
+        assert!(!valid_wake_bearer(&authorization(&format!("Bearer {shorter}")), TOKEN));
+        assert!(!valid_wake_bearer(&authorization(&format!("Bearer {longer}")), TOKEN));
     }
 
     #[test]
@@ -4953,18 +4932,12 @@ mod bearer_tests {
 
     #[test]
     fn rejects_an_empty_expected_token() {
-        assert!(!valid_wake_bearer(
-            &authorization(&format!("Bearer {TOKEN}")),
-            ""
-        ));
+        assert!(!valid_wake_bearer(&authorization(&format!("Bearer {TOKEN}")), ""));
     }
 
     #[test]
     fn rejects_a_non_bearer_scheme() {
-        assert!(!valid_wake_bearer(
-            &authorization(&format!("Basic {TOKEN}")),
-            TOKEN
-        ));
+        assert!(!valid_wake_bearer(&authorization(&format!("Basic {TOKEN}")), TOKEN));
     }
 
     #[test]
