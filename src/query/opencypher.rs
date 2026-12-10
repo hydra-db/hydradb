@@ -739,10 +739,14 @@ fn split_top_level_union(query: &str) -> Result<Option<TopLevelUnion<'_>>> {
     let mut separators = Vec::new();
     let mut delimiters = Vec::new();
     let mut index = 0;
+    // Last byte of the previous token. Comments and whitespace are not tokens,
+    // so `n./* c */union` still sees the `.` before `union`.
+    let mut previous_token = None;
 
     while index < bytes.len() {
         match bytes[index] {
             b'\'' | b'"' | b'`' => {
+                previous_token = Some(bytes[index]);
                 index = skip_quoted_cypher_token(bytes, index);
             }
             b'/' if bytes.get(index + 1) == Some(&b'/') => {
@@ -752,10 +756,12 @@ fn split_top_level_union(query: &str) -> Result<Option<TopLevelUnion<'_>>> {
                 index = skip_block_comment(bytes, index + 2);
             }
             b'(' | b'[' | b'{' => {
+                previous_token = Some(bytes[index]);
                 delimiters.push(bytes[index]);
                 index += 1;
             }
             b')' | b']' | b'}' => {
+                previous_token = Some(bytes[index]);
                 if delimiters
                     .last()
                     .is_some_and(|open| matches!((*open, bytes[index]), (b'(', b')') | (b'[', b']') | (b'{', b'}')))
@@ -766,7 +772,9 @@ fn split_top_level_union(query: &str) -> Result<Option<TopLevelUnion<'_>>> {
             }
             current if delimiters.is_empty() && is_cypher_identifier_start(current) => {
                 let end = scan_cypher_identifier(bytes, index);
-                if query[index..end].eq_ignore_ascii_case("UNION") && is_union_separator_token(bytes, index, end) {
+                let is_separator = query[index..end].eq_ignore_ascii_case("UNION") && is_union_separator_token(bytes, previous_token, end);
+                previous_token = Some(bytes[end - 1]);
+                if is_separator {
                     let mut separator_end = end;
                     let next = skip_cypher_trivia(bytes, end);
                     let union_all = if bytes.get(next).is_some_and(|value| is_cypher_identifier_start(*value)) {
@@ -792,7 +800,12 @@ fn split_top_level_union(query: &str) -> Result<Option<TopLevelUnion<'_>>> {
                     index = end;
                 }
             }
-            _ => index += 1,
+            current => {
+                if !current.is_ascii_whitespace() {
+                    previous_token = Some(current);
+                }
+                index += 1;
+            }
         }
     }
 
@@ -825,10 +838,9 @@ fn split_top_level_union(query: &str) -> Result<Option<TopLevelUnion<'_>>> {
     Ok(Some(TopLevelUnion { arms, union_all }))
 }
 
-fn is_union_separator_token(bytes: &[u8], start: usize, end: usize) -> bool {
-    let previous = bytes[..start].iter().rev().copied().find(|value| !value.is_ascii_whitespace());
-    let next = bytes[end..].iter().copied().find(|value| !value.is_ascii_whitespace());
-    !previous.is_some_and(|value| matches!(value, b'$' | b'.' | b':')) && next != Some(b'.')
+fn is_union_separator_token(bytes: &[u8], previous_token: Option<u8>, end: usize) -> bool {
+    let next = bytes.get(skip_cypher_trivia(bytes, end)).copied();
+    !previous_token.is_some_and(|value| matches!(value, b'$' | b'.' | b':')) && next != Some(b'.')
 }
 
 fn is_cypher_identifier_start(value: u8) -> bool {
@@ -5438,5 +5450,49 @@ fn parse_error(reason: impl Into<String>) -> GraphError {
     GraphError::QueryParse {
         dialect: "OpenCypher",
         reason: reason.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn union_arms(query: &str) -> Option<Vec<&str>> {
+        split_top_level_union(query).expect("query splits").map(|union| union.arms)
+    }
+
+    #[test]
+    fn property_named_union_is_not_a_separator() {
+        assert_eq!(union_arms("MATCH (n {id: 1}) RETURN n.union"), None);
+        assert_eq!(union_arms("MATCH (n {id: 1}) RETURN n . union"), None);
+    }
+
+    #[test]
+    fn comment_between_dot_and_union_is_not_a_separator() {
+        assert_eq!(union_arms("MATCH (n {id: 1}) RETURN n./* comment */union"), None);
+        assert_eq!(union_arms("MATCH (n {id: 1}) RETURN n. /* a */ /* b */ union"), None);
+        assert_eq!(union_arms("MATCH (n {id: 1}) RETURN n.// comment\nunion"), None);
+        assert_eq!(union_arms("MATCH (n:/* comment */union) RETURN n.id"), None);
+        assert_eq!(union_arms("MATCH (n {id: 1}) RETURN $/* comment */union"), None);
+    }
+
+    #[test]
+    fn comment_between_union_and_dot_is_not_a_separator() {
+        assert_eq!(union_arms("MATCH (union {id: 1}) RETURN union/* comment */.id"), None);
+    }
+
+    #[test]
+    fn comments_around_a_real_union_still_split() {
+        assert_eq!(
+            union_arms("MATCH (a {id: 1}) RETURN a.id /* left */ UNION /* right */ MATCH (b {id: 2}) RETURN b.id"),
+            Some(vec![
+                "MATCH (a {id: 1}) RETURN a.id /* left */",
+                "/* right */ MATCH (b {id: 2}) RETURN b.id"
+            ])
+        );
+        assert_eq!(
+            union_arms("MATCH (a {id: 1}) RETURN a.name /* n. */ UNION ALL MATCH (b {id: 2}) RETURN b.name"),
+            Some(vec!["MATCH (a {id: 1}) RETURN a.name /* n. */", "MATCH (b {id: 2}) RETURN b.name"])
+        );
     }
 }
