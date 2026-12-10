@@ -48,7 +48,6 @@ programs and install folders must all belong to that version.
 From the repository root:
 
 ```sh
-just test-pg-graph
 just check-pg-graph
 just pg-build 18
 just pg-check 18
