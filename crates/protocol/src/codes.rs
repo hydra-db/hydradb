@@ -32,6 +32,14 @@ pub const TRANSACTION_TERMINATED: &str = "Neo.TransientError.Transaction.Termina
 pub const TRANSACTION_INVALID: &str = "Neo.ClientError.Transaction.Invalid";
 /// A bookmark the node has not caught up to within the wait budget.
 pub const BOOKMARK_TIMEOUT: &str = "Neo.TransientError.Transaction.BookmarkTimeout";
+/// The snapshot a read was built on was invalidated by a concurrent update
+/// while it ran. A fresh attempt reads the new snapshot and will very likely
+/// succeed.
+pub const TRANSACTION_OUTDATED: &str = "Neo.TransientError.Transaction.Outdated";
+/// The epoch a read asked for has been compacted away. Resubmitting the same
+/// epoch cannot succeed, but a driver's managed-transaction retry runs as a
+/// fresh transaction function and acquires a new one.
+pub const TRANSACTION_LEASE_EXPIRED: &str = "Neo.TransientError.Transaction.LeaseExpired";
 /// Admission refused the request; transient.
 pub const RESOURCE_EXHAUSTED: &str = "Neo.TransientError.General.MemoryPoolOutOfMemoryError";
 /// Authenticated, but not allowed this scope.
