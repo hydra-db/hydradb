@@ -14,6 +14,9 @@ POLICY = ROOT / "query-language" / "cypher" / "tck" / "divergences.json"
 CAPABILITIES = ROOT / "query-language" / "cypher" / "tck" / "capabilities.json"
 EXPECTED_ENGINES = {"legacy", "experimental"}
 EXPECTED_LAYERS = {"parser", "semantics", "execution", "diagnostics"}
+# The harness evaluates layers in this order. A layer is `blocked` when an
+# earlier layer of the same step failed, so it had no input to check.
+LAYER_ORDER = ("parser", "semantics", "execution", "diagnostics")
 EXPECTED_VERDICTS = {"pass", "fail", "blocked", "not_applicable", "unsupported", "skipped"}
 FAILURE_VERDICTS = {"fail"}
 
@@ -38,6 +41,20 @@ def signature(records: list[dict]) -> str:
         if record["verdict"] in FAILURE_VERDICTS
     ]
     return "sha256:" + hashlib.sha256(canonical(evidence).encode()).hexdigest()
+
+
+def blocked_by_earlier_failure(record: dict, step_verdicts: dict[tuple, dict[str, str]]) -> bool:
+    """Accept a blocked layer only when an earlier layer of the same step failed.
+
+    The failed layer is still checked against the divergence policy, so the
+    blocked layer cannot hide an unexpected failure. A blocked layer with no
+    failed layer before it (for example a blocked parser layer) is rejected.
+    """
+    if record["layer"] not in LAYER_ORDER:
+        return False
+    verdicts = step_verdicts.get((record["case_id"], record["engine"], record["step"]), {})
+    earlier = LAYER_ORDER[: LAYER_ORDER.index(record["layer"])]
+    return any(verdicts.get(layer) in FAILURE_VERDICTS for layer in earlier)
 
 
 def aggregate(
@@ -188,6 +205,10 @@ def aggregate(
     for key in entries.keys() - grouped_policy.keys():
         errors.append(f"unobserved divergence {key}")
 
+    step_verdicts: dict[tuple, dict[str, str]] = defaultdict(dict)
+    for record in records:
+        step_verdicts[(record["case_id"], record["engine"], record["step"])][record["layer"]] = record["verdict"]
+
     unsupported_actual: dict[tuple[str, str], set[str]] = defaultdict(set)
     for record in records:
         if record["verdict"] == "unsupported":
@@ -202,7 +223,7 @@ def aggregate(
                 f"cleanup failure {(record['case_id'], record['engine'], record['step'], record['layer'])}: "
                 f"{record['evidence']['cleanup_failure']}"
             )
-        if record["verdict"] == "blocked":
+        if record["verdict"] == "blocked" and not blocked_by_earlier_failure(record, step_verdicts):
             errors.append(
                 f"unexpected blocked verdict {(record['case_id'], record['engine'], record['step'], record['layer'])}"
             )
