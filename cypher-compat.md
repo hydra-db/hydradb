@@ -18,7 +18,7 @@ accepted.
 |---|---|
 | `MATCH` | Yes, one or more path patterns, directed, one relationship type each |
 | `OPTIONAL MATCH` | Yes for reads, rejected in mutations |
-| `WHERE` | Yes, boolean combinations of property comparisons |
+| `WHERE` | Yes, boolean combinations of property comparisons, `IN` and `IS NULL` |
 | `RETURN` | Yes, property projections and aggregates, with alias, `DISTINCT`, `ORDER BY`, `SKIP`, `LIMIT` |
 | `WITH` | Pass-through only, no aliases and no filtering |
 | `CREATE` | Yes, one or more relationship paths |
@@ -64,9 +64,11 @@ when omitted, and must not exceed the maximum.
 
 ### WHERE
 
-Boolean combinations of property comparisons, using `AND`, `OR` and `NOT`.
+Boolean combinations of property predicates, using `AND`, `OR` and `NOT`.
 
 Comparison operators: `=`, `<>`, `<`, `>`, `<=`, `>=`, and `STARTS WITH`.
+
+Membership and null tests: `IN`, `IS NULL` and `IS NOT NULL`.
 
 ```cypher
 MATCH (s:Score) WHERE s.score > 3.0 RETURN s.id AS score_id ORDER BY score_id
@@ -76,9 +78,34 @@ MATCH (s:Source) WHERE s.thread_id STARTS WITH $prefix RETURN s.id
 
 `STARTS WITH` needs a string literal or a parameter on the right.
 
-`IN`, `ENDS WITH`, `CONTAINS` and `IS NULL` are not supported. All four are
-rejected with the same message, that `WHERE` supports boolean combinations of
-property comparisons.
+```cypher
+MATCH (n:Entity) WHERE n.score IN [10, 20] RETURN n.id
+MATCH (n:Entity) WHERE n.score IN $scores RETURN n.id
+MATCH (n:Entity) WHERE n.score IS NULL RETURN n.id
+MATCH (n:Entity) WHERE n.score IS NOT NULL RETURN n.id
+```
+
+`IN` takes one of three things on the right:
+
+- An inline list of integer, float, boolean or string literals. An element can
+  also be a parameter, but not a property such as `n.id`.
+- A list parameter. A scalar parameter is accepted too, and is treated as a
+  list with one element.
+- A property that holds a list, as in `n.id IN m.member_ids`. If the property
+  holds a value that is not a list, the query fails when it runs.
+
+An inline list or a list parameter can hold up to 10,000 values. `IN []`
+matches nothing.
+
+`IS NULL` is true when the node does not have the property, and `IS NOT NULL`
+is true when it does.
+
+A missing property makes a comparison or an `IN` test unknown, not false, and
+`NOT` keeps it unknown. So `WHERE NOT n.score IN [10, 20]` does not return a
+node that has no `score`. Add `OR n.score IS NULL` to include those nodes.
+
+`ENDS WITH` and `CONTAINS` are not supported. Both are rejected with the same
+message, that `WHERE` supports boolean combinations of property comparisons.
 
 ### RETURN
 
@@ -263,7 +290,7 @@ Rejected at parse time, with the reason in the error:
 - `WITH` that aliases, filters, orders, or drops a binding
 - Aggregate arguments marked `DISTINCT`, and `count(DISTINCT *)`
 - Aggregates beyond `count`, `sum`, `avg` and `collect`, so no `min` or `max`
-- `IN`, `ENDS WITH`, `CONTAINS` and `IS NULL` in `WHERE`
+- `ENDS WITH` and `CONTAINS` in `WHERE`
 - `MATCH` hints
 - Nested unions, mixed `UNION` and `UNION ALL`, and unions containing writes
 - Variable-length relationships in `CREATE` and `MERGE`
