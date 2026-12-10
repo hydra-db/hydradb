@@ -37,9 +37,10 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::Instrument as _;
 
 #[cfg(feature = "query-transport")]
+use crate::constant_time_secret_eq;
+#[cfg(feature = "query-transport")]
 use crate::QueryCancellationToken;
 use crate::QueryFailureReason;
-#[cfg(feature = "query-transport")]
 use crate::{
     constant_time_secret_eq, AtomicDurationHistogram, DurationHistogramSnapshot, GraphId,
     GraphScope, NamespacePath,
