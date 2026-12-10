@@ -180,6 +180,16 @@ class AggregateGateTests(unittest.TestCase):
         self.write_fixture(mutate)
         self.assertTrue(any("adapter failure" in error and "process_timeout" in error for error in self.aggregate()))
 
+    def test_blocked_verdict_without_adapter_failure_fails(self) -> None:
+        def mutate(engine, inventory, records):
+            if engine == "legacy":
+                for record in records:
+                    record["verdict"] = "blocked"
+                    record["evidence"] = {}
+
+        self.write_fixture(mutate)
+        self.assertTrue(any("unexpected blocked verdict" in error for error in self.aggregate()))
+
     def test_cleanup_failure_fails(self) -> None:
         self.write_fixture(
             lambda engine, inventory, records: records[0]["evidence"].update(cleanup_failure="close failed")
