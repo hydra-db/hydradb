@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 description = "Who the turbolay proxy routes to: backend membership and the proxy replica set, published as one snapshot"
+license.workspace = true
 publish = false
 
 # Knows nothing of routing or protocols. It publishes a `RouteSnapshot` on a

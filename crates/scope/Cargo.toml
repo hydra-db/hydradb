@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 description = "Graph scope identity for HydraDB: ids, namespace paths and the client protocol spellings of a scope"
+license.workspace = true
 publish = false
 
 # No dependency on `hydradb`, so anything outside the kernel, such as the

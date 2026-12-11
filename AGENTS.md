@@ -73,7 +73,7 @@ CI is Linux and sets these elsewhere, so a bare `cargo` line that passes in CI
 fails on macOS. `just --list` shows every recipe. Common ones:
 
 ```bash
-just native-check   # verify native libs; silent + exit 0 means pass
+just native-check   # verify native libs; names each missing one
 just check          # compile every default-feature target
 just test           # library tests
 just ci             # full CI-equivalent set (long)
@@ -143,7 +143,15 @@ sudo apt-get update
 sudo apt-get install -y build-essential clang libclang-dev cmake pkg-config \
   libcypher-parser-dev libgraphblas-dev python3-venv curl git
 cargo install just --locked
+
+# No distro packages LAGraph. Build it once, and keep LAGRAPH_LIB_DIR exported.
+bash scripts/install_lagraph.sh "$HOME/.local/lagraph"
+export LAGRAPH_LIB_DIR="$HOME/.local/lagraph/lib"
 ```
+
+Without `sudo`, follow "Ubuntu without sudo" in `README.md`. It writes the
+library paths to `$HOME/.local/hydradb-deps/env.sh`, which the step 3
+environment file loads. Source that file before `just native-check` too.
 
 `libcypher-parser` is not in homebrew-core; the `cleishm/neo4j/` prefix adds the
 tap.
@@ -160,8 +168,10 @@ toolchain works; `rust-toolchain.toml` pins `channel = "stable"`.
 just native-check
 ```
 
-Silence and exit 0 mean both resolved. It compiles nothing: it runs
-`pkg-config --exists cypher-parser` and a `test -f` for `libgraphblas`. Do not
+Exit 0 and `native-check: cypher-parser, GraphBLAS and LAGraph found` mean
+all three resolved. It compiles nothing. On failure it prints one `missing:`
+line for each library it cannot find, with the fix. It looks in
+`GRAPHBLAS_LIB_DIR` and `LAGRAPH_LIB_DIR` first, as `build.rs` does. Do not
 proceed past a failure here — everything after it will fail more confusingly.
 
 ### 3. Write the environment file
@@ -179,6 +189,14 @@ export CLOUD_PROVIDER=local        # only for running examples directly;
 export LOCAL_PATH=/tmp/sgk-store   #   runtime_smoke.sh self-configures
 export RUST_MIN_STACK=33554432     # every platform; the node aborts without it
 export SGK_VENV=/tmp/sgk-venv      # created in step 5; used by steps 6 and 8
+# Linux without sudo: the library paths from README.md "Ubuntu without sudo".
+if [ -f "$HOME/.local/hydradb-deps/env.sh" ]; then
+  . "$HOME/.local/hydradb-deps/env.sh"
+fi
+# Linux: LAGraph from step 1.
+if [ -d "$HOME/.local/lagraph/lib" ]; then
+  export LAGRAPH_LIB_DIR="$HOME/.local/lagraph/lib"
+fi
 # macOS: scripts call cargo directly and miss the justfile's exports.
 # On Linux apt already puts these on the default search paths.
 if command -v brew >/dev/null; then

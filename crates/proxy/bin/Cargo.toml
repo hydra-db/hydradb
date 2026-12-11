@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 description = "The turbolay proxy: one Bolt and HTTP endpoint in front of every graph-node"
+license.workspace = true
 publish = false
 
 # Wiring only: config, the pingora server, the admin endpoint and TLS. Every

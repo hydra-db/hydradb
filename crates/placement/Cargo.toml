@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 description = "Rendezvous placement and node liveness for HydraDB cell writers"
+license.workspace = true
 publish = false
 
 # Still no dependency on `hydradb`: placement must not know about

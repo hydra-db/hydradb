@@ -334,18 +334,81 @@ test-experimental-cypher:
 
 
 
-# Verify native libraries required by Rust FFI crates.
+# Verify native libraries required by Rust FFI crates. Names each missing
+# library and how to fix it. Searches where build.rs and the linker search:
+# GRAPHBLAS_LIB_DIR and LAGRAPH_LIB_DIR first, then pkg-config, LIBRARY_PATH,
+# the system linker cache, and Homebrew's suite-sparse.
 native-check:
     #!/usr/bin/env bash
-    set -euo pipefail
-    pkg-config --exists cypher-parser
-    if command -v ldconfig >/dev/null 2>&1; then
-      ldconfig -p | grep -qi libgraphblas
-    elif command -v brew >/dev/null 2>&1; then
-      test -f "$(brew --prefix suite-sparse)/lib/libgraphblas.dylib"
-    else
-      test -f /opt/homebrew/lib/libgraphblas.dylib || test -f /usr/local/lib/libgraphblas.dylib
+    set -uo pipefail
+    missing=0
+    # has_lib <dir> <name>: true if <dir> holds a file that `-l<name>` links:
+    # lib<name>.so, .a or .dylib. A versioned runtime file alone (for example
+    # libgraphblas.so.7 without the -dev package) does not link, so it fails.
+    has_lib() {
+      [ -n "$1" ] || return 1
+      local file
+      for file in "$1/lib$2.so" "$1/lib$2.a" "$1/lib$2.dylib"; do
+        [ -e "$file" ] && return 0
+      done
+      return 1
+    }
+    # find_lib <name> <override variable> <pkg-config name>...
+    find_lib() {
+      local name="$1" override="$2" dir package
+      shift 2
+      if [ -n "${!override:-}" ]; then
+        if has_lib "${!override}" "$name"; then return 0; fi
+        echo "native-check: $override=${!override} has no lib$name" >&2
+      fi
+      for package in "$@"; do
+        for dir in $(pkg-config --libs-only-L "$package" 2>/dev/null | tr ' ' '\n' | sed -n 's/^-L//p'); do
+          has_lib "$dir" "$name" && return 0
+        done
+      done
+      local -a search_dirs=()
+      IFS=: read -ra search_dirs <<<"${LIBRARY_PATH:-}"
+      for dir in ${search_dirs[@]+"${search_dirs[@]}"}; do
+        has_lib "$dir" "$name" && return 0
+      done
+      # The linker cache lists runtime files; check their directories for a
+      # linkable file, and the default library directories too.
+      if command -v ldconfig >/dev/null 2>&1; then
+        for dir in $(ldconfig -p 2>/dev/null | awk -v lib="lib$name." 'index($1, lib) == 1 { sub("/[^/]*$", "", $NF); print $NF }' | sort -u); do
+          has_lib "$dir" "$name" && return 0
+        done
+      fi
+      for dir in "/usr/lib/$(gcc -dumpmachine 2>/dev/null)" /usr/lib /usr/lib64 /lib; do
+        has_lib "$dir" "$name" && return 0
+      done
+      if command -v brew >/dev/null 2>&1; then
+        has_lib "$(brew --prefix suite-sparse 2>/dev/null)/lib" "$name" && return 0
+      fi
+      has_lib /opt/homebrew/lib "$name" || has_lib /usr/local/lib "$name"
+    }
+    if ! pkg-config --exists cypher-parser; then
+      echo "missing: libcypher-parser (pkg-config cannot find cypher-parser.pc)" >&2
+      echo "  fix: install libcypher-parser-dev (Ubuntu) or cleishm/neo4j/libcypher-parser (Homebrew)," >&2
+      echo "       or add the directory that holds cypher-parser.pc to PKG_CONFIG_PATH" >&2
+      missing=1
     fi
+    if ! find_lib graphblas GRAPHBLAS_LIB_DIR GraphBLAS graphblas; then
+      echo "missing: SuiteSparse GraphBLAS (libgraphblas)" >&2
+      echo "  fix: install libgraphblas-dev (Ubuntu) or suite-sparse (Homebrew)," >&2
+      echo "       or set GRAPHBLAS_LIB_DIR to the directory that holds libgraphblas" >&2
+      missing=1
+    fi
+    if ! find_lib lagraph LAGRAPH_LIB_DIR LAGraph; then
+      echo "missing: LAGraph (liblagraph); Ubuntu has no package for it" >&2
+      echo "  fix: bash scripts/install_lagraph.sh \"\$HOME/.local/lagraph\"" >&2
+      echo "       then export LAGRAPH_LIB_DIR=\"\$HOME/.local/lagraph/lib\"" >&2
+      missing=1
+    fi
+    if [ "$missing" -ne 0 ]; then
+      echo "native-check failed; see README.md, section Prerequisites" >&2
+      exit 1
+    fi
+    echo "native-check: cypher-parser, GraphBLAS and LAGraph found"
 
 # Ordered as `ci.yml` orders it: format, then every lint, then the compile-only
 # configurations, then the tests. Lints first because they are the cheapest way

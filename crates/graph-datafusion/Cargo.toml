@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 description = "DataFusion graph logical and physical execution extensions"
+license.workspace = true
 publish = false
 
 [dependencies]

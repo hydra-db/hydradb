@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 description = "Buddy WAL: the owner's durable WAL frontier, streamed to replica graph-nodes"
+license.workspace = true
 publish = false
 
 # No dependency on `hydradb`, `hydradb-graph-slate` or SlateDB: this crate owns

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 description = "The turbolay proxy's Bolt adapter: terminates client sessions, answers ROUTE, pools backend connections and relays units of work"
+license.workspace = true
 publish = false
 
 # No pingora types. The session runs over any `AsyncRead + AsyncWrite`, so tests

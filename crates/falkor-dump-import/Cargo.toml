@@ -3,6 +3,7 @@ name = "falkor-dump-import"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
+license.workspace = true
 publish = false
 
 # The offline graph-store builder shares this crate's sorter and finalize

@@ -23,6 +23,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PutMode::Update not yet implemented by LocalFileSystem`, also after more
   restarts. The local store now does conditional updates itself, so the new
   process takes over the expired lease and writes continue (#318).
+- **Docker quickstart on Linux without sudo.** The README `docker run` now
+  runs the node as your own user with one `.hydradb` mount, so it can read the
+  `0600` token and you can delete everything it writes. The README also shows
+  how to stop and remove it, and what the anonymous usage report sends and how
+  to turn it off.
+- **Source prerequisites.** The README lists LAGraph, a path without `sudo`,
+  and the `*_LIB_DIR` overrides. `just native-check` names each missing
+  library (now also LAGraph) and its fix.
+- **Clearer CREATE and count errors.** A `CREATE` or `MERGE` node without an
+  integer `id` now says that it needs an integer `id` property and shows an
+  example. `count(n)` on a bare variable names the variable instead of
+  listing literal forms.
+- **Version in logs and usage reports.** `graph-node` logged and reported
+  version `0.1.0` (a crate version). It now uses the release version.
+- **License metadata.** Every workspace crate declares `Elastic-2.0`,
+  `LICENSE` is the plain ELv2 text, and the image label
+  `org.opencontainers.image.licenses` is `Elastic-2.0`, not `NOASSERTION`.
 
 ## [0.5.0] - 2026-11-18
 

@@ -14,6 +14,7 @@ S3-compatible storage is the source of truth; query nodes and indexers hold
 only disposable cache in memory and on local SSD, so they scale and restart
 without moving the graph.
 
+HydraDB is source-available under the [Elastic License 2.0](#license).
 Join the community on [Discord](https://discord.gg/HcBKJHXmnu). Contributions
 start with an approved issue; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -89,29 +90,49 @@ is `graph-node`. Use `0.5.0` or later: a `0.4.x` node can abort with
 plaintext development node on a local directory:
 
 ```bash
-mkdir -p .hydradb/store
+mkdir -p .hydradb/store .hydradb/cache
 printf '%s\n' 'local-development-token-32-bytes' > .hydradb/auth-token
 chmod 600 .hydradb/auth-token
 
-docker run -d --name hydradb \
+docker run -d --name hydradb --user "$(id -u):$(id -g)" \
   -p 127.0.0.1:7687:7687 -p 127.0.0.1:8443:8443 -p 127.0.0.1:9090:9090 \
-  -v "$PWD/.hydradb/store:/data" \
-  -v "$PWD/.hydradb/auth-token:/run/secrets/auth-token:ro" \
-  -e CLOUD_PROVIDER=local -e LOCAL_PATH=/data \
+  -v "$PWD/.hydradb:/hydradb" \
+  -e CLOUD_PROVIDER=local -e LOCAL_PATH=/hydradb/store \
+  -e GRAPH_DATA_CACHE_DIR=/hydradb/cache \
   -e GRAPH_NAMESPACE=default -e GRAPH_ID=default \
   -e GRAPH_CELL_ID=cell-0 -e GRAPH_CELLS=cell-0 -e GRAPH_NODE_ID=node-0 \
   -e GRAPH_ADVERTISED_BOLT_ADDR=127.0.0.1:7687 \
   -e GRAPH_BOLT_NODE_ADDRESSES=node-0=127.0.0.1:7687 \
-  -e GRAPH_AUTH_TOKEN_FILE=/run/secrets/auth-token -e GRAPH_ALLOW_PLAINTEXT=true \
+  -e GRAPH_AUTH_TOKEN_FILE=/hydradb/auth-token -e GRAPH_ALLOW_PLAINTEXT=true \
   ghcr.io/hydra-db/hydradb:latest
 
-curl -fsS http://127.0.0.1:9090/readyz && echo READY
+for i in $(seq 30); do curl -fsS http://127.0.0.1:9090/readyz >/dev/null 2>&1 && break; sleep 1; done
+curl -fsS http://127.0.0.1:9090/readyz >/dev/null && echo READY || docker logs hydradb
 ```
 
-Ports, token, and namespace match [Run a local node](#run-a-local-node), so its
-`curl` examples work unchanged. Bolt clients use any non-empty username and the
-token as the password. The graph persists in `.hydradb/store` across
-`docker rm`; delete the directory to start over.
+The node runs as your own user (`--user`), so it can read the `0600` token,
+and every file it writes in `.hydradb` belongs to you. No `sudo` or `chown` is
+necessary. Ports, token, and namespace match
+[Run a local node](#run-a-local-node), so its `curl` examples work unchanged.
+Bolt clients use any non-empty username and the token as the password. The
+graph persists in `.hydradb/store` across `docker rm`.
+
+To stop the node and remove everything it created:
+
+```bash
+docker rm -f hydradb
+rm -rf .hydradb
+docker image rm ghcr.io/hydra-db/hydradb:latest   # optional: the image too
+```
+
+An older version of this recipe ran the node as uid `10001`, so its
+`.hydradb/store` belongs to that uid and `rm` fails with `Permission denied`.
+Delete it through the image (root in the container) before `rm -rf .hydradb`:
+
+```bash
+docker run --rm -v "$PWD/.hydradb:/hydradb" --user 0:0 --entrypoint rm \
+  ghcr.io/hydra-db/hydradb:latest -rf /hydradb/store
+```
 
 The token is readable only by its owner, and the ports are published on
 loopback only, so nothing outside this machine can reach the node. This recipe
@@ -120,37 +141,110 @@ generate a unique random value, keep it out of docs and shell history, deliver
 it through a secret manager (the [Helm chart](#kubernetes) mounts it from a
 Kubernetes Secret), and turn TLS back on by dropping `GRAPH_ALLOW_PLAINTEXT`.
 
-The container runs as uid `10001`. Docker Desktop maps bind-mount ownership for
-you. On Linux, hand both mounts to that uid first, or the node exits with
-`Permission denied` on the store or the `0600` token:
-
-```bash
-sudo chown -R 10001:10001 .hydradb/store .hydradb/auth-token
-```
-
-Don't use `--user` instead: the image's cache directory is owned by `10001`,
-and the node exits with `Permission denied`. Change `GRAPH_ADVERTISED_BOLT_ADDR`
-and `GRAPH_BOLT_NODE_ADDRESSES` if clients reach the node by another address.
+Keep `--user`. Without it, the container runs as uid `10001`, which on Linux
+cannot read your `0600` token or write to `.hydradb`, and the node exits with
+`Permission denied`. With rootless Docker, use `--user 0:0` instead: root in
+the container is your own user on the host. Change `GRAPH_ADVERTISED_BOLT_ADDR` and
+`GRAPH_BOLT_NODE_ADDRESSES` if clients reach the node by another address.
 
 The image also ships `graph-indexer` and `falkor-dump-import` (use
 `--entrypoint`), and is built with the DataFusion engine and OTLP export. For
 production, use the [Helm chart](#kubernetes), which defaults to this image.
 
+### Telemetry
+
+`graph-node` sends an anonymous usage report to
+`https://telemetry.hydradb.com/v1/usage`. It is on by default. The first
+report goes 10 minutes after start, then one each hour, and a last one at a
+clean shutdown. To turn it off, add
+`-e GRAPH_USAGE_REPORT_ENABLED=false` to `docker run` (or export it before
+`cargo run`). When it is off, the node sends nothing.
+
+A report holds:
+
+- a random install ID (kept in the store), and a random ID for each process
+- the version and commit, OS, CPU architecture, object store type, and
+  default Cypher engine
+- the live node count and the cell count
+- counts of queries, failures by error class, and latency histograms
+- per-operator totals of the experimental engine, and when the first query
+  succeeded or failed
+
+It never holds query text, parameters, labels, relationship types, property
+names or values, graph, namespace, cell, node or pod names, IP addresses, or
+credentials. The full list and the delivery rules are in
+[crates/usage-report/README.md](crates/usage-report/README.md).
+
 ### Prerequisites
 
-Building from source needs Rust 1.99+, a C/C++ toolchain, `libcypher-parser`,
-and SuiteSparse GraphBLAS. [`just`](https://github.com/casey/just) runs the
-recipes. On Ubuntu or WSL:
+Building from source needs Rust 1.99+, a C/C++ toolchain, clang and libclang,
+CMake, pkg-config, `libcypher-parser`, SuiteSparse GraphBLAS, and LAGraph.
+[`just`](https://github.com/casey/just) runs the recipes
+(`cargo install just --locked` if your system has no package). On Ubuntu or
+WSL:
 
 ```bash
 sudo apt-get install -y build-essential clang libclang-dev cmake pkg-config \
   libcypher-parser-dev libgraphblas-dev curl git python3 python3-venv
 ```
 
+Ubuntu has no LAGraph package. From the repository root (see
+[Build and verify](#build-and-verify)), build it into a directory that you own,
+and point the build at it:
+
+```bash
+bash scripts/install_lagraph.sh "$HOME/.local/lagraph"
+export LAGRAPH_LIB_DIR="$HOME/.local/lagraph/lib"
+```
+
 On macOS: `brew install just cmake pkg-config llvm suite-sparse` and
-`brew install cleishm/neo4j/libcypher-parser`. Install Rust from
-[rustup.rs](https://rustup.rs), not Homebrew. [AGENTS.md](AGENTS.md) has the full
-native-dependency setup and the common build and startup failure modes.
+`brew install cleishm/neo4j/libcypher-parser`. Homebrew's `suite-sparse`
+includes LAGraph. Install Rust from [rustup.rs](https://rustup.rs), not
+Homebrew. [AGENTS.md](AGENTS.md) has the full native-dependency setup and the
+common build and startup failure modes.
+
+#### Ubuntu without sudo
+
+If you cannot use `sudo`, but the compilers and tools in the `apt-get` line
+above are already installed, unpack the two libraries into a directory that
+you own:
+
+```bash
+deps="$HOME/.local/hydradb-deps"
+mkdir -p "$deps"
+(cd "$deps" &&
+  apt-get download libcypher-parser-dev libcypher-parser8 libgraphblas-dev libgraphblas7 &&
+  for deb in ./*.deb; do dpkg-deb -x "$deb" .; done)
+libdir="$deps/usr/lib/$(gcc -dumpmachine)"
+sed -i "s|^prefix=.*|prefix=$deps/usr|" "$libdir/pkgconfig/cypher-parser.pc"
+
+cat > "$deps/env.sh" <<EOF
+export PKG_CONFIG_PATH="$libdir/pkgconfig"
+export GRAPHBLAS_LIB_DIR="$libdir" LD_LIBRARY_PATH="$libdir"
+export BINDGEN_EXTRA_CLANG_ARGS="-I$deps/usr/include"
+export CMAKE_PREFIX_PATH="$deps/usr"
+EOF
+. "$deps/env.sh"
+```
+
+Then build LAGraph as shown above. In each new shell that builds or runs
+`graph-node`, run `. "$HOME/.local/hydradb-deps/env.sh"` and export
+`LAGRAPH_LIB_DIR` again: `LD_LIBRARY_PATH` is also necessary at run time.
+
+#### Library locations
+
+The build finds each library on the default system paths, with pkg-config, or
+with Homebrew. To use a library from another directory, set:
+
+| Variable | Set it to |
+|---|---|
+| `GRAPHBLAS_LIB_DIR` | The directory that holds `libgraphblas` |
+| `LAGRAPH_LIB_DIR` | The directory that holds `liblagraph.a` |
+| `PKG_CONFIG_PATH` | The directory that holds `cypher-parser.pc` |
+| `BINDGEN_EXTRA_CLANG_ARGS` | `-I<dir>`, where `<dir>` holds `cypher-parser.h` |
+
+`just native-check` names each library that it cannot find, and tells you how
+to fix it.
 
 ### Build and verify
 
@@ -158,7 +252,7 @@ native-dependency setup and the common build and startup failure modes.
 git clone https://github.com/hydra-db/hydradb.git
 cd hydradb
 
-just native-check   # confirms cypher-parser and GraphBLAS are discoverable
+just native-check   # confirms cypher-parser, GraphBLAS and LAGraph are found
 just check          # compiles every default-feature target
 ```
 
@@ -212,6 +306,22 @@ relationships, bounded variable-length paths, property and label predicates,
 ordering, pagination, aggregation, `OPTIONAL MATCH`, `UNION`, and batched
 `UNWIND` writes. Connect with a Neo4j driver over a routed URI
 (`neo4j://127.0.0.1:7687`; `neo4j+s://` with a trusted certificate).
+
+Every node that a `CREATE` or `MERGE` writes needs an integer `id` property.
+The id is the node's identity. Other properties are optional. A plain
+`CREATE (:Person {name: 'Ada'})` fails with `CREATE of a standalone node
+requires an integer id property`. This works:
+
+```cypher
+CREATE (:Person {id: 1, name: 'Ada'})-[:WORKS_AT {since: 2021}]->(:Company {id: 10, name: 'Acme'})
+
+MATCH (p:Person)-[w:WORKS_AT]->(c:Company)
+RETURN p.name AS person, w.since AS since, c.name AS company
+```
+
+A node-only `MATCH` needs an id, a label, or a property in its pattern, so count
+with `MATCH (p:Person) RETURN count(*)` and not `MATCH (n) RETURN count(n)`.
+[cypher-compat.md](cypher-compat.md) lists what the engine accepts.
 
 Snapshot-scoped native path and degree procedures (`algo.SPpaths`,
 `algo.SSpaths`, `algo.MSpaths`, `algo.degree`) run over compiled GraphBLAS
@@ -289,4 +399,5 @@ invariant they preserve and include a failure-oriented test.
 
 ## License
 
-HydraDB is licensed under the [Elastic License 2.0 (ELv2)](LICENSE).
+HydraDB is source-available under the [Elastic License 2.0 (ELv2)](LICENSE)
+(SPDX `Elastic-2.0`).

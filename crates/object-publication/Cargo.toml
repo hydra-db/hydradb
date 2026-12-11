@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 description = "Lease-owned, forward-only publication of derived objects in object storage"
+license.workspace = true
 publish = false
 
 # No dependency on `hydradb`: this crate knows about owners, leases, sequences
