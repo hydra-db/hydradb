@@ -1765,6 +1765,62 @@ mod tests {
         assert_eq!(parse.status, StatusCode::BAD_REQUEST);
     }
 
+    /// The catch-all withholds the detail but names the class (#107), so a
+    /// client can tell a storage failure from a query bug without server logs.
+    #[test]
+    fn suppressed_errors_name_their_class_without_leaking_detail() {
+        let cases = [
+            (
+                GraphError::DurabilityUnknown {
+                    sequence: 7,
+                    message: "secret wal detail".into(),
+                },
+                "internal query execution error (class storage)",
+            ),
+            // A routed query names the class the owner reported, not this node's.
+            (
+                GraphError::RemoteInternal {
+                    key: "secret-owner-key".into(),
+                    class: "kernel",
+                },
+                "internal query execution error (class kernel)",
+            ),
+        ];
+        for (error, expected) in cases {
+            let api_error = HttpApiError::from_graph(error);
+            assert_eq!(api_error.status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(api_error.code, "internal");
+            assert_eq!(api_error.message, expected);
+        }
+    }
+
+    #[cfg(feature = "datafusion-cypher-engine")]
+    #[test]
+    fn suppressed_provider_errors_name_their_class_without_leaking_detail() {
+        use hydradb_graph_provider::GraphProviderError;
+
+        let cases = [
+            (
+                GraphProviderError::Backend {
+                    code: "s3".into(),
+                    message: "secret bucket path".into(),
+                    retryable: false,
+                },
+                "internal query execution error (class storage)",
+            ),
+            (
+                GraphProviderError::SnapshotUnavailable,
+                "internal query execution error (class freshness)",
+            ),
+        ];
+        for (error, expected) in cases {
+            let api_error = HttpApiError::from_graph(GraphError::DataFusionProvider(error));
+            assert_eq!(api_error.status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(api_error.code, "internal");
+            assert_eq!(api_error.message, expected);
+        }
+    }
+
     #[test]
     fn corruption_and_kernel_errors_are_sanitized_and_classified() {
         let cases = [
