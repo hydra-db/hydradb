@@ -149,7 +149,9 @@ bash scripts/install_lagraph.sh "$HOME/.local/lagraph"
 export LAGRAPH_LIB_DIR="$HOME/.local/lagraph/lib"
 ```
 
-Without `sudo`, follow "Ubuntu without sudo" in `README.md`.
+Without `sudo`, follow "Ubuntu without sudo" in `README.md`. It writes the
+library paths to `$HOME/.local/hydradb-deps/env.sh`, which the step 3
+environment file loads. Source that file before `just native-check` too.
 
 `libcypher-parser` is not in homebrew-core; the `cleishm/neo4j/` prefix adds the
 tap.
@@ -187,6 +189,10 @@ export CLOUD_PROVIDER=local        # only for running examples directly;
 export LOCAL_PATH=/tmp/sgk-store   #   runtime_smoke.sh self-configures
 export RUST_MIN_STACK=33554432     # every platform; the node aborts without it
 export SGK_VENV=/tmp/sgk-venv      # created in step 5; used by steps 6 and 8
+# Linux without sudo: the library paths from README.md "Ubuntu without sudo".
+if [ -f "$HOME/.local/hydradb-deps/env.sh" ]; then
+  . "$HOME/.local/hydradb-deps/env.sh"
+fi
 # Linux: LAGraph from step 1.
 if [ -d "$HOME/.local/lagraph/lib" ]; then
   export LAGRAPH_LIB_DIR="$HOME/.local/lagraph/lib"

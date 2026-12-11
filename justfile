@@ -342,11 +342,13 @@ native-check:
     #!/usr/bin/env bash
     set -uo pipefail
     missing=0
-    # has_lib <dir> <name>: true if <dir> holds lib<name> as .so, .a or .dylib.
+    # has_lib <dir> <name>: true if <dir> holds a file that `-l<name>` links:
+    # lib<name>.so, .a or .dylib. A versioned runtime file alone (for example
+    # libgraphblas.so.7 without the -dev package) does not link, so it fails.
     has_lib() {
       [ -n "$1" ] || return 1
       local file
-      for file in "$1/lib$2".so* "$1/lib$2".a "$1/lib$2".dylib "$1/lib$2".*.dylib; do
+      for file in "$1/lib$2.so" "$1/lib$2.a" "$1/lib$2.dylib"; do
         [ -e "$file" ] && return 0
       done
       return 1
@@ -369,9 +371,16 @@ native-check:
       for dir in "${search_dirs[@]}"; do
         has_lib "$dir" "$name" && return 0
       done
-      if command -v ldconfig >/dev/null 2>&1 && ldconfig -p 2>/dev/null | grep -q "lib$name\."; then
-        return 0
+      # The linker cache lists runtime files; check their directories for a
+      # linkable file, and the default library directories too.
+      if command -v ldconfig >/dev/null 2>&1; then
+        for dir in $(ldconfig -p 2>/dev/null | awk -v lib="lib$name." 'index($1, lib) == 1 { sub("/[^/]*$", "", $NF); print $NF }' | sort -u); do
+          has_lib "$dir" "$name" && return 0
+        done
       fi
+      for dir in "/usr/lib/$(gcc -dumpmachine 2>/dev/null)" /usr/lib /usr/lib64 /lib; do
+        has_lib "$dir" "$name" && return 0
+      done
       if command -v brew >/dev/null 2>&1; then
         has_lib "$(brew --prefix suite-sparse 2>/dev/null)/lib" "$name" && return 0
       fi

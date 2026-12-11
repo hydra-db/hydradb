@@ -133,7 +133,8 @@ Kubernetes Secret), and turn TLS back on by dropping `GRAPH_ALLOW_PLAINTEXT`.
 
 Keep `--user`. Without it, the container runs as uid `10001`, which on Linux
 cannot read your `0600` token or write to `.hydradb`, and the node exits with
-`Permission denied`. Change `GRAPH_ADVERTISED_BOLT_ADDR` and
+`Permission denied`. With rootless Docker, use `--user 0:0` instead: root in
+the container is your own user on the host. Change `GRAPH_ADVERTISED_BOLT_ADDR` and
 `GRAPH_BOLT_NODE_ADDRESSES` if clients reach the node by another address.
 
 The image also ships `graph-indexer` and `falkor-dump-import` (use
@@ -207,15 +208,18 @@ mkdir -p "$deps"
 libdir="$deps/usr/lib/$(gcc -dumpmachine)"
 sed -i "s|^prefix=.*|prefix=$deps/usr|" "$libdir/pkgconfig/cypher-parser.pc"
 
+cat > "$deps/env.sh" <<EOF
 export PKG_CONFIG_PATH="$libdir/pkgconfig"
 export GRAPHBLAS_LIB_DIR="$libdir" LD_LIBRARY_PATH="$libdir"
 export BINDGEN_EXTRA_CLANG_ARGS="-I$deps/usr/include"
 export CMAKE_PREFIX_PATH="$deps/usr"
+EOF
+. "$deps/env.sh"
 ```
 
-Then build LAGraph as shown above. Keep these exports, and `LAGRAPH_LIB_DIR`,
-in each shell that builds or runs `graph-node`: `LD_LIBRARY_PATH` is also
-necessary at run time.
+Then build LAGraph as shown above. In each new shell that builds or runs
+`graph-node`, run `. "$HOME/.local/hydradb-deps/env.sh"` and export
+`LAGRAPH_LIB_DIR` again: `LD_LIBRARY_PATH` is also necessary at run time.
 
 #### Library locations
 
