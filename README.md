@@ -106,7 +106,7 @@ docker run -d --name hydradb --user "$(id -u):$(id -g)" \
   -e GRAPH_AUTH_TOKEN_FILE=/hydradb/auth-token -e GRAPH_ALLOW_PLAINTEXT=true \
   ghcr.io/hydra-db/hydradb:latest
 
-for i in $(seq 30); do curl -fsS http://127.0.0.1:9090/readyz >/dev/null && echo READY && break; sleep 1; done
+for i in $(seq 30); do curl -fsS http://127.0.0.1:9090/readyz >/dev/null 2>&1 && echo READY && break; sleep 1; done
 ```
 
 The node runs as your own user (`--user`), so it can read the `0600` token,
