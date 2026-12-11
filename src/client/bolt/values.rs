@@ -563,6 +563,9 @@ pub(super) fn explicit_transactions_unsupported() -> BoltError {
 }
 
 pub(super) fn graph_error_to_bolt(error: GraphError) -> BoltError {
+    // Taken before the match: the `DataFusionProvider` arm moves the inner
+    // error out, but its fallback still needs the class.
+    let class = error.class();
     match error {
         GraphError::GraphScopeAccessDenied { .. } => BoltError::Forbidden(error.to_string()),
         GraphError::AdmissionRejected { .. } => BoltError::ResourceExhausted(error.to_string()),
@@ -688,7 +691,7 @@ pub(super) fn graph_error_to_bolt(error: GraphError) -> BoltError {
                     code: "Neo.ClientError.Statement.TypeError".to_string(),
                     message,
                 },
-                _ => BoltError::Backend("internal query execution error".to_string()),
+                _ => BoltError::Backend(crate::client::suppressed_error_message(class)),
             }
         }
         // Touch point (c). Drivers already know this code: discard the routing
@@ -715,7 +718,7 @@ pub(super) fn graph_error_to_bolt(error: GraphError) -> BoltError {
         },
         _ => {
             tracing::warn!(target: "hydradb", error = %error, "Bolt suppressed internal graph error");
-            BoltError::Backend("internal query execution error".to_string())
+            BoltError::Backend(crate::client::suppressed_error_message(class))
         }
     }
 }

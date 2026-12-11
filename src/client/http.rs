@@ -866,7 +866,7 @@ impl HttpApiError {
                 Self {
                     status: StatusCode::INTERNAL_SERVER_ERROR,
                     code: "internal",
-                    message: "internal query execution error".to_string(),
+                    message: crate::client::suppressed_error_message(error.class()),
                     owner: None,
                     authenticate: false,
                     gql: None,
