@@ -22,9 +22,9 @@ permissions: {}
 jobs:
   pr-gate:
     if: github.event_name == 'pull_request_target'
-    uses: hydra-db/.github/.github/workflows/pr-gate.yml@8aa26e3cf72193867960090dd734364c4ae9d951 # main
+    uses: hydra-db/.github/.github/workflows/pr-gate.yml@5d865bc5bf2489cc1fef9fc1f8fbbbcbff5c10ad # main
     with:
-      tools-ref: 8aa26e3cf72193867960090dd734364c4ae9d951
+      tools-ref: 5d865bc5bf2489cc1fef9fc1f8fbbbcbff5c10ad
       gate-start: "2026-10-08T11:57:53Z"
       # CONTRIBUTING.md promises a flat 3; the shared defaults are 2 before a first merge and 10 after.
       max-open-prs-new: 3
@@ -37,9 +37,9 @@ jobs:
   pr-triage:
     needs: pr-gate
     if: ${{ !cancelled() && github.event_name == 'pull_request_target' && github.event.action == 'opened' && needs.pr-gate.outputs.open == 'true' }}
-    uses: hydra-db/.github/.github/workflows/triage.yml@8aa26e3cf72193867960090dd734364c4ae9d951 # main
+    uses: hydra-db/.github/.github/workflows/triage.yml@5d865bc5bf2489cc1fef9fc1f8fbbbcbff5c10ad # main
     with:
-      tools-ref: 8aa26e3cf72193867960090dd734364c4ae9d951
+      tools-ref: 5d865bc5bf2489cc1fef9fc1f8fbbbcbff5c10ad
       hot-path-areas: "storage engine (WAL, pages, compaction, recovery) and query executor (planning, evaluation)"
       slack-mentions: "U0AQKN83T5K U0AGD80CPMK"
     permissions:
@@ -52,18 +52,18 @@ jobs:
 
   issue-welcome:
     if: github.event_name == 'issues'
-    uses: hydra-db/.github/.github/workflows/issue-welcome.yml@8aa26e3cf72193867960090dd734364c4ae9d951 # main
+    uses: hydra-db/.github/.github/workflows/issue-welcome.yml@5d865bc5bf2489cc1fef9fc1f8fbbbcbff5c10ad # main
     with:
-      tools-ref: 8aa26e3cf72193867960090dd734364c4ae9d951
+      tools-ref: 5d865bc5bf2489cc1fef9fc1f8fbbbcbff5c10ad
     permissions:
       contents: read
       issues: write
 
   issue-triage:
     if: github.event_name == 'issues'
-    uses: hydra-db/.github/.github/workflows/triage.yml@8aa26e3cf72193867960090dd734364c4ae9d951 # main
+    uses: hydra-db/.github/.github/workflows/triage.yml@5d865bc5bf2489cc1fef9fc1f8fbbbcbff5c10ad # main
     with:
-      tools-ref: 8aa26e3cf72193867960090dd734364c4ae9d951
+      tools-ref: 5d865bc5bf2489cc1fef9fc1f8fbbbcbff5c10ad
       hot-path-areas: "storage engine (WAL, pages, compaction, recovery) and query executor (planning, evaluation)"
       slack-mentions: "U0AQKN83T5K U0AGD80CPMK"
     permissions:
@@ -76,27 +76,27 @@ jobs:
 
   approve-issue:
     if: github.event_name == 'issue_comment' && !github.event.issue.pull_request && startsWith(github.event.comment.body, '/approved')
-    uses: hydra-db/.github/.github/workflows/approve-issue.yml@8aa26e3cf72193867960090dd734364c4ae9d951 # main
+    uses: hydra-db/.github/.github/workflows/approve-issue.yml@5d865bc5bf2489cc1fef9fc1f8fbbbcbff5c10ad # main
     with:
-      tools-ref: 8aa26e3cf72193867960090dd734364c4ae9d951
+      tools-ref: 5d865bc5bf2489cc1fef9fc1f8fbbbcbff5c10ad
     permissions:
       contents: read
       issues: write
 
   self-assign:
     if: github.event_name == 'issue_comment' && !github.event.issue.pull_request && startsWith(github.event.comment.body, '/take')
-    uses: hydra-db/.github/.github/workflows/self-assign.yml@8aa26e3cf72193867960090dd734364c4ae9d951 # main
+    uses: hydra-db/.github/.github/workflows/self-assign.yml@5d865bc5bf2489cc1fef9fc1f8fbbbcbff5c10ad # main
     with:
-      tools-ref: 8aa26e3cf72193867960090dd734364c4ae9d951
+      tools-ref: 5d865bc5bf2489cc1fef9fc1f8fbbbcbff5c10ad
     permissions:
       contents: read
       issues: write
 
   stale:
     if: (github.event_name == 'schedule' && github.event.schedule == '23 * * * *') || github.event_name == 'workflow_dispatch'
-    uses: hydra-db/.github/.github/workflows/stale.yml@8aa26e3cf72193867960090dd734364c4ae9d951 # main
+    uses: hydra-db/.github/.github/workflows/stale.yml@5d865bc5bf2489cc1fef9fc1f8fbbbcbff5c10ad # main
     with:
-      tools-ref: 8aa26e3cf72193867960090dd734364c4ae9d951
+      tools-ref: 5d865bc5bf2489cc1fef9fc1f8fbbbcbff5c10ad
     permissions:
       contents: read
       issues: write
@@ -104,7 +104,7 @@ jobs:
 
   metrics:
     if: github.event_name == 'schedule' && github.event.schedule == '41 5 1 * *'
-    uses: hydra-db/.github/.github/workflows/metrics.yml@8aa26e3cf72193867960090dd734364c4ae9d951 # main
+    uses: hydra-db/.github/.github/workflows/metrics.yml@5d865bc5bf2489cc1fef9fc1f8fbbbcbff5c10ad # main
     with:
       enabled: false
     permissions:
