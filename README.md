@@ -106,7 +106,8 @@ docker run -d --name hydradb --user "$(id -u):$(id -g)" \
   -e GRAPH_AUTH_TOKEN_FILE=/hydradb/auth-token -e GRAPH_ALLOW_PLAINTEXT=true \
   ghcr.io/hydra-db/hydradb:latest
 
-for i in $(seq 30); do curl -fsS http://127.0.0.1:9090/readyz >/dev/null 2>&1 && echo READY && break; sleep 1; done
+for i in $(seq 30); do curl -fsS http://127.0.0.1:9090/readyz >/dev/null 2>&1 && break; sleep 1; done
+curl -fsS http://127.0.0.1:9090/readyz >/dev/null && echo READY || docker logs hydradb
 ```
 
 The node runs as your own user (`--user`), so it can read the `0600` token,
@@ -122,6 +123,15 @@ To stop the node and remove everything it created:
 docker rm -f hydradb
 rm -rf .hydradb
 docker image rm ghcr.io/hydra-db/hydradb:latest   # optional: the image too
+```
+
+An older version of this recipe ran the node as uid `10001`, so its
+`.hydradb/store` belongs to that uid and `rm` fails with `Permission denied`.
+Delete it through the image (root in the container) before `rm -rf .hydradb`:
+
+```bash
+docker run --rm -v "$PWD/.hydradb:/hydradb" --user 0:0 --entrypoint rm \
+  ghcr.io/hydra-db/hydradb:latest -rf /hydradb/store
 ```
 
 The token is readable only by its owner, and the ports are published on

@@ -368,7 +368,7 @@ native-check:
       done
       local -a search_dirs=()
       IFS=: read -ra search_dirs <<<"${LIBRARY_PATH:-}"
-      for dir in "${search_dirs[@]}"; do
+      for dir in ${search_dirs[@]+"${search_dirs[@]}"}; do
         has_lib "$dir" "$name" && return 0
       done
       # The linker cache lists runtime files; check their directories for a
