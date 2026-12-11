@@ -4,7 +4,6 @@
 //! module's compiled-matrix representation without calling into SuiteSparse.
 //! See the module docs in `mod.rs` for how the two relate.
 
-#[cfg(feature = "opencypher")]
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::os::raw::c_int;
@@ -14,7 +13,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 
 #[cfg(feature = "opencypher")]
 use super::SparseTraversalCount;
-use super::{graphblas_csc_from_adjacency, Adjacency, GraphBlasCsc, SparseKernelBackend, SparseTraversal};
+use super::{graphblas_csc_from_adjacency, zero_hop_starts, Adjacency, GraphBlasCsc, SparseKernelBackend, SparseTraversal};
 use crate::{GraphError, Result, VertexId};
 
 pub(super) type GrBInfo = c_int;
@@ -794,11 +793,34 @@ impl CompiledGraphBlasMatrix {
     }
 
     pub(crate) fn expand_range(&self, adjacency: &Adjacency, starts: &[VertexId], min_hops: u8, max_hops: u8) -> Result<SparseTraversal> {
-        if self.kernel == SparseKernelBackend::CompactCsc {
-            return self.canonical_out.expand_range(starts, min_hops, max_hops);
+        if max_hops == 0 && min_hops == 0 {
+            return Ok(SparseTraversal {
+                vertices: zero_hop_starts(starts.iter().copied(), min_hops).into_iter().collect(),
+                edge_visits: 0,
+                backend: self.kernel,
+            });
         }
-        let inner = self.lock_available_replica()?;
-        expand_range_with_compiled(adjacency, starts, min_hops, max_hops, &inner)
+        let mut traversal = if self.kernel == SparseKernelBackend::CompactCsc {
+            self.canonical_out.expand_range(starts, min_hops, max_hops)?
+        } else {
+            let inner = self.lock_available_replica()?;
+            expand_range_with_compiled(adjacency, starts, min_hops, max_hops, &inner)?
+        };
+        let unmapped = self.unmapped_zero_hop_starts(starts, min_hops);
+        if !unmapped.is_empty() {
+            traversal.vertices.extend(unmapped);
+            traversal.vertices.sort_unstable();
+        }
+        Ok(traversal)
+    }
+
+    // The kernels already seed the result for starts with ordinals. Only
+    // restore the disjoint set that the matrix cannot represent.
+    fn unmapped_zero_hop_starts(&self, starts: &[VertexId], min_hops: u8) -> BTreeSet<VertexId> {
+        zero_hop_starts(
+            starts.iter().copied().filter(|start| self.canonical_out.ordinal(*start).is_none()),
+            min_hops,
+        )
     }
 
     #[cfg(feature = "opencypher")]
@@ -809,11 +831,23 @@ impl CompiledGraphBlasMatrix {
         min_hops: u8,
         max_hops: u8,
     ) -> Result<SparseTraversalCount> {
-        if self.kernel == SparseKernelBackend::CompactCsc {
-            return self.canonical_out.expand_range_count(starts, min_hops, max_hops);
+        if max_hops == 0 && min_hops == 0 {
+            return Ok(SparseTraversalCount {
+                vertices: zero_hop_starts(starts.iter().copied(), min_hops).len() as u64,
+                edge_visits: 0,
+                backend: self.kernel,
+            });
         }
-        let mut inner = self.lock_available_replica()?;
-        expand_range_count_with_compiled(adjacency, starts, min_hops, max_hops, &mut inner)
+        let mut traversal = if self.kernel == SparseKernelBackend::CompactCsc {
+            self.canonical_out.expand_range_count(starts, min_hops, max_hops)?
+        } else {
+            let mut inner = self.lock_available_replica()?;
+            expand_range_count_with_compiled(adjacency, starts, min_hops, max_hops, &mut inner)?
+        };
+        traversal.vertices = traversal
+            .vertices
+            .saturating_add(self.unmapped_zero_hop_starts(starts, min_hops).len() as u64);
+        Ok(traversal)
     }
 
     #[cfg_attr(not(feature = "opencypher"), allow(dead_code))]
@@ -1084,14 +1118,6 @@ fn exact_hop_count_with_compiled(
     })?;
     reset_bool_vector(&mut scratch.frontier, &start_ordinals)?;
     clear_vector(&mut scratch.next)?;
-    if hops == 0 {
-        return Ok(SparseTraversalCount {
-            vertices: start_ordinals.len() as u64,
-            edge_visits: 0,
-            backend: SparseKernelBackend::SuiteSparse,
-        });
-    }
-
     let mut edge_visits = 0_u64;
     for _ in 0..hops {
         edge_visits = edge_visits.saturating_add(frontier_edge_visits_graphblas(

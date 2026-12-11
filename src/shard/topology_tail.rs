@@ -436,7 +436,7 @@ pub(crate) fn expand_range_with_overlay(
     max_hops: u8,
 ) -> Result<crate::sparse_kernel::SparseTraversal> {
     let mut frontier = starts.iter().copied().collect::<BTreeSet<_>>();
-    let mut reachable = BTreeSet::new();
+    let mut reachable = crate::sparse_kernel::zero_hop_starts(starts.iter().copied(), min_hops);
     let mut edge_visits = 0_u64;
     let empty = BTreeMap::new();
 
@@ -483,4 +483,87 @@ pub(crate) fn expand_range_with_overlay(
         // The overlay walk runs on whichever compiled kernel the matrix baked in.
         backend: crate::sparse_kernel::compiled_graphblas_kernel(compiled),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sparse_kernel::{compile_graphblas_matrix, expand_range_compiled_graphblas, SparseKernelBackend};
+
+    #[test]
+    fn zero_hop_compiled_ranges_include_distinct_unmapped_starts() {
+        let adjacency = BTreeMap::from([(1, BTreeSet::from([2]))]);
+        for kernel in [SparseKernelBackend::CompactCsc, SparseKernelBackend::SuiteSparse] {
+            let compiled = compile_graphblas_matrix(&adjacency, kernel).unwrap();
+            let starts = [99, 2, 1, 99, 1];
+            for (min, max, expected, edge_visits) in [(0, 0, &[1, 2, 99][..], 0), (0, 1, &[1, 2, 99][..], 1), (1, 1, &[2][..], 1)] {
+                let result = expand_range_compiled_graphblas(&compiled, &adjacency, &starts, min, max).unwrap();
+                assert_eq!(result.backend, kernel);
+                assert_eq!(result.vertices, expected, "{kernel:?}, {min}..={max}");
+                assert_eq!(result.edge_visits, edge_visits);
+                #[cfg(feature = "opencypher")]
+                {
+                    let count =
+                        crate::sparse_kernel::expand_range_count_compiled_graphblas(&compiled, &adjacency, &starts, min, max).unwrap();
+                    assert_eq!(count.backend, kernel);
+                    assert_eq!(count.vertices, expected.len() as u64);
+                    assert_eq!(count.edge_visits, edge_visits);
+                }
+            }
+            let empty = BTreeMap::new();
+            let compiled = compile_graphblas_matrix(&empty, kernel).unwrap();
+            let result = expand_range_compiled_graphblas(&compiled, &empty, &[99, 99], 0, 1).unwrap();
+            assert_eq!(result.vertices, [99]);
+            assert_eq!(result.edge_visits, 0);
+            #[cfg(feature = "opencypher")]
+            {
+                let count = crate::sparse_kernel::expand_range_count_compiled_graphblas(&compiled, &empty, &[99, 99], 0, 1).unwrap();
+                assert_eq!(count.vertices, 1);
+                assert_eq!(count.edge_visits, 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_hop_storage_overlay_and_compiled_ranges_agree() {
+        let shard = GraphShard::open_standalone_writer(
+            "zero-hop-storage-overlay-parity",
+            std::sync::Arc::new(slatedb::object_store::memory::InMemory::new()),
+        )
+        .await
+        .unwrap();
+        shard.write_edges_batch("cell-0", "EDGE", [(1, 3)], "zero-hop-seed").await.unwrap();
+        let epoch = shard.current_epoch("cell-0").await.unwrap();
+        let budget = QueryBudget::new(None, None);
+        let base = BTreeMap::from([(1, BTreeSet::from([2]))]);
+        let effective = BTreeMap::from([(1, BTreeSet::from([3]))]);
+        let compiled_base = compile_graphblas_matrix(&base, SparseKernelBackend::CompactCsc).unwrap();
+        let compiled_effective = compile_graphblas_matrix(&effective, SparseKernelBackend::CompactCsc).unwrap();
+        let mut overlay = GraphTopologyOverlay::default();
+        overlay.set(1, 2, false);
+        overlay.set(1, 3, true);
+
+        for (src, min, max, expected) in [
+            (1, 0, 0, &[1][..]),
+            (1, 0, 1, &[1, 3][..]),
+            (1, 1, 1, &[3][..]),
+            (99, 0, 0, &[99][..]),
+            (99, 0, 1, &[99][..]),
+            (99, 1, 1, &[][..]),
+        ] {
+            let storage = shard
+                .reachable_from_storage_frontier("cell-0", "EDGE", src, (min, max), epoch, &budget)
+                .await
+                .unwrap();
+            let overlaid = expand_range_with_overlay(&compiled_base, &overlay, &[src, src], min, max).unwrap();
+            let compiled = expand_range_compiled_graphblas(&compiled_effective, &effective, &[src], min, max).unwrap();
+            assert_eq!(storage.vertices, expected);
+            assert_eq!(overlaid.vertices, expected);
+            assert_eq!(compiled.vertices, expected);
+            if max == 0 {
+                assert_eq!([storage.edge_visits, overlaid.edge_visits, compiled.edge_visits], [0; 3]);
+            }
+        }
+        shard.close().await.unwrap();
+    }
 }

@@ -7388,7 +7388,12 @@ impl GraphShard {
         let (min_hops, max_hops) = hop_range;
         let snapshot = self.storage.snapshot().await?;
         let mut frontier = BTreeSet::from([src]);
-        let mut reachable = BTreeSet::new();
+        let mut reachable = crate::sparse_kernel::zero_hop_starts([src], min_hops);
+        ensure_limit(
+            "graph_storage_reachable_vertices",
+            reachable.len() as u64,
+            self.limits.max_query_result_vertices as u64,
+        )?;
         let mut edge_visits = 0_u64;
         for hop in 1..=max_hops {
             if frontier.is_empty() {
