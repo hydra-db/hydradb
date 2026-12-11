@@ -2272,15 +2272,13 @@ impl NumericSum {
                 }
                 ScalarValue::Integer(sum)
             }
-            Self::Float(sum) => ScalarValue::Float(
-                (if function == AggregateFunction::Average {
+            Self::Float(sum) => {
+                return float_result(if function == AggregateFunction::Average {
                     sum / count as f64
                 } else {
                     sum
                 })
-                .to_string()
-                .into(),
-            ),
+            }
         }))
     }
 }
