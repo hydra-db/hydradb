@@ -839,6 +839,28 @@ impl HttpApiError {
                 authenticate: false,
                 gql: None,
             },
+            GraphError::CorruptValue { key, reason } => {
+                tracing::error!(target: "hydradb", key = %key, reason = %reason, "HTTP data corruption detected");
+                Self {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    code: "data_corruption",
+                    message: "internal data corruption detected".to_string(),
+                    owner: None,
+                    authenticate: false,
+                    gql: None,
+                }
+            }
+            GraphError::SparseKernel { backend, reason } => {
+                tracing::error!(target: "hydradb", backend = backend, reason = %reason, "HTTP sparse kernel execution failed");
+                Self {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    code: "kernel_error",
+                    message: "sparse traversal kernel execution error".to_string(),
+                    owner: None,
+                    authenticate: false,
+                    gql: None,
+                }
+            }
             _ => {
                 tracing::warn!(target: "hydradb", error = %error, "HTTP suppressed internal graph error");
                 Self {
@@ -1741,5 +1763,34 @@ mod tests {
             name: "x".into(),
         });
         assert_eq!(parse.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn corruption_and_kernel_errors_are_sanitized_and_classified() {
+        let cases = [
+            (
+                GraphError::CorruptValue {
+                    key: "secret-storage-key".into(),
+                    reason: "secret decoder detail".into(),
+                },
+                "data_corruption",
+                "internal data corruption detected",
+            ),
+            (
+                GraphError::SparseKernel {
+                    backend: "internal-backend",
+                    reason: "secret matrix dimensions".into(),
+                },
+                "kernel_error",
+                "sparse traversal kernel execution error",
+            ),
+        ];
+
+        for (error, code, message) in cases {
+            let api_error = HttpApiError::from_graph(error);
+            assert_eq!(api_error.status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(api_error.code, code);
+            assert_eq!(api_error.message, message);
+        }
     }
 }
