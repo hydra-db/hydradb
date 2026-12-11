@@ -139,6 +139,45 @@ async fn production_adapters_execute_reads_and_shared_transactional_writes() {
     }
 }
 
+/// Runs `setup` on an empty graph in the default engine, then checks the first
+/// column of each query's rows.
+async fn assert_legacy_column(setup: &[&str], expected: &[(&str, &[i128])]) {
+    let adapter = legacy::adapter(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("query-language/cypher/tck/upstream"));
+    let mut session = adapter.create().await.expect("create isolated graph");
+    for statement in setup {
+        adapter.setup(&mut session, statement).await.expect(statement);
+    }
+    for (query, expected) in expected {
+        let expected: Vec<_> = expected.iter().map(|value| vec![Value::Integer(*value)]).collect();
+        match adapter.execute(&mut session, query, 1).await.expect(query).outcome {
+            QueryOutcome::Rows { rows, .. } => assert_eq!(rows, expected, "{query}"),
+            QueryOutcome::Error(error) => panic!("{query} returned {error:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_ordered_comparison_across_types_is_unknown_for_that_row_only() {
+    assert_legacy_column(
+        &[
+            "CREATE (a:G {id: 511, v: 10})-[:EG]->(b:G {id: 512, v: 20})",
+            "MATCH (n:G {id: 511}) SET n.v = 'ten'",
+            "CREATE (a:F {id: 521, v: false})-[:EG]->(b:F {id: 522, v: true})",
+        ],
+        &[
+            ("MATCH (n:G) WHERE n.v > 15 RETURN n.id AS id", &[512]),
+            ("MATCH (n:G) WHERE 15 < n.v RETURN n.id AS id", &[512]),
+            ("MATCH (n:G) WHERE n.v < 'zzz' RETURN n.id AS id", &[511]),
+            // Unknown stays unknown under NOT, and OR can still be true.
+            ("MATCH (n:G) WHERE NOT n.v > 25 RETURN n.id AS id", &[512]),
+            ("MATCH (n:G) WHERE n.v > 25 OR n.v = 'ten' RETURN n.id AS id", &[511]),
+            // Booleans are one type, so they order: false < true.
+            ("MATCH (n:F) WHERE n.v > false RETURN n.id AS id", &[522]),
+        ],
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn named_graph_fixture_resolves_extensionless_pinned_scripts() {
     let corpus = tempfile::tempdir().expect("create corpus directory");

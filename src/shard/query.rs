@@ -10498,7 +10498,7 @@ fn row_predicate_matches(row: &BindingRow, predicate: &RowPredicate) -> Result<b
 fn eval_row_predicate(row: &BindingRow, predicate: &RowPredicate) -> Result<Option<bool>> {
     Ok(match predicate {
         RowPredicate::Compare { left, op, right } => {
-            compare_row_values(eval_row_expression(row, left)?, *op, eval_row_expression(row, right)?)?
+            compare_row_values(eval_row_expression(row, left)?, *op, eval_row_expression(row, right)?)
         }
         RowPredicate::StartsWith { expression, prefix } => match eval_row_expression(row, expression)? {
             RowScalarValue::Value(VertexPropertyValue::String(value)) => Some(value.starts_with(prefix)),
@@ -11006,35 +11006,25 @@ fn eval_row_expression(row: &BindingRow, expression: &RowExpression) -> Result<R
 }
 
 #[cfg(feature = "opencypher")]
-fn compare_row_values(left: RowScalarValue, op: RowComparisonOp, right: RowScalarValue) -> Result<Option<bool>> {
+fn compare_row_values(left: RowScalarValue, op: RowComparisonOp, right: RowScalarValue) -> Option<bool> {
     let (RowScalarValue::Value(left), RowScalarValue::Value(right)) = (left, right) else {
-        return Ok(None);
+        return None;
     };
-    compare_vertex_property_values(&left, op, &right).map(Some)
+    compare_vertex_property_values(&left, op, &right)
 }
 
+/// `None` is Cypher's unknown: `<`, `>`, `<=` and `>=` have no answer for two
+/// values of types that do not order against each other.
 #[cfg(feature = "opencypher")]
-fn compare_vertex_property_values(left: &VertexPropertyValue, op: RowComparisonOp, right: &VertexPropertyValue) -> Result<bool> {
-    Ok(match op {
-        RowComparisonOp::Eq => semantic_property_order(left, right)
-            .map(|ordering| compare_ordering(ordering, op))
-            .unwrap_or(left == right),
-        RowComparisonOp::Ne => semantic_property_order(left, right)
-            .map(|ordering| compare_ordering(ordering, op))
-            .unwrap_or(left != right),
-        RowComparisonOp::Lt | RowComparisonOp::Gt | RowComparisonOp::Lte | RowComparisonOp::Gte => {
-            match semantic_property_order(left, right) {
-                Some(ordering) => compare_ordering(ordering, op),
-                None => {
-                    return Err(GraphError::UnsupportedQuery {
-                        reason: QueryFailureReason::Evaluation,
-                        dialect: "OpenCypher",
-                        feature: "ordered comparisons require numeric or matching string, date, or list values".to_string(),
-                    });
-                }
-            }
-        }
-    })
+fn compare_vertex_property_values(left: &VertexPropertyValue, op: RowComparisonOp, right: &VertexPropertyValue) -> Option<bool> {
+    if let Some(ordering) = semantic_property_order(left, right) {
+        return Some(compare_ordering(ordering, op));
+    }
+    match op {
+        RowComparisonOp::Eq => Some(left == right),
+        RowComparisonOp::Ne => Some(left != right),
+        RowComparisonOp::Lt | RowComparisonOp::Gt | RowComparisonOp::Lte | RowComparisonOp::Gte => None,
+    }
 }
 
 #[cfg(feature = "opencypher")]
@@ -11042,6 +11032,7 @@ fn semantic_property_order(left: &VertexPropertyValue, right: &VertexPropertyVal
     numeric_property_order(left, right).or_else(|| match (left, right) {
         (VertexPropertyValue::String(left), VertexPropertyValue::String(right)) => Some(left.cmp(right)),
         (VertexPropertyValue::Date(left), VertexPropertyValue::Date(right)) => Some(left.cmp(right)),
+        (VertexPropertyValue::Bool(left), VertexPropertyValue::Bool(right)) => Some(left.cmp(right)),
         (VertexPropertyValue::List(left), VertexPropertyValue::List(right)) => Some(compare_property_lists(left, right)),
         _ => None,
     })
@@ -11678,13 +11669,7 @@ fn compare_query_values(left: &QueryValue, right: &QueryValue) -> std::cmp::Orde
 
 #[cfg(feature = "opencypher")]
 fn compare_vertex_property_order(left: &VertexPropertyValue, right: &VertexPropertyValue) -> std::cmp::Ordering {
-    if let Some(ordering) = semantic_property_order(left, right) {
-        return ordering;
-    }
-    match (left, right) {
-        (VertexPropertyValue::Bool(left), VertexPropertyValue::Bool(right)) => left.cmp(right),
-        _ => vertex_property_rank(left).cmp(&vertex_property_rank(right)),
-    }
+    semantic_property_order(left, right).unwrap_or_else(|| vertex_property_rank(left).cmp(&vertex_property_rank(right)))
 }
 
 #[cfg(feature = "opencypher")]
