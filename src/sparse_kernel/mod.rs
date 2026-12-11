@@ -15,9 +15,9 @@
 //!
 //! # Capability surface
 //!
-//! All three agree on results — the cross-kernel equivalence tests at the
-//! bottom of this file assert kernel 1 and kernel 3 return identical vertex
-//! sets. They do *not* agree on which operations exist:
+//! All three agree on results — the cross-kernel tests at the bottom of this
+//! file hold kernels 2 and 3 to kernel 1, and to a reference walk for ranges,
+//! over seeded random graphs. They do *not* agree on which operations exist:
 //!
 //! | Operation | 1 Adjacency | 2 Compact CSC | 3 SuiteSparse |
 //! |-----------|-------------|---------------|---------------|
@@ -422,3 +422,153 @@ mod lagraph;
 
 #[cfg(feature = "opencypher")]
 pub(crate) use lagraph::{betweenness, betweenness_batch, pagerank, OrdinalEdges};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BACKENDS: [SparseKernelBackend; 2] = [SparseKernelBackend::CompactCsc, SparseKernelBackend::SuiteSparse];
+    const HOP_RANGES: [(u8, u8); 4] = [(0, 0), (0, 2), (1, 3), (2, 2)];
+
+    /// A seeded graph and start set, so a failure names the seed that made it.
+    struct Case {
+        seed: u64,
+        adjacency: Adjacency,
+        starts: Vec<VertexId>,
+        vertices: u64,
+    }
+
+    /// Self loops, cycles back into the start set and dense fan-out, none of
+    /// which a hand-written fixture reaches. Starts are drawn from vertices
+    /// the graph mentions: a start with no edges is #148, where the kernels
+    /// disagree today.
+    fn cases() -> impl Iterator<Item = Case> {
+        (1..=64_u64).map(|seed| {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut next = move || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            let vertices = 2 + seed % 17;
+            let mut adjacency = Adjacency::new();
+            for _ in 0..4 + seed % 40 {
+                adjacency.entry(next() % vertices).or_default().insert(next() % vertices);
+            }
+            let known: Vec<_> = adjacency
+                .iter()
+                .flat_map(|(src, dsts)| std::iter::once(*src).chain(dsts.iter().copied()))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let starts = (0..1 + seed % 3).map(|_| known[(next() % known.len() as u64) as usize]).collect();
+            Case {
+                seed,
+                adjacency,
+                starts,
+                vertices,
+            }
+        })
+    }
+
+    /// Every vertex some walk of `min_hops..=max_hops` edges reaches, which is
+    /// what the compiled range kernels return. Kernel 1 has no range form, so
+    /// this is the reference they are held to.
+    fn walk_range(adjacency: &Adjacency, starts: &[VertexId], min_hops: u8, max_hops: u8) -> Vec<VertexId> {
+        let mut frontier: BTreeSet<_> = starts.iter().copied().collect();
+        let mut reached = if min_hops == 0 { frontier.clone() } else { BTreeSet::new() };
+        for depth in 1..=max_hops {
+            frontier = frontier.iter().filter_map(|src| adjacency.get(src)).flatten().copied().collect();
+            if depth >= min_hops {
+                reached.extend(&frontier);
+            }
+        }
+        reached.into_iter().collect()
+    }
+
+    #[test]
+    fn compiled_kernels_match_the_adjacency_kernel_and_a_reference_walk() {
+        for Case {
+            seed, adjacency, starts, ..
+        } in cases()
+        {
+            let compiled = BACKENDS.map(|backend| compile_graphblas_matrix(&adjacency, backend).expect("compile"));
+            for hops in 0..=3_u8 {
+                let rust = expand(&adjacency, &starts, hops, SparseKernelBackend::Adjacency).expect("adjacency expand");
+                for (backend, compiled) in BACKENDS.iter().zip(&compiled) {
+                    for other in [
+                        expand(&adjacency, &starts, hops, *backend).expect("expand"),
+                        expand_compiled_graphblas(compiled, &adjacency, &starts, hops).expect("compiled expand"),
+                    ] {
+                        assert_eq!(other.vertices, rust.vertices, "seed {seed} hops {hops} {backend:?}");
+                        assert_eq!(other.edge_visits, rust.edge_visits, "seed {seed} hops {hops} {backend:?}");
+                    }
+                }
+            }
+            for (min_hops, max_hops) in HOP_RANGES {
+                let expected = walk_range(&adjacency, &starts, min_hops, max_hops);
+                for (backend, compiled) in BACKENDS.iter().zip(&compiled) {
+                    let range = expand_range_compiled_graphblas(compiled, &adjacency, &starts, min_hops, max_hops).expect("range");
+                    assert_eq!(range.vertices, expected, "seed {seed} range {min_hops}..={max_hops} {backend:?}");
+                }
+            }
+        }
+    }
+
+    /// Counts, membership and neighbour lookups exist only on the compiled
+    /// rungs, so they are checked against the adjacency they were built from.
+    #[cfg(feature = "opencypher")]
+    #[test]
+    fn compiled_lookups_match_the_source_adjacency() {
+        for Case {
+            seed,
+            adjacency,
+            starts,
+            vertices,
+        } in cases()
+        {
+            let mut incoming = Adjacency::new();
+            for (src, dsts) in &adjacency {
+                for dst in dsts {
+                    incoming.entry(*dst).or_default().insert(*src);
+                }
+            }
+            for backend in BACKENDS {
+                let compiled = compile_graphblas_matrix(&adjacency, backend).expect("compile");
+                for (min_hops, max_hops) in HOP_RANGES {
+                    let count = expand_range_count_compiled_graphblas(&compiled, &adjacency, &starts, min_hops, max_hops).expect("count");
+                    let expected = walk_range(&adjacency, &starts, min_hops, max_hops).len() as u64;
+                    assert_eq!(count.vertices, expected, "seed {seed} count {min_hops}..={max_hops} {backend:?}");
+                }
+                // One past the vertex range covers ids the matrix never saw.
+                for vertex in 0..=vertices {
+                    let out: Vec<_> = adjacency.get(&vertex).into_iter().flatten().copied().collect();
+                    let into: Vec<_> = incoming.get(&vertex).into_iter().flatten().copied().collect();
+                    assert_eq!(
+                        compiled_graphblas_out_neighbors(&compiled, vertex),
+                        out,
+                        "seed {seed} out of {vertex} {backend:?}"
+                    );
+                    assert_eq!(
+                        compiled_graphblas_in_neighbors(&compiled, vertex),
+                        into,
+                        "seed {seed} into {vertex} {backend:?}"
+                    );
+                    assert_eq!(
+                        compiled_graphblas_out_degree(&compiled, vertex),
+                        out.len() as u64,
+                        "seed {seed} degree of {vertex} {backend:?}"
+                    );
+                    for dst in 0..=vertices {
+                        assert_eq!(
+                            compiled_graphblas_contains_edge(&compiled, vertex, dst),
+                            out.contains(&dst),
+                            "seed {seed} edge {vertex} -> {dst} {backend:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
