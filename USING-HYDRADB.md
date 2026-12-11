@@ -1000,10 +1000,24 @@ may mean a budget was hit, not that the data is missing.**
 
 ## Transactions
 
-Auto-commit only. Bolt `BEGIN`, `COMMIT`, and `ROLLBACK` are rejected. Each
-`RUN` or HTTP request commits on its own. Design writes to be idempotent — see
-[Identity and idempotency](#identity-and-idempotency) — rather than relying on
-rollback.
+Each `RUN` or HTTP request commits on its own. Design writes to be idempotent —
+see [Identity and idempotency](#identity-and-idempotency) — rather than relying
+on rollback.
+
+A Bolt transaction that holds one statement is accepted. This is what the Neo4j
+drivers send for `execute_query`, `execute_read` and `execute_write` (Python)
+and `executeQuery`, `executeRead` and `executeWrite` (JavaScript). The
+statement runs as an auto-commit statement with the transaction's metadata
+(database, mode, bookmarks, `tx_metadata`, `tx_timeout`), and `COMMIT` returns
+its bookmark. Because the statement has already committed:
+
+- A second statement in the same transaction is refused with
+  `Neo.ClientError.Request.Invalid`. Commit, then run it in a new transaction.
+- `ROLLBACK` after a read, or before any statement, succeeds. `ROLLBACK` after a
+  write is refused with `Neo.DatabaseError.Transaction.TransactionRollbackFailed`,
+  and the write stays.
+- A managed-transaction function that the driver retries runs its statement
+  again, so keep it idempotent.
 
 ## Benchmarks
 

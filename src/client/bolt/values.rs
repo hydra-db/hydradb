@@ -558,10 +558,6 @@ fn bolt_integer_overflow(value: u64) -> BoltError {
     }
 }
 
-pub(super) fn explicit_transactions_unsupported() -> BoltError {
-    BoltError::Transaction("explicit transactions are not supported; use auto-commit RUN queries".to_string())
-}
-
 pub(super) fn graph_error_to_bolt(error: GraphError) -> BoltError {
     match error {
         GraphError::GraphScopeAccessDenied { .. } => BoltError::Forbidden(error.to_string()),
