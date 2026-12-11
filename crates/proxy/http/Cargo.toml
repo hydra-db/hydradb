@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 description = "The turbolay proxy's HTTP adapter, a pingora ProxyHttp over the shared core"
+license.workspace = true
 publish = false
 
 # The only proxy crate that needs pingora's HTTP machinery, so editing the Bolt

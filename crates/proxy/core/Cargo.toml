@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 description = "The turbolay proxy's decisions: placement, routing, the owner cache, admission and metrics. No protocol or pingora types"
+license.workspace = true
 publish = false
 
 # Both adapters call into this crate for every decision, so it must not know

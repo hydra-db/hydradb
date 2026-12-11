@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 description = "Plain data shared by every turbolay proxy crate, and the pure retry policy"
+license.workspace = true
 publish = false
 
 # Every other proxy crate depends on this one and rebuilds when it changes, so

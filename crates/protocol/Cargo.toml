@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 description = "HydraDB wire protocol pieces shared by graph-node and the turbolay proxy: Bolt framing and handshakes, error codes, owner hints, HTTP header names"
+license.workspace = true
 publish = false
 
 # No dependency on `hydradb`. The kernel's Bolt server and the turbolay proxy

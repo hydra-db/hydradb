@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 description = "The Bolt connection session shared by graph-node and the turbolay proxy: limits, connection gate, handshake under a deadline, and the per-connection message loop"
+license.workspace = true
 publish = false
 
 # No dependency on `hydradb` and no TLS. graph-node runs this session behind

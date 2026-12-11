@@ -117,7 +117,7 @@ pub struct TelemetryConfig {
     /// `service.version`, and the `version` field `layers.rs` stamps on every
     /// log line.
     ///
-    /// Defaults to [`BuildInfo::version_string`] — `0.1.0+a1b2c3d4e5f6` — not
+    /// Defaults to [`BuildInfo::version_string`] — `0.5.0+a1b2c3d4e5f6` — not
     /// the bare `CARGO_PKG_VERSION`. That single substitution is what puts the
     /// commit on all of a deployment's logs: the Vector agent buckets any field
     /// without a dedicated column into ClickHouse's `attributes` map, so this

@@ -47,6 +47,15 @@ members = [
 ]
 exclude = ["docs", "crates/pg-hydradb"]
 
+# Shared by the root package and every member that sets `version.workspace` or
+# `license.workspace`. One version line, so the `version` in build info, logs
+# and usage reports is the release version, not a member's own `0.1.0`.
+# `.github/workflows/release.yml` reads the first `version = ` line of this
+# file, which is the one here.
+[workspace.package]
+version = "0.5.0"
+license = "Elastic-2.0"
+
 # One place for every third-party version, so a member cannot drift from the
 # root. Members inherit with `{ workspace = true }`. Two rules worth knowing
 # before editing: `optional` is *not* inheritable and must be repeated at each
@@ -154,13 +163,13 @@ unicode-normalization = "0.1.25"
 
 [package]
 name = "hydradb"
-version = "0.5.0"
+version.workspace = true
 edition = "2021"
 rust-version = "1.99"
 description = "Object-store-native distributed graph database"
 repository = "https://github.com/hydra-db/hydradb"
 readme = "README.md"
-license = "Elastic-2.0"
+license.workspace = true
 publish = false
 
 [features]

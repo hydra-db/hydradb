@@ -1,9 +1,10 @@
 [package]
 name = "hydradb-telemetry"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 rust-version = "1.99"
 description = "OpenTelemetry logs and traces for the HydraDB graph-node and graph-indexer binaries"
+license.workspace = true
 publish = false
 
 # No dependency on `hydradb`, and the kernel must not gain one on

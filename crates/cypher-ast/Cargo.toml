@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 description = "Parser-independent Cypher abstract syntax tree for HydraDB"
+license.workspace = true
 publish = false
 
 [dependencies]

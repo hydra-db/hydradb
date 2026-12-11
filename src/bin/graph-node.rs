@@ -677,8 +677,8 @@ async fn publish_heartbeat(
     // The commit, not just the package version. A heartbeat is the only place
     // the *live set* records what each node is running, so this is what answers
     // "is every node on the same build?" during a rolling deploy — a question
-    // `CARGO_PKG_VERSION` could never answer, since it reads `0.1.0` on both
-    // sides of every upgrade this repository has ever shipped.
+    // `CARGO_PKG_VERSION` cannot answer, since it changes only at a release
+    // and reads the same on both sides of most upgrades.
     let body = Heartbeat::new(
         node_id,
         hydradb_telemetry::BUILD_INFO.version_string(),
