@@ -150,6 +150,7 @@ pub fn offline_import_limits(vertices: usize, edges: usize, batch_size: usize) -
         max_bulk_import_edges: batch_size.max(4_096),
         max_artifact_build_edges: edges.max(1),
         max_query_result_vertices: vertices.max(1),
+        max_query_result_rows: records,
         max_query_intermediate_rows: records,
         max_query_index_candidates: records,
         max_query_scan_edges: edges.max(1),

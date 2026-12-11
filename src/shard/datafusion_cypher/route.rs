@@ -187,7 +187,7 @@ impl GraphShard {
                     &columns,
                     replay.return_manifest,
                     origin == StatementReceiptOrigin::Legacy,
-                    self.limits.max_query_result_vertices.max(1) as u64,
+                    self.limits.max_query_result_rows.max(1) as u64,
                     context.max_result_bytes.unwrap_or(DEFAULT_RESULT_BYTES),
                 )?;
                 let sequence =
@@ -224,7 +224,7 @@ impl GraphShard {
         let provider_cancel = CancellationToken::new();
         let budget = budget_limits(self, &context)?;
         let max_result_bytes = context.max_result_bytes.unwrap_or(DEFAULT_RESULT_BYTES);
-        let max_rows = self.limits.max_query_result_vertices.max(1) as u64;
+        let max_rows = self.limits.max_query_result_rows.max(1) as u64;
         let precommit_results = Arc::new(Mutex::new(PrecommitMutationResults::default()));
         let deadline = context
             .max_runtime_ms
@@ -1746,7 +1746,7 @@ fn provider_scope(context: &QueryContext) -> Result<ProviderScope, GraphError> {
 }
 
 fn budget_limits(shard: &GraphShard, context: &QueryContext) -> Result<BudgetLimits, GraphError> {
-    let max_total_rows = (shard.limits.max_query_result_vertices as u64).max(1);
+    let max_total_rows = (shard.limits.max_query_result_rows as u64).max(1);
     let max_total_bytes = context.max_result_bytes.unwrap_or(DEFAULT_RESULT_BYTES).max(1);
     let max_batch_rows = MAX_BATCH_ROWS.min(max_total_rows).max(1);
     let max_batch_bytes = MAX_BATCH_BYTES.min(max_total_bytes).max(1);

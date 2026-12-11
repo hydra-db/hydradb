@@ -1596,6 +1596,10 @@ impl GraphShard {
             )));
         }
         if request.projection == GraphKernelProjection::NodeId && request.edge.dst.id.is_none() && !window.is_default() && !query.distinct {
+            // The traversal checks this window against the vertex cap. Its rows
+            // answer to the row cap too: the limit up front, as other row
+            // windows do, and the count after, since a skip alone has no limit.
+            validate_query_result_window(window, self.limits.max_query_result_rows)?;
             let (vertices, edge_visits) = self
                 .reachable_vertices_window_in_hop_range_at(ReachableWindowRequest {
                     cell_id,
@@ -1611,6 +1615,7 @@ impl GraphShard {
             self.ensure_query_scan_edges("cypher_graph_kernel_window_edge_visits", edge_visits)?;
             self.ensure_query_intermediate_rows("cypher_graph_kernel_window_rows", vertices.len())?;
             let rows = graph_kernel_node_id_rows(vertices, budget)?;
+            ensure_limit("query_result_rows", rows.len() as u64, self.limits.max_query_result_rows as u64)?;
             return Ok(Some(QueryResultSet::new(query.columns.clone(), rows)));
         }
 
@@ -6979,7 +6984,7 @@ impl GraphShard {
             actual: window.skip,
             limit: usize::MAX as u64,
         })?;
-        let max = self.limits.max_query_result_vertices;
+        let max = self.limits.max_query_result_rows;
         let mut rows: Vec<_> = projected.into_iter().skip(skip).map(|projected| projected.row).collect();
         if let Some(limit) = window.limit {
             ensure_limit("query_result_limit", limit as u64, max as u64)?;
@@ -7036,7 +7041,7 @@ impl GraphShard {
             limit: usize::MAX as u64,
         })?;
         let mut rows: Vec<_> = rows.into_iter().skip(skip).collect();
-        let max = self.limits.max_query_result_vertices;
+        let max = self.limits.max_query_result_rows;
         if let Some(limit) = window.limit {
             ensure_limit("query_result_limit", limit as u64, max as u64)?;
             rows.truncate(limit);
@@ -7238,7 +7243,7 @@ impl GraphShard {
 
     #[cfg(feature = "opencypher")]
     fn query_page_context(&self, context: QueryContext, cursor_offset: u64, page_size: usize) -> Result<QueryContext> {
-        let max = self.limits.max_query_result_vertices;
+        let max = self.limits.max_query_result_rows;
         if page_size == 0 {
             return Err(GraphError::AdmissionRejected {
                 operation: "query_page_size",
