@@ -1335,7 +1335,7 @@ impl KubernetesQueryServiceDiscovery {
     }
 
     pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
-        self.bearer_token = QueryTransportSecret::try_new(token).ok();
+        self.bearer_token = Some(QueryTransportSecret::new(token));
         self
     }
 
@@ -1362,8 +1362,8 @@ impl QueryServiceDiscovery for KubernetesQueryServiceDiscovery {
             self.api_server, self.namespace
         );
         let mut request = self.http.get(url).query(&[("labelSelector", self.label_selector.as_str())]);
-        if let Some(token) = &self.bearer_token {
-            request = request.bearer_auth(token.expose_secret());
+        if let Some(token) = discovery_token("kubernetes", self.bearer_token.as_ref())? {
+            request = request.bearer_auth(token);
         }
         let value = request
             .send()
@@ -1401,7 +1401,7 @@ impl ConsulQueryServiceDiscovery {
     }
 
     pub fn with_token(mut self, token: impl Into<String>) -> Self {
-        self.token = QueryTransportSecret::try_new(token).ok();
+        self.token = Some(QueryTransportSecret::new(token));
         self
     }
 
@@ -1424,8 +1424,8 @@ impl QueryServiceDiscovery for ConsulQueryServiceDiscovery {
     async fn resolve_query_services(&self) -> Result<QueryServiceDirectory> {
         let url = format!("{}/v1/health/service/{}", self.base_url, self.service_name);
         let mut request = self.http.get(url).query(&[("passing", "1")]);
-        if let Some(token) = &self.token {
-            request = request.header("X-Consul-Token", token.expose_secret());
+        if let Some(token) = discovery_token("consul", self.token.as_ref())? {
+            request = request.header("X-Consul-Token", token);
         }
         let value = request
             .send()
@@ -1463,7 +1463,7 @@ impl EtcdQueryServiceDiscovery {
     }
 
     pub fn with_token(mut self, token: impl Into<String>) -> Self {
-        self.token = QueryTransportSecret::try_new(token).ok();
+        self.token = Some(QueryTransportSecret::new(token));
         self
     }
 
@@ -1488,8 +1488,8 @@ impl QueryServiceDiscovery for EtcdQueryServiceDiscovery {
         let range_end = base64::engine::general_purpose::STANDARD.encode(etcd_prefix_end(&self.prefix));
         let body = serde_json::json!({ "key": key, "range_end": range_end });
         let mut request = self.http.post(format!("{}/v3/kv/range", self.endpoint)).json(&body);
-        if let Some(token) = &self.token {
-            request = request.bearer_auth(token.expose_secret());
+        if let Some(token) = discovery_token("etcd", self.token.as_ref())? {
+            request = request.bearer_auth(token);
         }
         let value = request
             .send()
@@ -4007,6 +4007,19 @@ fn service_discovery_error(provider: &'static str, err: impl std::fmt::Display) 
     }
 }
 
+// An empty token from a builder is kept as an invalid secret, so discovery
+// refuses to send instead of quietly going out without credentials.
+#[cfg(feature = "query-service-discovery")]
+fn discovery_token<'a>(provider: &'static str, token: Option<&'a QueryTransportSecret>) -> Result<Option<&'a str>> {
+    match token {
+        Some(secret) if !secret.is_valid() => Err(GraphError::UnsafeDurabilityConfig {
+            operation: "query_service_discovery",
+            reason: format!("{provider} service discovery token cannot be empty"),
+        }),
+        token => Ok(token.map(QueryTransportSecret::expose_secret)),
+    }
+}
+
 #[cfg(feature = "query-transport")]
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 struct QueryTransportAuth {
@@ -5290,5 +5303,46 @@ fn transport_remote_error(
             dialect: "QueryTransport",
             feature,
         },
+    }
+}
+
+#[cfg(all(test, feature = "query-service-discovery"))]
+mod service_discovery_token_tests {
+    use super::*;
+
+    // Port 1 is closed, so a request that does get sent fails at send time.
+    // An empty token has to fail before that, with the token error.
+    fn assert_rejects_empty_token(result: Result<QueryServiceDirectory>, provider: &str) {
+        match result {
+            Err(GraphError::UnsafeDurabilityConfig { operation, reason }) => {
+                assert_eq!(operation, "query_service_discovery");
+                assert_eq!(reason, format!("{provider} service discovery token cannot be empty"));
+            }
+            Err(other) => panic!("{provider}: expected the empty token error, got {other:?}"),
+            Ok(_) => panic!("{provider}: expected the empty token error, got a directory"),
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_or_blank_tokens_fail_before_sending() {
+        for token in ["", "   "] {
+            let kubernetes = KubernetesQueryServiceDiscovery::new("http://127.0.0.1:1", "default", "app=hydradb").with_bearer_token(token);
+            assert_rejects_empty_token(kubernetes.resolve_query_services().await, "kubernetes");
+
+            let consul = ConsulQueryServiceDiscovery::new("http://127.0.0.1:1", "hydradb").with_token(token);
+            assert_rejects_empty_token(consul.resolve_query_services().await, "consul");
+
+            let etcd = EtcdQueryServiceDiscovery::new("http://127.0.0.1:1", "/hydradb/").with_token(token);
+            assert_rejects_empty_token(etcd.resolve_query_services().await, "etcd");
+        }
+    }
+
+    #[tokio::test]
+    async fn valid_token_still_sends_the_request() {
+        let consul = ConsulQueryServiceDiscovery::new("http://127.0.0.1:1", "hydradb").with_token("secret");
+        match consul.resolve_query_services().await {
+            Err(GraphError::CorruptValue { key, .. }) => assert_eq!(key, "query/service_discovery/consul/send"),
+            other => panic!("expected a send error, got {:?}", other.map(|_| ())),
+        }
     }
 }
