@@ -349,7 +349,9 @@ struct PreparedVertexDelete {
 enum VertexDeleteBatchMode {
     RejectConnected,
     Detach,
+    #[cfg_attr(all(test, not(feature = "opencypher")), allow(dead_code))] // only opencypher and the private test suite call these
     IsolatedOnly,
+    #[cfg_attr(all(test, not(feature = "opencypher")), allow(dead_code))] // only opencypher and the private test suite call these
     DetachAndIsolated,
 }
 
@@ -2207,6 +2209,7 @@ impl GraphShard {
     }
 
     #[cfg(any(feature = "opencypher", test))]
+    #[cfg_attr(all(test, not(feature = "opencypher")), allow(dead_code))] // only opencypher and the private test suite call these
     pub(crate) async fn delete_isolated_vertex_mutations_batch(
         &self,
         cell_id: &str,
@@ -2242,6 +2245,7 @@ impl GraphShard {
     }
 
     #[cfg(any(feature = "opencypher", test))]
+    #[cfg_attr(all(test, not(feature = "opencypher")), allow(dead_code))] // only opencypher and the private test suite call these
     pub(crate) async fn delete_vertices_and_isolated_candidates_batch(
         &self,
         cell_id: &str,
