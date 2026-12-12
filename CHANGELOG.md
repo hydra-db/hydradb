@@ -23,6 +23,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PutMode::Update not yet implemented by LocalFileSystem`, also after more
   restarts. The local store now does conditional updates itself, so the new
   process takes over the expired lease and writes continue (#318).
+- **Bearer-token comparison no longer leaks token length.** The node's mutating
+  control routes and the indexer's wake endpoint now hash both the supplied and
+  configured tokens with SHA-256 before the constant-time comparison, matching
+  the query transport's auth path. The previous raw byte comparison
+  short-circuited on a length mismatch and so leaked the configured token's
+  length through timing
+  ([#316](https://github.com/hydra-db/hydradb/issues/316)).
 
 ## [0.5.0] - 2026-11-18
 
