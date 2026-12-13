@@ -242,11 +242,6 @@ path = "examples/fence_worker.rs"
 required-features = ["chaos-harness"]
 
 [[example]]
-name = "opencypher_tck_report"
-path = "query-language/cypher/examples/opencypher_tck_report.rs"
-required-features = ["opencypher"]
-
-[[example]]
 name = "query_bench"
 path = "examples/query_bench.rs"
 required-features = ["opencypher"]
