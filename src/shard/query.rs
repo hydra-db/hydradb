@@ -11308,6 +11308,14 @@ fn aggregate_projected_rows(
     order_by: &[RowSort],
     budget: &QueryBudget,
 ) -> Result<Vec<ProjectedQueryRow>> {
+    // count(expr) finalizes to a Count value too, so count(*) is found by its
+    // projection. Checked before grouping so an empty match is rejected as well.
+    let count_all_idx = projections
+        .iter()
+        .position(|projection| matches!(projection, RowProjection::CountAll));
+    if count_all_idx.is_none() && order_by.iter().any(|sort| matches!(sort.expression, RowSortExpression::CountAll)) {
+        return Err(count_all_order_by_not_projected());
+    }
     let group_projection_indexes: Vec<_> = projections
         .iter()
         .enumerate()
@@ -11375,7 +11383,7 @@ fn aggregate_projected_rows(
             }
         }
         let row = QueryRow::new(values);
-        let sort_keys = sort_keys_for_projected_only(&row, columns, order_by)?;
+        let sort_keys = sort_keys_for_projected_only(&row, count_all_idx, columns, order_by)?;
         push_projected_query_row(&mut projected, row, sort_keys);
     }
     Ok(projected)
@@ -11560,18 +11568,19 @@ fn sort_keys_for_row(binding_row: &BindingRow, row: &QueryRow, columns: &[QueryC
 }
 
 #[cfg(feature = "opencypher")]
-fn sort_keys_for_projected_only(row: &QueryRow, columns: &[QueryColumn], order_by: &[RowSort]) -> Result<Vec<QueryValue>> {
+fn sort_keys_for_projected_only(
+    row: &QueryRow,
+    count_all_idx: Option<usize>,
+    columns: &[QueryColumn],
+    order_by: &[RowSort],
+) -> Result<Vec<QueryValue>> {
     let mut keys = Vec::with_capacity(order_by.len());
     for sort in order_by {
         keys.push(match &sort.expression {
             RowSortExpression::Column { name } => projected_column_value(row, columns, name)?,
             RowSortExpression::CountAll => {
-                let Some(value) = row.values.iter().find(|value| matches!(value, QueryValue::Count(_))) else {
-                    return Err(GraphError::UnsupportedQuery {
-                        reason: QueryFailureReason::OrderWindow,
-                        dialect: "OpenCypher",
-                        feature: "count(*) ORDER BY requires an aggregate row".to_string(),
-                    });
+                let Some(value) = count_all_idx.and_then(|idx| row.values.get(idx)) else {
+                    return Err(count_all_order_by_not_projected());
                 };
                 value.clone()
             }
@@ -11592,6 +11601,15 @@ fn sort_keys_for_projected_only(row: &QueryRow, columns: &[QueryColumn], order_b
         });
     }
     Ok(keys)
+}
+
+#[cfg(feature = "opencypher")]
+fn count_all_order_by_not_projected() -> GraphError {
+    GraphError::UnsupportedQuery {
+        reason: QueryFailureReason::OrderWindow,
+        dialect: "OpenCypher",
+        feature: "count(*) ORDER BY requires count(*) in RETURN".to_string(),
+    }
 }
 
 #[cfg(feature = "opencypher")]
@@ -12000,4 +12018,90 @@ fn relationship_rows_for_edge(
         ));
     }
     rows
+}
+
+#[cfg(all(test, feature = "opencypher"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn order_by_count_star_sorts_by_count_star_not_another_count() {
+        let shard = GraphShard::open_standalone_writer(
+            "cypher-order-by-count-star",
+            Arc::new(slatedb::object_store::memory::InMemory::new()),
+        )
+        .await
+        .unwrap();
+        let missing_count_all = "MATCH (n:User) RETURN n.team AS team, count(n.score) AS scored ORDER BY count(*) DESC";
+        let assert_order_window = |error: GraphError| {
+            assert!(
+                matches!(
+                    error,
+                    GraphError::UnsupportedQuery {
+                        reason: QueryFailureReason::OrderWindow,
+                        ..
+                    }
+                ),
+                "{error:?}"
+            );
+        };
+
+        // With no rows there are no groups, and the query must still be rejected.
+        assert_order_window(
+            shard
+                .execute_cypher_rows(QueryContext::new("cell-0", "empty-unprojected-count-star"), missing_count_all)
+                .await
+                .unwrap_err(),
+        );
+
+        for user in [1, 2, 3] {
+            shard
+                .set_vertex_metadata(
+                    "cell-0",
+                    user,
+                    VertexMetadata::default()
+                        .with_label("User")
+                        .with_property("team", VertexPropertyValue::String("a".to_string())),
+                )
+                .await
+                .unwrap();
+        }
+        shard
+            .set_vertex_metadata(
+                "cell-0",
+                4,
+                VertexMetadata::default()
+                    .with_label("User")
+                    .with_property("team", VertexPropertyValue::String("b".to_string()))
+                    .with_property("score", VertexPropertyValue::Integer(5)),
+            )
+            .await
+            .unwrap();
+
+        // count(n.score) is projected before count(*) and orders the groups the
+        // other way round, so sorting by the wrong count column is visible.
+        let rows = shard
+            .execute_cypher_rows(
+                QueryContext::new("cell-0", "order-by-count-star"),
+                "MATCH (n:User) RETURN n.team AS team, count(n.score) AS scored, count(*) AS total ORDER BY count(*) DESC",
+            )
+            .await
+            .unwrap();
+        let team = |name: &str| QueryValue::Property(VertexPropertyValue::String(name.to_string()));
+        assert_eq!(
+            rows.rows,
+            vec![
+                QueryRow::new(vec![team("a"), QueryValue::Count(0), QueryValue::Count(3)]),
+                QueryRow::new(vec![team("b"), QueryValue::Count(1), QueryValue::Count(1)]),
+            ]
+        );
+
+        assert_order_window(
+            shard
+                .execute_cypher_rows(QueryContext::new("cell-0", "unprojected-count-star"), missing_count_all)
+                .await
+                .unwrap_err(),
+        );
+        shard.close().await.unwrap();
+    }
 }
