@@ -66,9 +66,8 @@ DEFAULT_DIVERGENCES = PARITY_DIR / "neo4j-divergences.json"
 # multiset comparison. Only the orders Cypher itself guarantees: an ORDER BY on
 # the result, one row, or none.
 #
-# Deliberately narrower than `MatrixRow::assert_rows_match` in
-# src/shard/legacy_read_parity.rs, which also compares `union-arm-order`
-# positionally. That is sound there, where both sides are HydraDB and run the
+# Deliberately narrower than the engine-to-engine parity check, which also
+# compares `union-arm-order` positionally. That is sound there, where both sides are HydraDB and run the
 # arms the same way, but it is not a Cypher guarantee: rows inside a UNION ALL
 # arm with no ORDER BY come back in whatever order the arm produces them, and
 # Neo4j's order for the same arm changes between runs.
@@ -122,6 +121,8 @@ def canonical_expected(value: Any) -> Canonical:
         return ("list", tuple(canonical_expected(item) for item in payload))
     if kind == "map":
         return ("map", tuple(sorted((key, canonical_expected(item)) for key, item in payload.items())))
+    if kind == "node":
+        return ("int", int(payload["id"]))
     if kind == "relationship":
         return ("relationship", int(payload["src"]), payload["type"], int(payload["dst"]))
     raise OracleError(f"unrecognised matrix value kind {kind!r}")

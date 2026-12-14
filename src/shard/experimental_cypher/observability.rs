@@ -10,7 +10,7 @@
 //!
 //! What goes where:
 //!
-//! - **Metric labels:** `cell_id` only, through the existing per-cell counters.
+//! - **Metric labels:** `cell_id`, plus the bounded expansion path vocabulary.
 //!   Route and fallback are separate counters, not labels.
 //! - **Span attributes on every request:** stage times, plan hash, capability,
 //!   route, storage calls, the widest intermediate result, and what chose the
@@ -33,9 +33,9 @@ use hydradb_cypher_engine::{
 };
 
 use super::super::query_optimizer::{slow_query_threshold_ms, wide_plan_threshold_rows};
-use super::GraphShard;
+use super::{GraphIndexProfileStage, GraphShard};
 use crate::core::state::ReadAccounting;
-use crate::{graph_now_millis, ExperimentalOperatorMetricsSnapshot, GraphError};
+use crate::{graph_now_millis, ExperimentalOperatorMetricsSnapshot, GraphError, GraphOperationalMetrics};
 
 /// An operator estimate is a miss when it is off from the rows produced by at
 /// least this ratio...
@@ -66,6 +66,29 @@ pub(super) struct RequestWork {
     /// What chose the access path: the probe's runs and the reports of
     /// statistics-chosen accesses. Same locking argument as `profiler`.
     access: Mutex<AccessObservation>,
+    graph_index_generation_loads: AtomicU64,
+    graph_index_generation_load_bytes: AtomicU64,
+    graph_index_generation_load_us: AtomicU64,
+    graph_index_generation_decodes: AtomicU64,
+    graph_index_generation_decode_us: AtomicU64,
+    graph_index_generation_compiles: AtomicU64,
+    graph_index_generation_compile_us: AtomicU64,
+    graph_index_wal_overlays: AtomicU64,
+    graph_index_wal_overlay_us: AtomicU64,
+    expansion_lookups: [AtomicU64; 4],
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct GraphIndexObservation {
+    generation_loads: u64,
+    generation_load_bytes: u64,
+    generation_load_us: u64,
+    generation_decodes: u64,
+    generation_decode_us: u64,
+    generation_compiles: u64,
+    generation_compile_us: u64,
+    wal_overlays: u64,
+    wal_overlay_us: u64,
 }
 
 /// The runtime probe and the statistics-chosen accesses of one request.
@@ -158,6 +181,69 @@ impl RequestWork {
     pub(super) fn access(&self) -> AccessObservation {
         self.lock_access().clone()
     }
+
+    fn graph_index(&self) -> GraphIndexObservation {
+        GraphIndexObservation {
+            generation_loads: self.graph_index_generation_loads.load(Ordering::Relaxed),
+            generation_load_bytes: self.graph_index_generation_load_bytes.load(Ordering::Relaxed),
+            generation_load_us: self.graph_index_generation_load_us.load(Ordering::Relaxed),
+            generation_decodes: self.graph_index_generation_decodes.load(Ordering::Relaxed),
+            generation_decode_us: self.graph_index_generation_decode_us.load(Ordering::Relaxed),
+            generation_compiles: self.graph_index_generation_compiles.load(Ordering::Relaxed),
+            generation_compile_us: self.graph_index_generation_compile_us.load(Ordering::Relaxed),
+            wal_overlays: self.graph_index_wal_overlays.load(Ordering::Relaxed),
+            wal_overlay_us: self.graph_index_wal_overlay_us.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Add one graph-index phase to the experimental request currently executing
+/// on this task. Calls outside such a request still reach the shard histogram
+/// but deliberately have no query profile to update.
+pub(super) fn record_graph_index_profile_stage(stage: GraphIndexProfileStage, elapsed: Duration) {
+    let elapsed_us = micros(elapsed);
+    let _ = REQUEST_WORK.try_with(|work| {
+        let (count, total_us) = match stage {
+            GraphIndexProfileStage::GenerationLoad => (&work.graph_index_generation_loads, &work.graph_index_generation_load_us),
+            GraphIndexProfileStage::GenerationDecode => (&work.graph_index_generation_decodes, &work.graph_index_generation_decode_us),
+            GraphIndexProfileStage::GenerationCompile => (&work.graph_index_generation_compiles, &work.graph_index_generation_compile_us),
+            GraphIndexProfileStage::WalOverlay => (&work.graph_index_wal_overlays, &work.graph_index_wal_overlay_us),
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+        total_us.fetch_add(elapsed_us, Ordering::Relaxed);
+    });
+}
+
+pub(super) fn record_graph_index_generation_load_bytes(bytes: u64) {
+    let _ = REQUEST_WORK.try_with(|work| {
+        work.graph_index_generation_load_bytes.fetch_add(bytes, Ordering::Relaxed);
+    });
+}
+
+/// A completed source/type/direction lookup, including an empty result.
+#[derive(Clone, Copy)]
+pub(super) enum ExpansionPath {
+    Csc,
+    Adjacency,
+    Seek,
+    Page,
+}
+
+/// Report accumulated lookups once per batch, to the shard and current query.
+pub(super) fn record_expansion_lookups(metrics: &GraphOperationalMetrics, path: ExpansionPath, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let counter = match path {
+        ExpansionPath::Csc => &metrics.query_expansion_csc_lookups,
+        ExpansionPath::Adjacency => &metrics.query_expansion_adjacency_lookups,
+        ExpansionPath::Seek => &metrics.query_expansion_seek_lookups,
+        ExpansionPath::Page => &metrics.query_expansion_page_lookups,
+    };
+    counter.fetch_add(count as u64, Ordering::Relaxed);
+    let _ = REQUEST_WORK.try_with(|work| {
+        work.expansion_lookups[path as usize].fetch_add(count as u64, Ordering::Relaxed);
+    });
 }
 
 /// One run of the runtime equality probe, and whether it answered.
@@ -266,6 +352,16 @@ pub(super) fn request_span() -> tracing::Span {
         hydradb.query.stage.operator_cpu_us = tracing::field::Empty,
         hydradb.query.stage.result_us = tracing::field::Empty,
         hydradb.query.storage.calls = tracing::field::Empty,
+        hydradb.query.graph_index.generation.load.count = tracing::field::Empty,
+        hydradb.query.graph_index.generation.load_bytes = tracing::field::Empty,
+        hydradb.query.graph_index.generation.load_us = tracing::field::Empty,
+        hydradb.query.graph_index.generation.decode_us = tracing::field::Empty,
+        hydradb.query.graph_index.generation.compile_us = tracing::field::Empty,
+        hydradb.query.graph_index.wal_overlay_us = tracing::field::Empty,
+        hydradb.query.expansion.csc_lookups = tracing::field::Empty,
+        hydradb.query.expansion.adjacency_lookups = tracing::field::Empty,
+        hydradb.query.expansion.seek_lookups = tracing::field::Empty,
+        hydradb.query.expansion.page_lookups = tracing::field::Empty,
         hydradb.query.stats.sequence = tracing::field::Empty,
         hydradb.query.stats.age_ms = tracing::field::Empty,
         hydradb.query.access_path.source = tracing::field::Empty,
@@ -408,6 +504,44 @@ impl RequestObservation {
         span.record("hydradb.query.stage.operator_cpu_us", micros(operator_cpu));
         span.record("hydradb.query.stage.result_us", micros(self.result));
         span.record("hydradb.query.storage.calls", storage_calls);
+        for (field, count) in [
+            "hydradb.query.expansion.csc_lookups",
+            "hydradb.query.expansion.adjacency_lookups",
+            "hydradb.query.expansion.seek_lookups",
+            "hydradb.query.expansion.page_lookups",
+        ]
+        .into_iter()
+        .zip(&self.work.expansion_lookups)
+        {
+            span.record(field, count.load(Ordering::Relaxed));
+        }
+        let graph_index = self.work.graph_index();
+        if graph_index.generation_loads > 0 {
+            span.record("hydradb.query.graph_index.generation.load.count", graph_index.generation_loads);
+            span.record("hydradb.query.graph_index.generation.load_bytes", graph_index.generation_load_bytes);
+            span.record("hydradb.query.graph_index.generation.load_us", graph_index.generation_load_us);
+        }
+        for (elapsed_field, count, elapsed_us) in [
+            (
+                "hydradb.query.graph_index.generation.decode_us",
+                graph_index.generation_decodes,
+                graph_index.generation_decode_us,
+            ),
+            (
+                "hydradb.query.graph_index.generation.compile_us",
+                graph_index.generation_compiles,
+                graph_index.generation_compile_us,
+            ),
+            (
+                "hydradb.query.graph_index.wal_overlay_us",
+                graph_index.wal_overlays,
+                graph_index.wal_overlay_us,
+            ),
+        ] {
+            if count > 0 {
+                span.record(elapsed_field, elapsed_us);
+            }
+        }
         if let Some((sequence, built_at_ms)) = self.planner_statistics {
             span.record("hydradb.query.stats.sequence", sequence);
             span.record("hydradb.query.stats.age_ms", graph_now_millis().saturating_sub(built_at_ms));

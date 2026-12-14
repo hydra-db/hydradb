@@ -170,13 +170,95 @@ pub(crate) struct CompiledGraphBlasMatrix {
     estimated_resident_bytes: usize,
 }
 
-struct CompiledCompactCscMatrix {
+/// A borrowed source window, resumed by source position and neighbor offset.
+/// Callers reuse the positional offset buffer and account between edge batches.
+#[cfg(feature = "experimental-cypher-engine")]
+pub(crate) struct CscCursor<'a> {
+    matrix: &'a CompiledCompactCscMatrix,
+    sources: &'a [VertexId],
+    source_pos: usize,
+    // Next edge position and exclusive end of the current vertex's edge block.
+    next: usize,
+    end: usize,
+}
+
+#[cfg(feature = "experimental-cypher-engine")]
+impl<'a> CscCursor<'a> {
+    pub(crate) fn is_complete(&self) -> bool {
+        self.source_pos == self.sources.len()
+    }
+
+    pub(crate) fn source_pos(&self) -> usize {
+        self.source_pos
+    }
+
+    pub(crate) fn matrix(&self) -> &'a CompiledCompactCscMatrix {
+        self.matrix
+    }
+
+    pub(crate) fn sources(&self) -> &'a [VertexId] {
+        self.sources
+    }
+
+    /// Plan one (start, stop) range per source, retaining empty source slots.
+    /// Slot i belongs to sources[first_source + i], where first_source is the
+    /// source position before this call. Only the last source can be split.
+    /// Returns the number of offset slots filled and base edges in this batch.
+    pub(crate) fn plan_offsets(&mut self, allowance: usize, offsets: &mut [(usize, usize)]) -> (usize, usize) {
+        if allowance == 0 || self.is_complete() {
+            return (0, 0);
+        }
+        assert!(offsets.len() >= self.sources.len(), "offset buffer must fit the source window");
+        let matrix = self.matrix;
+        // Select the pointer width once, before planning the source window.
+        match &matrix.pointers {
+            CompactOrdinalVec::U32(pointers) => self.plan_typed_offsets(allowance, offsets, pointers),
+            CompactOrdinalVec::U64(pointers) => self.plan_typed_offsets(allowance, offsets, pointers),
+        }
+    }
+
+    fn plan_typed_offsets<P: Copy + Into<u64>>(
+        &mut self,
+        allowance: usize,
+        offsets: &mut [(usize, usize)],
+        pointers: &[P],
+    ) -> (usize, usize) {
+        let mut slots = 0;
+        let mut edges = 0;
+        for (&source, slot) in self.sources[self.source_pos..].iter().zip(offsets.iter_mut()) {
+            // Retain a split row's offsets rather than resolving its source again.
+            if self.next == self.end {
+                (self.next, self.end) = match self.matrix.vertices.binary_search(&source) {
+                    Ok(ordinal) => (pointers[ordinal].into() as usize, pointers[ordinal + 1].into() as usize),
+                    Err(_) => (0, 0),
+                };
+            }
+            // Fit this source into the remaining edge budget. If split, retain
+            // its source position and next offset for the following edge batch.
+            let take = (self.end - self.next).min(allowance - edges);
+            let stop = self.next + take;
+            *slot = (self.next, stop);
+            self.next = stop;
+            slots += 1;
+            edges += take;
+            if self.next == self.end {
+                self.source_pos += 1;
+            }
+            if edges == allowance {
+                break;
+            }
+        }
+        (slots, edges)
+    }
+}
+
+pub(crate) struct CompiledCompactCscMatrix {
     vertices: Vec<VertexId>,
     pointers: CompactOrdinalVec,
     indices: CompactOrdinalVec,
 }
 
-enum CompactOrdinalVec {
+pub(crate) enum CompactOrdinalVec {
     U32(Vec<u32>),
     U64(Vec<u64>),
 }
@@ -229,6 +311,16 @@ impl CompactOrdinalVec {
 }
 
 impl CompiledCompactCscMatrix {
+    #[cfg(feature = "experimental-cypher-engine")]
+    pub(crate) fn vertices(&self) -> &[VertexId] {
+        &self.vertices
+    }
+
+    #[cfg(feature = "experimental-cypher-engine")]
+    pub(crate) fn indices(&self) -> &CompactOrdinalVec {
+        &self.indices
+    }
+
     fn from_csc(csc: &GraphBlasCsc) -> Self {
         Self {
             vertices: csc.vertices.clone(),
@@ -669,6 +761,39 @@ impl CompiledGraphBlasMatrix {
     #[cfg(feature = "opencypher")]
     pub(crate) fn out_neighbors(&self, vertex: VertexId) -> Vec<VertexId> {
         self.canonical_out.neighbors(vertex)
+    }
+
+    /// Borrow a source window without allocating neighbor results. Incoming
+    /// access initializes the shared reverse CSC if preparation has not done so.
+    #[cfg(feature = "experimental-cypher-engine")]
+    pub(crate) fn neighbor_batch_cursor<'a>(&'a self, sources: &'a [VertexId], incoming: bool) -> CscCursor<'a> {
+        let matrix = if incoming {
+            self.canonical_in.get_or_init(|| self.canonical_out.transpose())
+        } else {
+            &self.canonical_out
+        };
+        CscCursor {
+            matrix,
+            sources,
+            source_pos: 0,
+            next: 0,
+            end: 0,
+        }
+    }
+
+    /// Prepare the shared reverse CSC during operator setup. Only the caller
+    /// that builds it reports a duration; warm users perform no construction.
+    /// Both orientations are already reserved in the matrix cache's budget.
+    #[cfg(feature = "experimental-cypher-engine")]
+    pub(crate) fn ensure_incoming(&self) -> Option<std::time::Duration> {
+        let mut elapsed = None;
+        self.canonical_in.get_or_init(|| {
+            let started = std::time::Instant::now();
+            let reverse = self.canonical_out.transpose();
+            elapsed = Some(started.elapsed());
+            reverse
+        });
+        elapsed
     }
 
     /// Read a prepared reverse degree without allocating the reverse CSC.

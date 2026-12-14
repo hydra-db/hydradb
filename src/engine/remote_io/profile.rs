@@ -24,8 +24,11 @@ impl Timings {
         (!*closed).then(|| record(self))
     }
 
-    pub(super) fn record_chunk(&self, duration: Duration) {
-        self.record(|p| p.get_body_chunk.record(duration));
+    pub(super) fn record_chunk(&self, duration: Duration, bytes: usize) {
+        self.record(|p| {
+            p.counters.get_bytes.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+            p.get_body_chunk.record(duration);
+        });
     }
 
     fn start(self: Arc<Self>, request: Request) -> Option<RequestTimer> {
@@ -75,12 +78,6 @@ pub(super) struct RequestTimer {
 
 pub(super) fn start(request: Request) -> Option<RequestTimer> {
     ACTIVE.load_full()?.start(request)
-}
-
-pub(super) fn note_get_bytes(bytes: usize) {
-    if let Some(timings) = &*ACTIVE.load() {
-        timings.record(|p| p.counters.get_bytes.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed));
-    }
 }
 
 impl Drop for RequestTimer {

@@ -81,7 +81,7 @@ visible WAL tail is applied to the indexed base. See
 
 The published image needs no Rust toolchain or native libraries. Each release
 pushes `ghcr.io/hydra-db/hydradb` for `linux/amd64` and `linux/arm64`, tagged
-`latest`, the version (`0.5.0`, `0.5`, `0`), and `sha-<commit>`. Its entrypoint
+`latest`, the version (`0.6.0`, `0.6`, `0`), and `sha-<commit>`. Its entrypoint
 is `graph-node`. Use `0.5.0` or later: a `0.4.x` node can abort with
 `has overflowed its stack` on a normal write unless you pass
 `-e RUST_MIN_STACK=33554432`
@@ -109,7 +109,7 @@ curl -fsS http://127.0.0.1:9090/readyz && echo READY
 ```
 
 Ports, token, and namespace match [Run a local node](#run-a-local-node), so its
-`curl` examples work unchanged. Bolt clients use any non-empty username and the
+Bolt example works unchanged. Bolt clients use any non-empty username and the
 token as the password. The graph persists in `.hydradb/store` across
 `docker rm`; delete the directory to start over.
 
@@ -117,8 +117,8 @@ The token is readable only by its owner, and the ports are published on
 loopback only, so nothing outside this machine can reach the node. This recipe
 is for local development. For production, treat the token as a real secret:
 generate a unique random value, keep it out of docs and shell history, deliver
-it through a secret manager (the [Helm chart](#kubernetes) mounts it from a
-Kubernetes Secret), and turn TLS back on by dropping `GRAPH_ALLOW_PLAINTEXT`.
+it through a secret manager, and turn TLS back on by dropping
+`GRAPH_ALLOW_PLAINTEXT`.
 
 The container runs as uid `10001`. Docker Desktop maps bind-mount ownership for
 you. On Linux, hand both mounts to that uid first, or the node exits with
@@ -133,8 +133,10 @@ and the node exits with `Permission denied`. Change `GRAPH_ADVERTISED_BOLT_ADDR`
 and `GRAPH_BOLT_NODE_ADDRESSES` if clients reach the node by another address.
 
 The image also ships `graph-indexer` and `falkor-dump-import` (use
-`--entrypoint`), and is built with the DataFusion engine and OTLP export. For
-production, use the [Helm chart](#kubernetes), which defaults to this image.
+`--entrypoint`), and is built with the DataFusion engine and OTLP export. It runs
+the experimental Cypher engine by default; pass `-e GRAPH_CYPHER_ENGINE=legacy`
+or `-e GRAPH_CYPHER_ENGINE=datafusion` to pick another. See
+[Query engines](USING-HYDRADB.md#query-engines).
 
 ### Prerequisites
 
@@ -187,23 +189,29 @@ cargo run --locked --features server-runtime --bin graph-node
 
 It listens on Bolt `127.0.0.1:7687`, HTTP `127.0.0.1:8443`, and admin
 `127.0.0.1:9090`. The node holds the foreground; from a second shell, write and
-read a small graph over HTTP:
+read a small graph over Bolt with the Neo4j Python driver:
 
 ```bash
-TOKEN='local-development-token-32-bytes'
+python3 -m venv .hydradb/venv && .hydradb/venv/bin/pip install neo4j
 
-curl -sS http://127.0.0.1:8443/v1/graphs/default/query \
-  -H "Authorization: Bearer $TOKEN" -H 'X-Graph-Namespace: default' \
-  -H 'Content-Type: application/json' \
-  --data '{"cell_id":"cell-0","query":"CREATE (a {id: 1})-[:FOLLOWS]->(b {id: 2})"}'
+.hydradb/venv/bin/python - <<'PY'
+from neo4j import GraphDatabase
 
-curl -sS http://127.0.0.1:8443/v1/graphs/default/query \
-  -H "Authorization: Bearer $TOKEN" -H 'X-Graph-Namespace: default' \
-  -H 'Content-Type: application/json' \
-  --data '{"cell_id":"cell-0","query":"MATCH (a {id: 1})-[:FOLLOWS]->(b) RETURN b.id AS id"}'
+TOKEN = "local-development-token-32-bytes"
+with GraphDatabase.driver("bolt://127.0.0.1:7687", auth=("neo4j", TOKEN)) as driver:
+    driver.verify_connectivity()
+    with driver.session(database="default") as session:
+        session.run("MERGE (a {id: 1})-[:FOLLOWS]->(b {id: 2})").consume()
+        row = session.run(
+            "MATCH (a {id: 1})-[:FOLLOWS]->(b) RETURN b.id AS id"
+        ).single(strict=True)
+        print(row["id"])  # 2
+PY
 ```
 
-The second call returns one row with `{"type":"vertex_id","value":2}`.
+It prints `2`. Any Neo4j driver works the same way. JavaScript, and the HTTP
+query API for clients without a driver, are in
+[USING-HYDRADB.md](USING-HYDRADB.md#connecting).
 
 ## Querying
 
@@ -217,24 +225,7 @@ Snapshot-scoped native path and degree procedures (`algo.SPpaths`,
 `algo.SSpaths`, `algo.MSpaths`, `algo.degree`) run over compiled GraphBLAS
 topology. The query surface, worked examples, and read-consistency modes are in
 [USING-HYDRADB.md](USING-HYDRADB.md) and the
-[OpenCypher subset](cypher-compat.md).
-
-## Kubernetes
-
-The Helm chart deploys query nodes, indexer workers, services, cache volumes,
-network policies, disruption budgets, TLS, authentication, and optional
-Prometheus integration.
-
-```bash
-helm upgrade --install hydradb charts/hydradb \
-  --namespace hydradb --create-namespace \
-  --values charts/hydradb/examples/values-eks.yaml \
-  --atomic --timeout 15m
-```
-
-Copy and edit the example values first; credentials, buckets, image references,
-TLS, and advertised Bolt addresses are environment-specific. See the
-[Helm chart guide](charts/hydradb/README.md).
+[Legacy OpenCypher subset](cypher-compat.md).
 
 ## Observability
 
@@ -261,7 +252,6 @@ src/query/          OpenCypher parsing, algebra, planning, transport types
 src/client/         Bolt, HTTP, authentication, quotas, cursors
 src/sparse_kernel/  Rust sparse and SuiteSparse GraphBLAS execution
 crates/             placement and telemetry workspace crates
-charts/hydradb/     Kubernetes Helm chart
 query-language/     openCypher and GQL grammar, harness, and the TCK suite
 ```
 
@@ -271,8 +261,7 @@ query-language/     openCypher and GQL grammar, harness, and the TCK suite
 |---|---|
 | [Architecture](architecture.md) | Design, snapshots, writer ownership, query execution, indexing |
 | [Using HydraDB](USING-HYDRADB.md) | Connecting, the OpenCypher dialect, path queries, query engines, consistency, operating |
-| [OpenCypher subset](cypher-compat.md) | What the engine accepts and rejects at parse time |
-| [Helm chart guide](charts/hydradb/README.md) | Kubernetes configuration, TLS, auth, upgrades |
+| [Legacy OpenCypher subset](cypher-compat.md) | What the engine accepts and rejects at parse time |
 
 ## Benchmarks
 

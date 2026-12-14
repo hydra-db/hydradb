@@ -130,6 +130,19 @@ pub trait GraphRead {
     fn vertex(&self, id: i64) -> Option<&Vertex>;
     fn edge(&self, id: i64) -> Option<&Edge>;
 
+    /// The edge's ranking key; equal keys are ordered by internal edge id.
+    /// The default requires resident endpoint sort keys and preserves CSR order.
+    /// Lazy adapters override it using identity already loaded with the edge.
+    fn edge_order_key(&self, edge: &Edge) -> Result<impl Ord + '_, GraphError> {
+        let vertex_key = |id| {
+            let vertex = self
+                .vertex(id)
+                .ok_or(GraphError::InconsistentGraph("adjacency refers to a missing vertex"))?;
+            Ok::<_, GraphError>((vertex.sort_key.as_str(), vertex.id))
+        };
+        Ok((vertex_key(edge.source)?, vertex_key(edge.target)?, edge.id))
+    }
+
     /// Loads the edges of every vertex in `ids` in `direction`, the frontier
     /// at once. In-memory graphs have nothing to do. Traversals call it
     /// through `expand`.

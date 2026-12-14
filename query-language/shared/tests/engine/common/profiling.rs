@@ -1,5 +1,5 @@
 //! A `GraphStorage` that profiles every operator through the executor's
-//! profiling hooks, the way a production adapter does, over [`MemoryStorage`].
+//!  hooks, the way a production adapter does, over [`MemoryStorage`].
 //!
 //! Every `GraphRead` method is forwarded, including the defaulted reporting
 //! hooks (`record_retained_rows`, `record_hydrated_vertices`), so the proof

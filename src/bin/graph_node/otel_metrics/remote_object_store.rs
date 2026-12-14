@@ -4,6 +4,8 @@
 
 use hydradb::RemoteObjectStoreSnapshot;
 
+type Value = fn(&RemoteObjectStoreSnapshot) -> u64;
+
 /// One exported counter: its Prometheus name, its OTLP name, what it means,
 /// whether it counts bytes, and where its value comes from.
 struct Row {
@@ -14,7 +16,7 @@ struct Row {
     description: &'static str,
     #[cfg_attr(not(feature = "otlp"), allow(dead_code))]
     bytes: bool,
-    value: fn(&RemoteObjectStoreSnapshot) -> u64,
+    value: Value,
 }
 
 const ROWS: [Row; 5] = [
@@ -59,8 +61,7 @@ const ROWS: [Row; 5] = [
 #[cfg(feature = "otlp")]
 #[derive(Debug)]
 pub(super) struct Instruments {
-    #[allow(clippy::type_complexity)]
-    counters: Vec<(hydradb_telemetry::meter::ObservableCounter, fn(&RemoteObjectStoreSnapshot) -> u64)>,
+    counters: Vec<(hydradb_telemetry::meter::ObservableCounter, Value)>,
 }
 
 #[cfg(feature = "otlp")]

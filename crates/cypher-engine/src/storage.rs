@@ -326,6 +326,23 @@ pub trait GraphRead: Send {
         Ok(None)
     }
 
+    /// Optional read view owned by one expansion operator. It shares this
+    /// query's snapshot, limits and identities, but keeps its own lazy neighbor
+    /// expansion state. Execution retains it across batches and directions;
+    /// other reads and hydration continue through the original query read.
+    /// The view owns its state rather than borrowing `self`, leaving the
+    /// original read available for those calls while the view is alive.
+    fn expansion_read<'provider>(
+        &self,
+        _relationship_types: &[String],
+        _directions: &[ExpandDirection],
+    ) -> StorageResult<Option<Box<dyn GraphRead + 'provider>>>
+    where
+        Self: 'provider,
+    {
+        Ok(None)
+    }
+
     /// Return relationships incident to the requested input vertices. Results
     /// may be unordered and duplicated; the engine validates direction/type,
     /// deduplicates by relationship identity, and imposes result order.
@@ -354,6 +371,24 @@ pub trait GraphRead: Send {
         _edge_type: &str,
         _after: Option<VertexId>,
         _size: usize,
+    ) -> StorageResult<Option<Vec<VertexId>>> {
+        Ok(None)
+    }
+
+    /// [`Self::outgoing_neighbor_page`] for the incoming side: ordered,
+    /// distinct sources that reach `input` over `edge_type`, strictly after the
+    /// cursor. Same contract: a short page exhausts the listing, and a backend
+    /// may decline the first page but not a continuation. Unlike the outgoing
+    /// side, the first page may already carry a cursor (incoming adjacency
+    /// has no segments to detect), so `first_page` says which request opens
+    /// the listing.
+    async fn incoming_neighbor_page(
+        &mut self,
+        _input: VertexId,
+        _edge_type: &str,
+        _after: Option<VertexId>,
+        _size: usize,
+        _first_page: bool,
     ) -> StorageResult<Option<Vec<VertexId>>> {
         Ok(None)
     }

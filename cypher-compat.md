@@ -1,4 +1,4 @@
-# Cypher support
+# Legacy Cypher support
 
 What HydraDB accepts today, taken from the parser in `src/query/opencypher.rs`
 and the path procedures in `src/query/path_procedure.rs`.

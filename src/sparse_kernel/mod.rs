@@ -183,6 +183,8 @@ pub(crate) fn expand(adjacency: &Adjacency, starts: &[VertexId], hops: u8, backe
 }
 
 pub(crate) use graphblas::CompiledGraphBlasMatrix;
+#[cfg(feature = "experimental-cypher-engine")]
+pub(crate) use graphblas::{CompactOrdinalVec, CscCursor};
 
 pub(crate) fn compile_graphblas_matrix(adjacency: &Adjacency, kernel: SparseKernelBackend) -> Result<CompiledGraphBlasMatrix> {
     compile_graphblas(adjacency, kernel)
@@ -253,6 +255,14 @@ pub(crate) fn expand_compiled_graphblas(
     hops: u8,
 ) -> Result<SparseTraversal> {
     expand_graphblas_compiled(compiled, adjacency, starts, hops)
+}
+
+/// Returns the unique out-neighbors of this frontier, including self-loops
+/// and destinations already in the frontier. Visited-set exclusion belongs
+/// to fixed reachability, not to the graph-dependent frontier transition.
+pub(crate) fn expand_one_hop_compiled_graphblas(compiled: &CompiledGraphBlasMatrix, frontier: &[VertexId]) -> Result<SparseTraversal> {
+    const ONE_HOP: u8 = 1;
+    expand_range_compiled_graphblas(compiled, &Adjacency::new(), frontier, ONE_HOP, ONE_HOP)
 }
 
 pub(crate) fn compiled_graphblas_kernel(compiled: &CompiledGraphBlasMatrix) -> SparseKernelBackend {

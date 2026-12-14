@@ -11,4 +11,5 @@ hydradb-pg-graph-csr = { path = "../pg-graph-csr" }
 serde = { workspace = true }
 
 [dev-dependencies]
+proptest = "1.12.0"
 serde_json = { workspace = true }

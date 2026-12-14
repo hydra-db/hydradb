@@ -9,6 +9,7 @@ use hydradb_graph_provider::{
     SnapshotIdentity,
 };
 use mutation::SlateGraphMutationSession;
+pub(crate) use read::semantic_seek_encodings;
 pub use read::SlateGraphReadView;
 
 use std::sync::Arc;

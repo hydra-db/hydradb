@@ -35,6 +35,13 @@ pub enum GraphError {
     },
     #[error("invalid {component} key component: {value}")]
     InvalidKeyComponent { component: &'static str, value: String },
+    /// `default_database` is the server's default, named in the message so
+    /// the client learns what to ask for; `None` where it is not known.
+    #[error("{}", hydradb_scope::database::unknown_database_message(.database, .default_database.as_deref()))]
+    UnknownDatabase {
+        database: String,
+        default_database: Option<String>,
+    },
     #[error("corrupt value at {key}: {reason}")]
     CorruptValue { key: String, reason: String },
     /// A request reused an idempotency key that the store already resolved to a
@@ -112,7 +119,7 @@ pub enum GraphError {
     /// node that may itself have shed. Modelled on TiKV's
     /// `NotLeader { leader_hint }`, whose hint is optional for the same reason.
     ///
-    /// The text is `hydradb_protocol::owner`'s format, which the turbolay proxy
+    /// The text is `hydradb_protocol::owner`'s format, which the HydraDB proxy
     /// parses to retry at the owner, so the two cannot drift.
     #[error("{}", hydradb_protocol::owner::format_not_cell_writer(cell_id, owner.as_deref()))]
     NotCellWriter { cell_id: String, owner: Option<String> },
@@ -217,7 +224,7 @@ pub enum GraphError {
     ///
     /// Not an `UnsupportedQuery`: the statement is valid and supported, and it
     /// is the rows the client sent that disagree. It surfaced as one until
-    /// an internal tracking item fixed it, which is why Bolt answered a data conflict with
+    /// , which is why Bolt answered a data conflict with
     /// `Neo.ClientError.Statement.InvalidSyntax` and callers went looking for
     /// a bad query. Bolt now reports `Neo.ClientError.Statement.ArgumentError`.
     /// The message keeps its old wording so log searches still match.
@@ -306,6 +313,7 @@ impl GraphError {
     pub fn failure_reason(&self) -> Option<QueryFailureReason> {
         match self {
             Self::UnsupportedQuery { reason, .. } | Self::GqlQuery { reason, .. } => Some(*reason),
+            Self::UnknownDatabase { .. } => Some(QueryFailureReason::InvalidRequest),
             Self::QueryParse { .. } => Some(QueryFailureReason::ParseError),
             Self::MissingQueryParameter { .. } => Some(QueryFailureReason::Parameter),
             Self::QueryAllocation { .. } => Some(QueryFailureReason::Other),
@@ -381,6 +389,7 @@ impl GraphError {
             Self::DataFusionProvider(hydradb_graph_provider::GraphProviderError::DeadlineExceeded) => Self::CLASS_TIMEOUT,
 
             Self::QueryParse { .. }
+            | Self::UnknownDatabase { .. }
             | Self::UnsupportedQuery { .. }
             | Self::GqlQuery { .. }
             | Self::UnclassifiedQuery { .. }
@@ -452,10 +461,9 @@ impl From<hydradb_scope::ScopeError> for GraphError {
                 actual,
                 limit,
             },
-            ScopeError::UnknownDatabase { database } => Self::UnsupportedQuery {
-                reason: QueryFailureReason::InvalidRequest,
-                dialect: "ClientProtocol",
-                feature: format!("unknown graph database {database}"),
+            ScopeError::UnknownDatabase { database } => Self::UnknownDatabase {
+                database,
+                default_database: None,
             },
         }
     }

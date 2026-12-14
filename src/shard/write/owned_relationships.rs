@@ -54,11 +54,8 @@ impl GraphShard {
         let budget = super::super::query::QueryBudget::new(context.max_runtime_ms, context.cancellation_token.clone());
         budget.check(OPERATION)?;
         self.run_write_pipeline_fencing_noops(async {
-            let _permit = self.acquire_graph_write_permit(OPERATION).await?;
-            let _writer = self.writer_lane(&context.cell_id).lock().await;
-            for attempt in 0..GRAPH_TXN_MAX_RETRIES {
+            self.transact(&context.cell_id, OPERATION, || async {
                 budget.check(OPERATION)?;
-                let lock = self.acquire_local_write_guard_no_fence(&context.cell_id, OPERATION).await?;
                 let result = async {
                     let (txn, result) = self.prepare_owned_relationship_set_txn(&context.cell_id, request, &budget).await?;
                     budget.check(OPERATION)?;
@@ -75,24 +72,9 @@ impl GraphShard {
                     Ok(result)
                 }
                 .await;
-                match finish_local_write(lock, result).await {
-                    Err(error) if is_retryable_write_conflict(&error) && attempt + 1 < GRAPH_TXN_MAX_RETRIES => {
-                        self.operation_metrics.write_retries.fetch_add(1, Ordering::Relaxed);
-                        tokio::task::yield_now().await;
-                    }
-                    Ok(result) => {
-                        if result.applied {
-                            self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
-                        }
-                        return Ok(result);
-                    }
-                    result => return result.inspect_err(record_error_class),
-                }
-            }
-            Err(GraphError::RetryExhausted {
-                operation: OPERATION,
-                attempts: GRAPH_TXN_MAX_RETRIES,
+                result
             })
+            .await
         })
         .await
     }
@@ -102,9 +84,9 @@ impl GraphShard {
         cell_id: &str,
         request: &OwnedRelationshipSetRequest,
         budget: &super::super::query::QueryBudget,
-    ) -> Result<(DbTransaction, OwnedRelationshipSetResult)> {
+    ) -> Result<(ScopeTxn, OwnedRelationshipSetResult)> {
         self.validate_changing_write().await?;
-        let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        let txn = self.storage.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, cell_id, OPERATION).await?;
         let source_key = keys::vertex(cell_id, request.source);
         let source_record = decode_vertex_record(&source_key, read_txn_remote(&txn, &source_key).await?.as_ref())?
@@ -216,28 +198,31 @@ impl GraphShard {
                 deletions.push(record);
             }
         }
-        let epoch = txn.seqnum().checked_add(1).ok_or_else(|| invalid("storage sequence overflow"))?;
+        let epoch = txn.commit_epoch()?;
         for record in &deletions {
             budget.check(OPERATION)?;
             txn.delete(keys::relationship(cell_id, &request.edge_type, request.source, record.dst, record.relationship_id).as_bytes())?;
             txn.delete(keys::relationship_id(cell_id, record.relationship_id).as_bytes())?;
             delete_relationship_property_indexes_txn(&txn, record, &record.metadata)?;
         }
+        let survivor_scan = relationship_scan_options(deleting.len());
         for (destination, ids) in &deleting {
+            let surviving =
+                has_surviving_relationship_txn(&txn, &survivor_scan, cell_id, &request.edge_type, request.source, *destination, ids)
+                    .await?;
             let count_key = keys::relationship_count(cell_id, &request.edge_type, request.source, *destination);
-            let count = read_counter_txn(&txn, &count_key).await?.saturating_sub(ids.len() as u64);
-            if count == 0 {
-                txn.delete(count_key.as_bytes())?;
+            // The pair's last relationships take its count with them; the
+            // structure, not the counter, says when that is.
+            if surviving {
+                decrement_counter_txn(&txn, &count_key, ids.len() as u64)?;
             } else {
-                txn.put(count_key.as_bytes(), encode_u64(count))?;
+                txn.delete(count_key.as_bytes())?;
             }
             let legacy_key = keys::edge_metadata(cell_id, &request.edge_type, request.source, *destination);
-            if read_txn_remote(&txn, &legacy_key).await?.is_none()
-                && !has_surviving_relationship_txn(&txn, cell_id, &request.edge_type, request.source, *destination, ids).await?
-            {
+            if !surviving && read_txn_remote(&txn, &legacy_key).await?.is_none() {
                 delete_structural_edge_txn(
                     self.writes_reverse_index(),
-                    &self.xlog_floor_ensured,
+                    &self.topology_marks,
                     &txn,
                     &EdgeMutation {
                         cell_id: cell_id.to_owned(),
@@ -252,8 +237,11 @@ impl GraphShard {
             }
         }
         let additions = wanted.difference(&retained).copied().collect::<Vec<_>>();
-        let mut last_id = read_counter_txn(&txn, &keys::last_relationship_id(cell_id)).await?;
-        let ids = next_available_relationship_ids_txn(&txn, cell_id, &mut last_id, additions.len(), OPERATION).await?;
+        let ids = self
+            .storage
+            .allocate_relationship_ids(&txn, cell_id, additions.len(), OPERATION)
+            .await?;
+        let survivor_scan = relationship_scan_options(additions.len());
         for (destination, relationship_id) in additions.iter().zip(ids) {
             budget.check(OPERATION)?;
             if edge_epoch_at_txn(&txn, cell_id, &request.edge_type, request.source, *destination, txn.seqnum())
@@ -271,17 +259,24 @@ impl GraphShard {
                     keys::out_edge(cell_id, &request.edge_type, request.source, *destination).as_bytes(),
                     &encoded,
                 )?;
+                // The source's degree is capped, so this read stays: it is a
+                // decision, not arithmetic.
                 let out_key = keys::degree_out(cell_id, &request.edge_type, request.source);
-                let degree = read_counter_txn(&txn, &out_key).await? + 1;
-                ensure_limit(OPERATION, degree, MAX_SOURCE_DEGREE)?;
-                txn.put(out_key.as_bytes(), encode_u64(degree))?;
+                ensure_limit(OPERATION, read_counter_txn(&txn, &out_key).await? + 1, MAX_SOURCE_DEGREE)?;
+                add_edge_degrees_txn(
+                    &txn,
+                    cell_id,
+                    &request.edge_type,
+                    request.source,
+                    *destination,
+                    self.writes_reverse_index(),
+                    1,
+                )?;
                 if self.writes_reverse_index() {
                     txn.put(
                         keys::in_edge(cell_id, &request.edge_type, *destination, request.source).as_bytes(),
                         &encoded,
                     )?;
-                    let in_key = keys::degree_in(cell_id, &request.edge_type, *destination);
-                    txn.put(in_key.as_bytes(), encode_u64(read_counter_txn(&txn, &in_key).await? + 1))?;
                 }
                 self.mark_topology_change_txn(&txn, cell_id, &request.edge_type, epoch, &[(request.source, *destination, true)])
                     .await?;
@@ -291,8 +286,16 @@ impl GraphShard {
             )
             .await?
             .is_none()
-                && !has_surviving_relationship_txn(&txn, cell_id, &request.edge_type, request.source, *destination, &BTreeSet::new())
-                    .await?
+                && !has_surviving_relationship_txn(
+                    &txn,
+                    &survivor_scan,
+                    cell_id,
+                    &request.edge_type,
+                    request.source,
+                    *destination,
+                    &BTreeSet::new(),
+                )
+                .await?
             {
                 return Err(invalid("unidentified bare legacy topology cannot be adopted into an owned set"));
             }
@@ -311,11 +314,11 @@ impl GraphShard {
             txn.put(key.as_bytes(), encode_relationship_record(&record))?;
             txn.put(keys::relationship_id(cell_id, relationship_id).as_bytes(), key.as_bytes())?;
             put_relationship_property_indexes_txn(&txn, &record)?;
-            let count_key = keys::relationship_count(cell_id, &request.edge_type, request.source, *destination);
-            txn.put(count_key.as_bytes(), encode_u64(read_counter_txn(&txn, &count_key).await? + 1))?;
-        }
-        if !additions.is_empty() {
-            txn.put(keys::last_relationship_id(cell_id).as_bytes(), encode_u64(last_id))?;
+            add_counter_txn(
+                &txn,
+                &keys::relationship_count(cell_id, &request.edge_type, request.source, *destination),
+                1,
+            )?;
         }
         self.mark_topology_change_txn(&txn, cell_id, &request.edge_type, epoch, &[]).await?;
         if read_txn_remote(&txn, &keys::vertex_write_back_generation(cell_id, &property))

@@ -174,7 +174,7 @@ pub(super) struct Instruments {
     node_instruments: Vec<Instrument>,
     /// The UCUM unit each instrument was registered with: [`CELL_ROWS`], then
     /// [`NODE_ROWS`].
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     units: Vec<&'static str>,
 }
 

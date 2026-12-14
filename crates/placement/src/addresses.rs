@@ -1,5 +1,5 @@
 //! The fleet's node addresses, as configured: `node-id=host:port,...`, the
-//! format of `GRAPH_BOLT_NODE_ADDRESSES`. graph-node and the turbolay proxy
+//! format of `GRAPH_BOLT_NODE_ADDRESSES`. graph-node and the HydraDB proxy
 //! both parse it here, so they hash over the same set of ids.
 
 use std::collections::BTreeMap;

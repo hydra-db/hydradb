@@ -47,7 +47,7 @@ behaves. It applies to people and to coding agents alike.
      permitted by §5.3.2.3 (IE005). Record it as `Extension` in `rules.rs`.
    - A conforming GQL query gets a different answer: a **non-conformance**
      (§24.5.3). Record it as `Deviation` in `rules.rs` and in
-     `deviations.md`, with the reason it is kept; there are five, plus one
+     `deviations.md`, with the reason it is kept; there are six, plus one
      GQLSTATUS detail.
 2. If the engine does not execute the construct yet, implement the standard's
    behaviour, even where Neo4j's Cypher differs.

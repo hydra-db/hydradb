@@ -15,12 +15,23 @@ use hydradb_pg_graph_csr::CsrGraph;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-/// The deepest `max_depth`, as for the traversals; the work limits bound the search.
-pub const MAX_PATH_LEN: u64 = 255;
 /// `max_depth` when none is given: listing paths grows quickly with depth.
+/// There is no hard limit; `max_search_bytes` bounds what a deep search holds.
 pub const DEFAULT_PATH_LEN: u64 = 16;
-/// Caps `paths_per_pair` and `max_paths`.
-pub const MAX_PATH_RESULTS: u64 = 100_000;
+/// `max_paths` when none is given. There is no hard limit on it or on
+/// `paths_per_pair`; `max_search_bytes` and `max_result_bytes` bound them.
+pub const DEFAULT_MAX_PATHS: u64 = 100_000;
+/// `max_search_bytes` when none is given.
+pub const DEFAULT_SEARCH_BYTES: usize = 128 * 1024 * 1024;
+/// The hard limit on `max_search_bytes`, the one bound on the search's memory.
+pub const MAX_SEARCH_BYTES: usize = 512 * 1024 * 1024;
+/// What each vertex the search reaches is charged against `max_search_bytes`:
+/// an estimate of its entries in the search's sets, maps and lists.
+pub const PATH_VERTEX_BYTES: usize = 64;
+/// What each relationship the search keeps is charged against
+/// `max_search_bytes`: an estimate of its entry in a successor list, its id in
+/// the parallel-relationship lists and its entry in the edge set.
+pub const PATH_RELATIONSHIP_BYTES: usize = 48;
 
 /// Path search options. An empty `edge_kinds` follows every kind;
 /// `paths_per_pair` 0 keeps every shortest path of each pair.
@@ -37,8 +48,10 @@ pub struct PathConfig {
     /// With `unordered_pairs`, shares `max_paths` across structural paths, so
     /// one with many parallel relationships does not take it all.
     pub balance_parallel_edges: bool,
-    /// Bounds pruned vertices, listed paths and expanded variants.
-    pub max_candidates: usize,
+    /// Bytes the search may hold at once: the vertices it reaches, the
+    /// partial paths it queues, the paths it collects and their expanded
+    /// variants. Each is charged before it is allocated.
+    pub max_search_bytes: usize,
     /// Counted per relationship examined.
     pub max_edge_visits: u64,
     pub max_result_bytes: usize,
@@ -54,7 +67,7 @@ impl Default for PathConfig {
             max_paths: None,
             unordered_pairs: false,
             balance_parallel_edges: false,
-            max_candidates: 250_000,
+            max_search_bytes: DEFAULT_SEARCH_BYTES,
             max_edge_visits: 1_000_000,
             max_result_bytes: 8 * 1024 * 1024,
         }
@@ -132,13 +145,6 @@ impl PathConfig {
             Some(_) => return Err(GraphError::InvalidConfig("direction must be 'incoming', 'outgoing', or 'both'")),
         };
         let max_len = self.max_depth.unwrap_or(DEFAULT_PATH_LEN);
-        if max_len > MAX_PATH_LEN {
-            return Err(GraphError::LimitExceeded {
-                operation: "path_max_depth",
-                actual: max_len,
-                limit: MAX_PATH_LEN,
-            });
-        }
         if self.max_paths == Some(0) {
             return Err(GraphError::InvalidConfig("max_paths must be greater than zero"));
         }
@@ -150,35 +156,21 @@ impl PathConfig {
         if self.balance_parallel_edges && !self.unordered_pairs {
             return Err(GraphError::InvalidConfig("balance_parallel_edges needs unordered_pairs"));
         }
-        if self.paths_per_pair > MAX_PATH_RESULTS {
-            return Err(GraphError::LimitExceeded {
-                operation: "paths_per_pair",
-                actual: self.paths_per_pair,
-                limit: MAX_PATH_RESULTS,
-            });
-        }
-        let result_limit = self.max_paths.unwrap_or(MAX_PATH_RESULTS);
-        if result_limit > MAX_PATH_RESULTS {
-            return Err(GraphError::LimitExceeded {
-                operation: "max_paths",
-                actual: result_limit,
-                limit: MAX_PATH_RESULTS,
-            });
-        }
-        if !(1..=1_000_000).contains(&self.max_candidates)
-            || !(1..=10_000_000).contains(&self.max_edge_visits)
-            || self.max_result_bytes > 64 * 1024 * 1024
+        let result_limit = self.max_paths.unwrap_or(DEFAULT_MAX_PATHS);
+        if !(1..=MAX_SEARCH_BYTES).contains(&self.max_search_bytes)
+            || self.max_edge_visits == 0
+            || self.max_result_bytes > crate::MAX_RESULT_BYTES
         {
             return Err(GraphError::InvalidConfig(
-                "max_candidates, max_edge_visits or max_result_bytes is outside its range",
+                "max_search_bytes must be within 1 byte and 512 MiB, max_edge_visits at least 1 and max_result_bytes at most 64 MiB",
             ));
         }
         Ok(Settings {
             config: self,
             kinds: self.edge_kinds.iter().map(String::as_str).collect(),
             direction,
-            max_len: max_len as usize,
-            result_limit: result_limit as usize,
+            max_len: usize::try_from(max_len).unwrap_or(usize::MAX),
+            result_limit: usize::try_from(result_limit).unwrap_or(usize::MAX),
         })
     }
 }
@@ -217,13 +209,17 @@ fn visit<C: Checkpoint>(s: &Settings<'_>, checkpoint: &mut C, stats: &mut PathSt
 /// Structural edges at `vertex` in `(kind, source, target)` order, as HydraDB's
 /// per-vertex `BTreeSet<PathEdge>`. Also records each one's relationships in
 /// `parallel`: `vertex`'s list in `direction` holds every relationship between
-/// its two ends, so this one scan is all a path through it needs.
+/// its two ends, so this one scan is all a path through it needs. Each
+/// relationship kept is charged before it is stored, so a high-degree vertex
+/// fails within `max_search_bytes` rather than copying all its relationships.
+#[allow(clippy::too_many_arguments)]
 fn successors<'g, C: Checkpoint>(
     graph: &'g CsrGraph,
     s: &Settings<'_>,
     vertex: i64,
     direction: Direction,
     parallel: &mut Parallel<'g>,
+    held: &mut Held,
     checkpoint: &mut C,
     stats: &mut PathStats,
 ) -> Result<Vec<Structural<'g>>, GraphError> {
@@ -233,6 +229,7 @@ fn successors<'g, C: Checkpoint>(
         if !s.kinds.is_empty() && !s.kinds.contains(edge.kind.as_str()) {
             continue;
         }
+        held.charge("native_path_relationships", PATH_RELATIONSHIP_BYTES)?;
         let structural = (edge.kind.as_str(), edge.source, edge.target);
         edges.entry(structural).or_default().push(edge.id);
     }
@@ -248,15 +245,62 @@ fn successors<'g, C: Checkpoint>(
     Ok(structurals)
 }
 
-fn vertex_limit(s: &Settings<'_>, seen: usize) -> Result<(), GraphError> {
-    if seen > s.config.max_candidates {
-        return Err(GraphError::LimitExceeded {
-            operation: "native_path_vertices",
-            actual: seen as u64,
-            limit: s.config.max_candidates as u64,
-        });
+/// What the search holds, in bytes, against `max_search_bytes`. Everything it
+/// keeps is charged before it is allocated, so going over is an error before
+/// the memory is used; what it drops is released.
+struct Held {
+    bytes: usize,
+    limit: usize,
+}
+
+impl Held {
+    fn new(limit: usize) -> Self {
+        Self { bytes: 0, limit }
     }
-    Ok(())
+
+    fn charge(&mut self, operation: &'static str, bytes: usize) -> Result<(), GraphError> {
+        let total = self.bytes.saturating_add(bytes);
+        if total > self.limit {
+            return Err(GraphError::LimitExceeded {
+                operation,
+                actual: total as u64,
+                limit: self.limit as u64,
+            });
+        }
+        self.bytes = total;
+        Ok(())
+    }
+
+    fn release(&mut self, bytes: usize) {
+        self.bytes = self.bytes.saturating_sub(bytes);
+    }
+}
+
+/// The in-memory size of a path of `nodes` vertices and `edges` edges of type
+/// `E`: what one queued path, collected path or variant holds.
+fn path_bytes<E>(nodes: usize, edges: usize) -> usize {
+    size_of::<Candidate<E>>()
+        .saturating_add(nodes.saturating_mul(size_of::<i64>()))
+        .saturating_add(edges.saturating_mul(size_of::<E>()))
+}
+
+fn candidates_bytes<E>(candidates: &[Candidate<E>]) -> usize {
+    candidates
+        .iter()
+        .map(|candidate| path_bytes::<E>(candidate.nodes.len(), candidate.edges.len()))
+        .fold(0, usize::saturating_add)
+}
+
+/// A vertex the region walks reach, charged as it is found.
+fn reach_vertex(held: &mut Held) -> Result<(), GraphError> {
+    held.charge("native_path_vertices", PATH_VERTEX_BYTES)
+}
+
+/// Releases the paths still queued when a search returns early.
+fn release_queue<E>(held: &mut Held, queue: &VecDeque<(Vec<i64>, Vec<E>)>) {
+    for (nodes, edges) in queue {
+        held.release(path_bytes::<E>(nodes.len(), edges.len()));
+    }
 }
 
 /// Successor lists for every path of at most `max_len` edges from a source to
@@ -272,6 +316,7 @@ fn target_adjacency<'g, C: Checkpoint>(
     graph: &'g CsrGraph,
     s: &Settings<'_>,
     targets: &[i64],
+    held: &mut Held,
     checkpoint: &mut C,
     stats: &mut PathStats,
 ) -> Result<(BTreeMap<i64, Vec<Structural<'g>>>, Parallel<'g>), GraphError> {
@@ -282,8 +327,12 @@ fn target_adjacency<'g, C: Checkpoint>(
     };
     let mut parallel = Parallel::new();
     let mut edges = BTreeSet::new();
-    let mut seen = targets.iter().copied().collect::<HashSet<_>>();
-    vertex_limit(s, seen.len())?;
+    let mut seen = HashSet::new();
+    for &target in targets {
+        if seen.insert(target) {
+            reach_vertex(held)?;
+        }
+    }
     let mut frontier = targets.iter().copied().collect::<BTreeSet<_>>();
     for depth in 0..s.max_len {
         if frontier.is_empty() {
@@ -292,18 +341,18 @@ fn target_adjacency<'g, C: Checkpoint>(
         let mut next = BTreeSet::new();
         for vertex in frontier {
             check(checkpoint)?;
-            for edge in successors(graph, s, vertex, reverse, &mut parallel, checkpoint, stats)? {
+            for edge in successors(graph, s, vertex, reverse, &mut parallel, held, checkpoint, stats)? {
                 // A successor touches the vertex it was found at.
                 let Some(neighbour) = far_endpoint(vertex, &edge) else {
                     continue;
                 };
                 edges.insert(edge);
-                // A vertex counts against max_candidates once it will be
-                // expanded, as on the source side, and as it is found, so a
-                // hub's layer stops at the limit; the last hop's edges are
-                // kept without expanding their far ends.
+                // A vertex is charged once it will be expanded, as on the
+                // source side, and as it is found, so a hub's layer stops at
+                // the budget; the last hop's edges are kept without
+                // expanding their far ends.
                 if depth + 1 < s.max_len && seen.insert(neighbour) {
-                    vertex_limit(s, seen.len())?;
+                    reach_vertex(held)?;
                     next.insert(neighbour);
                 }
             }
@@ -333,18 +382,23 @@ fn path_adjacency<'g, C: Checkpoint>(
     s: &Settings<'_>,
     sources: &[i64],
     targets: Option<&[i64]>,
+    held: &mut Held,
     checkpoint: &mut C,
     stats: &mut PathStats,
 ) -> Result<(BTreeMap<i64, Vec<Structural<'g>>>, Parallel<'g>), GraphError> {
     if let Some(targets) = targets {
-        let (adjacency, parallel) = target_adjacency(graph, s, targets, checkpoint, stats)?;
+        let (adjacency, parallel) = target_adjacency(graph, s, targets, held, checkpoint, stats)?;
         stats.adjacency_vertices = adjacency.len();
         return Ok((adjacency, parallel));
     }
     let mut adjacency = BTreeMap::new();
     let mut parallel = Parallel::new();
-    let mut seen = sources.iter().copied().collect::<BTreeSet<_>>();
-    vertex_limit(s, seen.len())?;
+    let mut seen = BTreeSet::new();
+    for &source in sources {
+        if seen.insert(source) {
+            reach_vertex(held)?;
+        }
+    }
     let mut frontier = seen.clone();
     for depth in 0..s.max_len {
         if frontier.is_empty() {
@@ -353,14 +407,14 @@ fn path_adjacency<'g, C: Checkpoint>(
         let mut next = BTreeSet::new();
         for vertex in frontier {
             check(checkpoint)?;
-            let edges = successors(graph, s, vertex, s.direction, &mut parallel, checkpoint, stats)?;
+            let edges = successors(graph, s, vertex, s.direction, &mut parallel, held, checkpoint, stats)?;
             if depth + 1 < s.max_len {
                 for edge in &edges {
                     let Some(neighbour) = far_endpoint(vertex, edge) else {
                         continue;
                     };
                     if seen.insert(neighbour) {
-                        vertex_limit(s, seen.len())?;
+                        reach_vertex(held)?;
                         next.insert(neighbour);
                     }
                 }
@@ -373,14 +427,6 @@ fn path_adjacency<'g, C: Checkpoint>(
     Ok((adjacency, parallel))
 }
 
-fn candidate_limit(s: &Settings<'_>, operation: &'static str, actual: usize) -> GraphError {
-    GraphError::LimitExceeded {
-        operation,
-        actual: actual as u64,
-        limit: s.config.max_candidates as u64,
-    }
-}
-
 /// Unweighted search for one target or none (`SingleSource`): breadth-first
 /// over simple paths, so paths are found shortest first.
 fn enumerate_unweighted<'g, C: Checkpoint>(
@@ -389,13 +435,16 @@ fn enumerate_unweighted<'g, C: Checkpoint>(
     source: i64,
     target: Option<i64>,
     adjacency: &BTreeMap<i64, Vec<Structural<'g>>>,
+    held: &mut Held,
     checkpoint: &mut C,
 ) -> Result<Vec<Candidate<Structural<'g>>>, GraphError> {
     let path_count = usize::try_from(s.config.paths_per_pair).unwrap_or(usize::MAX);
+    held.charge("native_path_frontier_paths", path_bytes::<Structural<'g>>(1, 0))?;
     let mut queue = VecDeque::from([(vec![source], Vec::<Structural<'g>>::new())]);
     let mut candidates = Vec::new();
     let mut minimum_depth = None;
     while let Some((nodes, edges)) = queue.pop_front() {
+        held.release(path_bytes::<Structural<'g>>(nodes.len(), edges.len()));
         check(checkpoint)?;
         if minimum_depth.is_some_and(|depth| edges.len() >= depth) || edges.len() >= s.max_len {
             continue;
@@ -411,31 +460,37 @@ fn enumerate_unweighted<'g, C: Checkpoint>(
             if nodes.contains(&next) {
                 continue;
             }
+            let bytes = path_bytes::<Structural<'g>>(nodes.len() + 1, edges.len() + 1);
+            let at_target = target == Some(next);
+            let queued = !(kind == PathKind::SinglePair && at_target);
+            if kind == PathKind::SingleSource || at_target {
+                held.charge("native_path_candidates", bytes)?;
+            }
+            if queued {
+                held.charge("native_path_frontier_paths", bytes)?;
+            }
             let mut next_nodes = nodes.clone();
             next_nodes.push(next);
             let mut next_edges = edges.clone();
             next_edges.push(*edge);
-            let at_target = target == Some(next);
             if kind == PathKind::SingleSource || at_target {
-                if candidates.len() >= s.config.max_candidates {
-                    return Err(candidate_limit(s, "native_path_candidates", candidates.len() + 1));
-                }
                 candidates.push(Candidate {
                     nodes: next_nodes.clone(),
                     edges: next_edges.clone(),
                 });
                 if s.config.paths_per_pair > 0 && candidates.len() >= path_count {
+                    if queued {
+                        held.release(bytes);
+                    }
+                    release_queue(held, &queue);
                     return Ok(candidates);
                 }
                 if s.config.paths_per_pair == 0 {
                     minimum_depth.get_or_insert(next_edges.len());
                 }
             }
-            if !(kind == PathKind::SinglePair && at_target) {
+            if queued {
                 queue.push_back((next_nodes, next_edges));
-                if queue.len() + candidates.len() > s.config.max_candidates {
-                    return Err(candidate_limit(s, "native_path_frontier_paths", queue.len() + candidates.len()));
-                }
             }
         }
     }
@@ -530,12 +585,15 @@ impl<'a, 'g> Distances<'a, 'g> {
         within: Option<&HashSet<i64>>,
         checkpoint: &mut C,
     ) -> Result<(), GraphError> {
-        let mut layers = vec![Vec::new(); self.max_len + 1];
+        // Layers are added as hops reach them, so a large max_len costs
+        // nothing until paths actually get that long.
+        let mut layers = Vec::new();
         let mut queued = HashMap::new();
         for (vertex, hops, nearest) in seeds {
             enqueue(&mut layers, &mut queued, vertex, hops, nearest);
         }
-        for hops in 0..=self.max_len {
+        let mut hops = 0;
+        while hops < layers.len() {
             for (vertex, nearest) in std::mem::take(&mut layers[hops]) {
                 if self.hops.contains_key(&vertex) {
                     continue;
@@ -552,15 +610,19 @@ impl<'a, 'g> Distances<'a, 'g> {
                     }
                 }
             }
+            hops += 1;
         }
         Ok(())
     }
 }
 
 /// Queues `vertex` at `hops` unless it is already queued at no more.
-fn enqueue(layers: &mut [Vec<(i64, i64)>], queued: &mut HashMap<i64, usize>, vertex: i64, hops: usize, nearest: i64) {
+fn enqueue(layers: &mut Vec<Vec<(i64, i64)>>, queued: &mut HashMap<i64, usize>, vertex: i64, hops: usize, nearest: i64) {
     if queued.get(&vertex).is_none_or(|&queued| hops < queued) {
         queued.insert(vertex, hops);
+        if layers.len() <= hops {
+            layers.resize_with(hops + 1, Vec::new);
+        }
         layers[hops].push((vertex, nearest));
     }
 }
@@ -577,6 +639,7 @@ fn enumerate_unweighted_to_targets<'g, C: Checkpoint>(
     source: i64,
     targets: &[i64],
     adjacency: &BTreeMap<i64, Vec<Structural<'g>>>,
+    held: &mut Held,
     checkpoint: &mut C,
 ) -> Result<BTreeMap<i64, Vec<Candidate<Structural<'g>>>>, GraphError> {
     if s.max_len == 0 || targets.is_empty() {
@@ -585,12 +648,14 @@ fn enumerate_unweighted_to_targets<'g, C: Checkpoint>(
     let target_set = targets.iter().copied().collect::<BTreeSet<_>>();
     let mut grouped = targets.iter().map(|&target| (target, Vec::new())).collect::<BTreeMap<_, _>>();
     let mut minimum_depths = BTreeMap::<i64, usize>::new();
+    held.charge("native_path_frontier_paths", path_bytes::<Structural<'g>>(1, 0))?;
     let mut queue = VecDeque::from([(vec![source], Vec::<Structural<'g>>::new())]);
     let requested = usize::try_from(s.config.paths_per_pair).unwrap_or(usize::MAX);
     // Targets that want more paths, and each vertex's hops to the nearest.
     let mut open = target_set.clone();
     let mut distance = Distances::new(&open, adjacency, s.max_len, checkpoint)?;
     while let Some((nodes, edges)) = queue.pop_front() {
+        held.release(path_bytes::<Structural<'g>>(nodes.len(), edges.len()));
         check(checkpoint)?;
         if s.config.paths_per_pair == 0
             && minimum_depths.len() == target_set.len()
@@ -612,13 +677,13 @@ fn enumerate_unweighted_to_targets<'g, C: Checkpoint>(
             if nodes.contains(&next) {
                 continue;
             }
+            let bytes = path_bytes::<Structural<'g>>(nodes.len() + 1, edges.len() + 1);
             let mut next_nodes = nodes.clone();
             next_nodes.push(next);
             let mut next_edges = edges.clone();
             next_edges.push(*edge);
             if target_set.contains(&next) {
                 let depth = next_edges.len();
-                let candidate_count = grouped.values().map(Vec::len).sum::<usize>();
                 let first = !minimum_depths.contains_key(&next);
                 // Every target has a group, made with `grouped` above.
                 let Some(group) = grouped.get_mut(&next) else {
@@ -630,9 +695,7 @@ fn enumerate_unweighted_to_targets<'g, C: Checkpoint>(
                     group.len() < requested
                 };
                 if should_record {
-                    if candidate_count >= s.config.max_candidates {
-                        return Err(candidate_limit(s, "native_path_candidates", candidate_count + 1));
-                    }
+                    held.charge("native_path_candidates", bytes)?;
                     group.push(Candidate {
                         nodes: next_nodes.clone(),
                         edges: next_edges.clone(),
@@ -640,6 +703,7 @@ fn enumerate_unweighted_to_targets<'g, C: Checkpoint>(
                 }
                 let recorded = group.len();
                 if s.config.paths_per_pair > 0 && grouped.values().all(|candidates| candidates.len() >= requested) {
+                    release_queue(held, &queue);
                     return Ok(grouped);
                 }
                 let answered = if s.config.paths_per_pair == 0 {
@@ -654,21 +718,19 @@ fn enumerate_unweighted_to_targets<'g, C: Checkpoint>(
             if distance.hops(next).is_none_or(|hops| next_edges.len() + hops > s.max_len) {
                 continue;
             }
+            held.charge("native_path_frontier_paths", bytes)?;
             queue.push_back((next_nodes, next_edges));
-            let candidate_count = grouped.values().map(Vec::len).sum::<usize>();
-            if queue.len() + candidate_count > s.config.max_candidates {
-                return Err(candidate_limit(s, "native_path_frontier_paths", queue.len() + candidate_count));
-            }
         }
     }
+    release_queue(held, &queue);
     Ok(grouped)
 }
 
 /// One shortest path from `source` to each of `targets` it reaches: a
 /// breadth-first walk over vertices, each visited once, so its cost grows with
 /// the region rather than with the number of paths. It stops as soon as every
-/// target is found, and each vertex it reaches counts against
-/// `max_candidates`. Each vertex keeps the first path to it in result order:
+/// target is found, and each vertex it reaches is charged against
+/// `max_search_bytes`. Each vertex keeps the first path to it in result order:
 /// `adjacency` lists each vertex's edges by neighbour, then structural edge
 /// (`by_neighbour`), and the frontier is walked in that order, so the first
 /// predecessor found is the one whose path sorts first, and the path to each
@@ -678,6 +740,7 @@ fn shortest_to_targets<'g, C: Checkpoint>(
     source: i64,
     targets: &[i64],
     adjacency: &BTreeMap<i64, Vec<Structural<'g>>>,
+    held: &mut Held,
     checkpoint: &mut C,
 ) -> Result<HashMap<i64, Candidate<Structural<'g>>>, GraphError> {
     let mut remaining = targets.iter().copied().collect::<HashSet<_>>();
@@ -697,8 +760,7 @@ fn shortest_to_targets<'g, C: Checkpoint>(
                 if neighbour == source || parents.contains_key(&neighbour) {
                     continue;
                 }
-                // The source and every vertex reached so far.
-                vertex_limit(s, parents.len() + 2)?;
+                reach_vertex(held)?;
                 parents.insert(neighbour, (vertex, *edge));
                 next.push(neighbour);
                 if remaining.remove(&neighbour) && remaining.is_empty() {
@@ -708,16 +770,30 @@ fn shortest_to_targets<'g, C: Checkpoint>(
         }
         frontier = next;
     }
+    // Each target's path is rebuilt in full, so on a long chain with many
+    // targets the paths outweigh the walk: each is charged before it is
+    // built, and stays charged until the caller lists or drops it.
     let mut paths = HashMap::new();
     for &target in targets {
         check(checkpoint)?;
         if !parents.contains_key(&target) {
             continue;
         }
-        let (mut nodes, mut edges) = (vec![target], Vec::new());
+        let mut hops = 0usize;
         let mut current = target;
         while current != source {
             check(checkpoint)?;
+            let &(parent, _) = parents
+                .get(&current)
+                .ok_or(GraphError::InconsistentGraph("missing breadth-first predecessor"))?;
+            hops += 1;
+            current = parent;
+        }
+        held.charge("native_path_candidates", path_bytes::<Structural<'g>>(hops + 1, hops))?;
+        let (mut nodes, mut edges) = (Vec::with_capacity(hops + 1), Vec::with_capacity(hops));
+        nodes.push(target);
+        let mut current = target;
+        while current != source {
             let &(parent, edge) = parents
                 .get(&current)
                 .ok_or(GraphError::InconsistentGraph("missing breadth-first predecessor"))?;
@@ -729,6 +805,8 @@ fn shortest_to_targets<'g, C: Checkpoint>(
         edges.reverse();
         paths.insert(target, Candidate { nodes, edges });
     }
+    // The walk's own vertices are dropped here; only the paths stay held.
+    held.release(parents.len().saturating_mul(PATH_VERTEX_BYTES));
     Ok(paths)
 }
 
@@ -789,6 +867,7 @@ fn enumerate_candidate_paths<'g, C: Checkpoint>(
     source: i64,
     target: Option<i64>,
     adjacency: &BTreeMap<i64, Vec<Structural<'g>>>,
+    held: &mut Held,
     checkpoint: &mut C,
 ) -> Result<Vec<Candidate<Structural<'g>>>, GraphError> {
     let kind = if target.is_some() {
@@ -799,58 +878,58 @@ fn enumerate_candidate_paths<'g, C: Checkpoint>(
     if s.max_len == 0 {
         return Ok(Vec::new());
     }
-    enumerate_unweighted(s, kind, source, target, adjacency, checkpoint)
+    enumerate_unweighted(s, kind, source, target, adjacency, held, checkpoint)
 }
 
-/// One candidate per combination of parallel relationships. Over
-/// `max_candidates` is an error, or a cut when `truncate_at_limit` is set.
+/// One candidate per combination of parallel relationships, at most `cap` in
+/// all, cut there. Each step's variants are charged against
+/// `max_search_bytes` before they are built, and each structural candidate is
+/// released once it is expanded.
 fn expand_relationships<'g, C: Checkpoint>(
     candidates: Vec<Candidate<Structural<'g>>>,
     parallel: &Parallel<'g>,
-    max_candidates: usize,
-    truncate_at_limit: bool,
+    cap: usize,
+    held: &mut Held,
     checkpoint: &mut C,
 ) -> Result<Vec<Candidate<Relationship<'g>>>, GraphError> {
-    let limit = |actual: usize| GraphError::LimitExceeded {
-        operation: "native_path_parallel_candidates",
-        actual: actual as u64,
-        limit: max_candidates as u64,
-    };
     let mut expanded = Vec::new();
     for candidate in candidates {
         check(checkpoint)?;
+        let structural_bytes = path_bytes::<Structural<'g>>(candidate.nodes.len(), candidate.edges.len());
         let mut variants = vec![Vec::with_capacity(candidate.edges.len())];
-        for &structural in &candidate.edges {
+        let mut variant_bytes = 0usize;
+        for (step, &structural) in candidate.edges.iter().enumerate() {
             let ids = parallel.get(&structural).map_or(&[][..], Vec::as_slice);
-            let product = variants.len().saturating_mul(ids.len());
-            if !truncate_at_limit && expanded.len().saturating_add(product) > max_candidates {
-                return Err(limit(expanded.len().saturating_add(product)));
-            }
-            let mut next = Vec::with_capacity(product.min(max_candidates));
-            'variants: for variant in variants {
+            let count = variants.len().saturating_mul(ids.len()).min(cap.saturating_sub(expanded.len()));
+            let bytes = count.saturating_mul((step + 1).saturating_mul(size_of::<Relationship<'g>>()));
+            held.charge("native_path_parallel_candidates", bytes)?;
+            let mut next = Vec::with_capacity(count);
+            'variants: for variant in &variants {
                 for &id in ids {
-                    if next.len() >= max_candidates {
+                    if next.len() >= count {
                         break 'variants;
                     }
-                    let mut edges: Vec<Relationship<'g>> = variant.clone();
+                    let mut edges: Vec<Relationship<'g>> = Vec::with_capacity(step + 1);
+                    edges.extend_from_slice(variant);
                     edges.push((structural.0, structural.1, structural.2, id));
                     next.push(edges);
                 }
             }
+            held.release(variant_bytes);
+            variant_bytes = bytes;
             variants = next;
         }
+        variants.truncate(cap.saturating_sub(expanded.len()));
+        // Each variant also holds its own copy of the vertices.
+        let node_bytes = path_bytes::<Relationship<'g>>(candidate.nodes.len(), 0);
+        held.charge("native_path_parallel_candidates", variants.len().saturating_mul(node_bytes))?;
         for edges in variants {
-            if expanded.len() >= max_candidates {
-                if truncate_at_limit {
-                    break;
-                }
-                return Err(limit(expanded.len() + 1));
-            }
             expanded.push(Candidate {
                 nodes: candidate.nodes.clone(),
                 edges,
             });
         }
+        held.release(structural_bytes);
     }
     Ok(expanded)
 }
@@ -879,7 +958,8 @@ fn select(s: &Settings<'_>, candidates: &mut Vec<Candidate<Relationship<'_>>>) {
 /// Takes one variant from each structural path in turn until `limit`.
 fn fair_round_robin<E>(groups: Vec<Vec<Candidate<E>>>, limit: usize) -> Vec<Candidate<E>> {
     let mut groups = groups.into_iter().map(VecDeque::from).collect::<Vec<_>>();
-    let mut selected = Vec::with_capacity(limit);
+    let available = groups.iter().map(VecDeque::len).sum::<usize>();
+    let mut selected = Vec::with_capacity(limit.min(available));
     while selected.len() < limit {
         let mut advanced = false;
         for group in &mut groups {
@@ -963,7 +1043,8 @@ pub fn native_paths<C: Checkpoint>(
     if sources.is_empty() {
         return Ok(PathResult { items: Vec::new(), stats });
     }
-    let (mut adjacency, parallel) = path_adjacency(graph, &s, &sources, targets.as_deref(), checkpoint, &mut stats)?;
+    let mut held = Held::new(config.max_search_bytes);
+    let (mut adjacency, parallel) = path_adjacency(graph, &s, &sources, targets.as_deref(), &mut held, checkpoint, &mut stats)?;
     // One path per pair needs only a shortest one: a walk over vertices finds
     // it without listing paths. The listing reads the lists in their own order.
     let one_path = targets.is_some() && config.paths_per_pair == 1 && !config.balance_parallel_edges;
@@ -976,7 +1057,13 @@ pub fn native_paths<C: Checkpoint>(
         if let Some(targets) = targets.as_ref().filter(|_| one_path) {
             let eligible = eligible_targets(config, source, targets);
             let others = eligible.iter().copied().filter(|&target| target != source).collect::<Vec<_>>();
-            let mut found = shortest_to_targets(&s, source, &others, &adjacency, checkpoint)?;
+            let mut found = shortest_to_targets(&s, source, &others, &adjacency, &mut held, checkpoint)?;
+            // Listed paths count against max_result_bytes; the rest are dropped.
+            let found_bytes = found
+                .values()
+                .map(|path| path_bytes::<Structural<'_>>(path.nodes.len(), path.edges.len()))
+                .fold(0, usize::saturating_add);
+            let mut full = false;
             for target in eligible {
                 check(checkpoint)?;
                 let Some(candidate) = found.remove(&target).or_else(|| itself(graph, source, target)) else {
@@ -984,19 +1071,31 @@ pub fn native_paths<C: Checkpoint>(
                 };
                 push_path(&s, &mut items, &mut stats, first_variant(candidate, &parallel)?)?;
                 if items.len() >= s.result_limit {
-                    break 'sources;
+                    full = true;
+                    break;
                 }
+            }
+            held.release(found_bytes);
+            if full {
+                break 'sources;
             }
             continue;
         }
         let groups = if let Some(targets) = targets.as_ref() {
             let eligible = eligible_targets(config, source, targets);
             let others = eligible.iter().copied().filter(|&target| target != source).collect::<Vec<_>>();
-            let mut grouped = enumerate_unweighted_to_targets(&s, source, &others, &adjacency, checkpoint)?;
-            eligible
-                .into_iter()
-                .map(|target| itself(graph, source, target).map_or_else(|| grouped.remove(&target).unwrap_or_default(), |path| vec![path]))
-                .collect::<Vec<_>>()
+            let mut grouped = enumerate_unweighted_to_targets(&s, source, &others, &adjacency, &mut held, checkpoint)?;
+            let mut groups = Vec::with_capacity(eligible.len());
+            for target in eligible {
+                if let Some(path) = itself(graph, source, target) {
+                    // Charged like any collected path, since expansion releases it.
+                    held.charge("native_path_candidates", path_bytes::<Structural<'_>>(1, 0))?;
+                    groups.push(vec![path]);
+                } else {
+                    groups.push(grouped.remove(&target).unwrap_or_default());
+                }
+            }
+            groups
         } else {
             targets
                 .as_ref()
@@ -1004,20 +1103,27 @@ pub fn native_paths<C: Checkpoint>(
                 .unwrap_or_else(|| vec![None])
                 .into_iter()
                 .filter(|&target| target != Some(source) && (!config.unordered_pairs || target.is_none_or(|target| source < target)))
-                .map(|target| enumerate_candidate_paths(&s, source, target, &adjacency, checkpoint))
+                .map(|target| enumerate_candidate_paths(&s, source, target, &adjacency, &mut held, checkpoint))
                 .collect::<Result<Vec<_>, _>>()?
         };
+        // Balanced searches stop at max_paths routes; the routes past it are
+        // dropped, and their charge with them.
+        let mut full = false;
         for candidates in groups {
             if config.balance_parallel_edges {
                 for structural in candidates {
-                    structures.push(structural);
-                    if structures.len() >= s.result_limit {
-                        break 'sources;
+                    if structures.len() < s.result_limit {
+                        structures.push(structural);
+                    } else {
+                        held.release(path_bytes::<Structural<'_>>(structural.nodes.len(), structural.edges.len()));
                     }
                 }
+                full = structures.len() >= s.result_limit;
                 continue;
             }
-            let mut expanded = expand_relationships(candidates, &parallel, config.max_candidates, false, checkpoint)?;
+            let mut expanded = expand_relationships(candidates, &parallel, usize::MAX, &mut held, checkpoint)?;
+            // Once listed, a path counts against max_result_bytes instead.
+            let expanded_bytes = candidates_bytes(&expanded);
             select(&s, &mut expanded);
             expanded.truncate(s.result_limit.saturating_sub(items.len()));
             for candidate in expanded {
@@ -1026,6 +1132,10 @@ pub fn native_paths<C: Checkpoint>(
                     break 'sources;
                 }
             }
+            held.release(expanded_bytes);
+        }
+        if full {
+            break 'sources;
         }
     }
     if config.balance_parallel_edges {
@@ -1033,9 +1143,12 @@ pub fn native_paths<C: Checkpoint>(
         let base = s.result_limit.checked_div(count).unwrap_or(0);
         let remainder = s.result_limit.checked_rem(count).unwrap_or(0);
         let mut groups = Vec::with_capacity(count);
+        // A route is cut at its share of max_paths. Every route's variants
+        // are held at once, so together they are charged against
+        // max_search_bytes, whatever max_paths is.
         for (index, structural) in structures.into_iter().enumerate() {
             let quota = base + usize::from(index < remainder);
-            let mut variants = expand_relationships(vec![structural], &parallel, quota, true, checkpoint)?;
+            let mut variants = expand_relationships(vec![structural], &parallel, quota, &mut held, checkpoint)?;
             select(&s, &mut variants);
             if !variants.is_empty() {
                 groups.push(variants);

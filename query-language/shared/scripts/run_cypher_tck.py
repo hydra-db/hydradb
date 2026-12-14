@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+from collections import defaultdict
 from pathlib import Path
 
 CHUNK = 100
@@ -15,15 +16,22 @@ CHUNK_TIMEOUT_SECONDS = 45
 CASE_TIMEOUT_SECONDS = 5
 TEST_NAME = "run_official_corpus_from_environment"
 OWNED_REPORT_FILES = ("report.json", "report.jsonl", "junit.xml", "inventory.json", "summary.txt")
+# The conformance target always needs the experimental feature; DataFusion
+# adds its own engine on top.
+ENGINE_FEATURES = {
+    "legacy": "opencypher,experimental-cypher-engine",
+    "experimental": "opencypher,experimental-cypher-engine",
+    "datafusion": "opencypher,experimental-cypher-engine,datafusion-cypher-engine",
+}
 
 
 def canonical(value) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def compile_test(root: Path) -> Path:
+def compile_test(root: Path, engine: str) -> Path:
     command = [
-        "cargo", "test", "--locked", "--features", "opencypher,experimental-cypher-engine",
+        "cargo", "test", "--locked", "--features", ENGINE_FEATURES[engine],
         "--test", "cypher_tck_conformance", "--no-run", "--message-format=json",
     ]
     completed = subprocess.run(command, cwd=root, text=True, stdout=subprocess.PIPE, check=True)
@@ -96,14 +104,27 @@ def prune_work_files(work: Path) -> None:
 
 
 def process_failure_kind(reason: str) -> str:
-    return "process_timeout" if reason.startswith("hard timeout after ") else "process_exit"
+    if reason.startswith("hard timeout after "):
+        return "process_timeout"
+    if reason == "process completed without a report":
+        return "missing_report"
+    return "process_exit"
+
+
+def blocked_case(case_id: str, engine: str, steps: list[int], reason: str) -> list[dict]:
+    evidence = {"adapter_failure": process_failure_kind(reason), "reason": reason}
+    return [
+        {"case_id": case_id, "engine": engine, "step": step, "layer": layer, "verdict": "blocked", "evidence": evidence}
+        for step in steps
+        for layer in ("parser", "semantics", "execution", "diagnostics")
+    ]
 
 
 def main() -> int:
     if len(sys.argv) != 4:
-        raise SystemExit("usage: run_cypher_tck.py ENGINE FEATURES REPORT")
+        raise SystemExit("usage: run_cypher_tck.py ENGINE CORPUS REPORT")
     engine, corpus_arg, report_arg = sys.argv[1:]
-    if engine not in {"legacy", "experimental"}:
+    if engine not in ENGINE_FEATURES:
         raise SystemExit(f"unknown engine {engine}")
     root = Path(__file__).resolve().parents[3]
     corpus = Path(corpus_arg).resolve()
@@ -112,8 +133,10 @@ def main() -> int:
         work = prepare_report_directory(root, report)
     except ValueError as error:
         raise SystemExit(str(error)) from error
-    executable = compile_test(root)
+    executable = compile_test(root, engine)
     base_env = os.environ.copy()
+    for key in ("TCK_CASE_START", "TCK_CASE_LIMIT", "TCK_INVENTORY_ONLY"):
+        base_env.pop(key, None)
     base_env.update({
         "TCK_ENGINE": engine,
         "TCK_CORPUS": str(corpus),
@@ -128,6 +151,10 @@ def main() -> int:
         raise RuntimeError(f"inventory process failed: {reason}")
     inventory = json.loads((inventory_dir / "inventory.json").read_text(encoding="utf-8"))
     case_ids: list[str] = inventory["case_ids"]
+    case_steps: dict[str, list[int]] = defaultdict(list)
+    for execution_id in inventory["execution_ids"]:
+        case_id, step = execution_id.rsplit("#", 1)
+        case_steps[case_id].append(int(step))
     records: list[dict] = []
     completed_cases = 0
 
@@ -145,27 +172,26 @@ def main() -> int:
         report_path = shard / "report.json"
         if ok and report_path.is_file():
             payload = json.loads(report_path.read_text(encoding="utf-8"))
+            if (
+                payload.get("schema_version") != 1
+                or payload.get("corpus_revision") != inventory["corpus_revision"]
+                or payload.get("repository_revision") != base_env["TCK_REPOSITORY_REVISION"]
+            ):
+                raise RuntimeError(f"shard report provenance differs: {report_path}")
             records.extend(payload["records"])
             completed_cases += count
             print(f"{engine}: isolated {completed_cases}/{len(case_ids)} expanded cases", flush=True)
             shutil.rmtree(shard)
             return
+        if ok:
+            reason = "process completed without a report"
         if count > 1:
             midpoint = count // 2
             execute_range(start, midpoint)
             execute_range(start + midpoint, count - midpoint)
             return
         case_id = case_ids[start]
-        evidence = {"adapter_failure": process_failure_kind(reason), "reason": reason}
-        for layer in ("parser", "semantics", "execution", "diagnostics"):
-            records.append({
-                "case_id": case_id,
-                "engine": engine,
-                "step": 0,
-                "layer": layer,
-                "verdict": "blocked",
-                "evidence": evidence,
-            })
+        records.extend(blocked_case(case_id, engine, case_steps[case_id], reason))
         completed_cases += 1
         print(f"{engine}: isolated {completed_cases}/{len(case_ids)} expanded cases; {case_id} {reason}", flush=True)
 

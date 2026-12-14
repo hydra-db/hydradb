@@ -10,6 +10,7 @@ use hydradb_cypher_ast::{
 };
 
 use super::resolve_value_type;
+use crate::bindings::{REQUEST_TIMESTAMP_PARAMETER, SESSION_USER_PARAMETER};
 use crate::{
     AggregateFunction, ElementTestKind, GraphLogicalPlan, GraphPlanError, GraphPlanResult, LogicalBinaryOperator, LogicalExpression,
     LogicalInList, LogicalProjection, LogicalSort, LogicalUnaryOperator, PathPart, PathWord, PatternDirection, ScalarArgumentRole,
@@ -604,7 +605,13 @@ fn relationship_ids_in_key(
             group,
         },
         LogicalExpression::Function { function, arguments } => LogicalExpression::Function {
-            function,
+            // With BYOG identity a node's `id` is a stored property, so
+            // `keys` and `properties` read the stored ones alone.
+            function: match function {
+                ScalarFunction::Keys if id_properties => ScalarFunction::StoredKeys,
+                ScalarFunction::Properties if id_properties => ScalarFunction::StoredProperties,
+                function => function,
+            },
             arguments: arguments.into_iter().map(rewrite).collect(),
         },
         LogicalExpression::List(items) => LogicalExpression::List(items.into_iter().map(rewrite).collect()),
@@ -6117,7 +6124,7 @@ fn lower_expression(expression: &Expression) -> GraphPlanResult<LogicalExpressio
         }
         Expression::Parameter(parameter) => LogicalExpression::Parameter(Symbol::from(parameter.as_str())),
         // Bound per request from the session (`LoweredTemplate::bind_as`).
-        Expression::SessionUser => LogicalExpression::Parameter(Symbol::from(crate::SESSION_USER_PARAMETER)),
+        Expression::SessionUser => LogicalExpression::Parameter(Symbol::from(SESSION_USER_PARAMETER)),
         // A value keyword no clause resolved to a variable is its value.
         Expression::ValueKeyword { keyword, .. } => return lower_expression(&keyword.value()),
         // §21.2 Syntax Rules 59, 62, 64, 68 and 71: the string conforms to
@@ -6198,7 +6205,7 @@ fn lower_expression(expression: &Expression) -> GraphPlanResult<LogicalExpressio
                 function,
                 arguments: vec![
                     LogicalExpression::Literal(ScalarValue::String(text)),
-                    LogicalExpression::Parameter(Symbol::from(crate::REQUEST_TIMESTAMP_PARAMETER)),
+                    LogicalExpression::Parameter(Symbol::from(REQUEST_TIMESTAMP_PARAMETER)),
                 ],
             }
         }
@@ -6337,7 +6344,7 @@ fn lower_expression(expression: &Expression) -> GraphPlanResult<LogicalExpressio
             }
             let request = value_type
                 .reads_current_date()
-                .then(|| Box::new(LogicalExpression::Parameter(Symbol::from(crate::REQUEST_TIMESTAMP_PARAMETER))));
+                .then(|| Box::new(LogicalExpression::Parameter(Symbol::from(REQUEST_TIMESTAMP_PARAMETER))));
             LogicalExpression::Cast {
                 expression: Box::new(lower_expression(expression)?),
                 value_type,
@@ -6570,7 +6577,7 @@ fn lower_function(name: &[Identifier], distinct: bool, arguments: &[Expression])
     // §20.27 General Rule 1: a temporal function reads the request's
     // timestamp, set once for it.
     if function.is_temporal() {
-        arguments.push(LogicalExpression::Parameter(Symbol::from(crate::REQUEST_TIMESTAMP_PARAMETER)));
+        arguments.push(LogicalExpression::Parameter(Symbol::from(REQUEST_TIMESTAMP_PARAMETER)));
     }
     Ok(LogicalExpression::Function { function, arguments })
 }

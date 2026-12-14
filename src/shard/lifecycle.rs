@@ -1,6 +1,4 @@
 use super::*;
-use crate::core::memory_diagnostics::MemoryDiagnosticGuard;
-pub(crate) use hydradb_graph_slate::core::lifecycle::GraphWritePermit;
 #[cfg(feature = "datafusion-cypher-engine")]
 use std::sync::OnceLock;
 
@@ -135,10 +133,8 @@ impl GraphShard {
         let operation_metrics = Arc::clone(&db.mutation_state().operation_metrics);
         let hydration_gate = Arc::new(Semaphore::new(cache_policy.hydration_permits()));
         let matrix_compilation_gate = Arc::new(Semaphore::new(memory.matrix_compilation_permits()));
-        let graph_write_permit_capacity = db.mutation_state().graph_write_permit_capacity;
-        let graph_write_gate = Arc::clone(&db.mutation_state().graph_write_gate);
-        let local_write_guard = Arc::clone(&db.mutation_state().local_write_guard);
-        let xlog_floor_ensured = Arc::clone(&db.mutation_state().xlog_floor_ensured);
+
+        let topology_marks = Arc::clone(&db.mutation_state().topology_marks);
         let artifact_build_gate = Arc::new(Semaphore::new(backpressure_policy.max_concurrent_artifact_builds.max(1)));
         let gc_gate = Arc::new(Semaphore::new(backpressure_policy.max_concurrent_gc_jobs.max(1)));
         Ok(Self {
@@ -154,16 +150,13 @@ impl GraphShard {
             operation_metrics,
             hydration_gate,
             matrix_compilation_gate,
-            graph_write_gate,
-            graph_write_permit_capacity,
+
             artifact_build_gate,
             gc_gate,
             index_policy: options.index_policy,
             await_durable_writes: options.durability.await_durable_writes,
             write_authority,
-            local_write_guard,
             local_artifact_guard: Arc::new(Mutex::new(())),
-            writer_lanes: (0..GRAPH_WRITE_LANES).map(|_| Mutex::new(())).collect(),
             matrix_artifact_cache: Mutex::new(BoundedGraphCache::new(cache_policy.max_matrix_artifacts, tenant_quota)),
             graph_index_generations: Mutex::new(BTreeMap::new()),
             matrix_cache: Mutex::new(BoundedGraphCache::new_with_byte_limit(
@@ -180,6 +173,8 @@ impl GraphShard {
             parsed_row_query_cache: Mutex::new(BoundedGraphCache::new(cache_policy.max_parsed_row_queries, tenant_quota)),
             #[cfg(feature = "experimental-cypher-engine")]
             planner_statistics: options.planner_statistics,
+            #[cfg(feature = "experimental-cypher-engine")]
+            experimental_csc_expansion: options.experimental_csc_expansion,
             #[cfg(feature = "experimental-cypher-engine")]
             planner_statistics_cache: Default::default(),
             #[cfg(feature = "experimental-cypher-engine")]
@@ -211,7 +206,7 @@ impl GraphShard {
             #[cfg(feature = "opencypher")]
             native_path_page_cursors: Mutex::new(Default::default()),
             wal_tail_file_cache: Mutex::new(Default::default()),
-            xlog_floor_ensured,
+            topology_marks,
             #[cfg(feature = "opencypher")]
             self_handle: std::sync::OnceLock::new(),
             #[cfg(feature = "opencypher")]
@@ -265,28 +260,6 @@ impl GraphShard {
 
     pub(crate) fn writes_reverse_index(&self) -> bool {
         self.index_policy.write_reverse_index()
-    }
-
-    pub(crate) fn writer_lane(&self, cell_id: &str) -> &Mutex<()> {
-        &self.writer_lanes[writer_lane_index(cell_id)]
-    }
-
-    pub(crate) async fn acquire_local_write_guard(&self, cell_id: &str, operation: &'static str) -> Result<LocalWriteGuard> {
-        validate_component("cell_id", cell_id)?;
-        validate_component("operation", operation)?;
-        let guard = LocalWriteGuard::new(
-            Arc::clone(&self.local_write_guard)
-                .lock_owned()
-                .instrument(tracing::info_span!("shard.local_write_guard", hydradb.cell_id = %cell_id, hydradb.write.operation = operation))
-                .await,
-        );
-        self.await_prior_write_durability().await?;
-        self.storage.refresh_writer_fence().await?;
-        Ok(guard)
-    }
-
-    pub(crate) async fn acquire_local_write_guard_no_fence(&self, cell_id: &str, operation: &'static str) -> Result<LocalWriteGuard> {
-        self.storage.acquire_local_write_guard_no_fence(cell_id, operation).await
     }
 
     /// Only for paths that must commit before reporting success. SlateDB fences
@@ -389,13 +362,6 @@ impl GraphShard {
         self.cache_metrics.record_hydration_completed();
     }
 
-    pub(crate) async fn acquire_graph_write_permit(
-        &self,
-        operation: &'static str,
-    ) -> Result<(GraphWritePermit, MemoryDiagnosticGuard, MemoryDiagnosticGuard)> {
-        self.storage.acquire_graph_write_permit(operation).await
-    }
-
     pub(crate) async fn acquire_artifact_build_permit(&self, operation: &'static str) -> Result<OwnedSemaphorePermit> {
         self.operation_metrics.artifact_builds_started.fetch_add(1, Ordering::Relaxed);
         self.acquire_operation_permit(operation, &self.artifact_build_gate).await
@@ -493,7 +459,7 @@ impl GraphShard {
 
     pub(crate) async fn validate_write_fence(&self, cell_id: &str, operation: &'static str) -> Result<()> {
         self.storage.refresh_writer_fence().await?;
-        let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        let txn = self.storage.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, cell_id, operation).await
     }
 
@@ -538,7 +504,6 @@ impl GraphShard {
         &self,
         preflight: std::time::Duration,
         batch_build: std::time::Duration,
-        counter_read: std::time::Duration,
         commit: std::time::Duration,
     ) {
         self.operation_metrics.bulk_import_batches_profiled.fetch_add(1, Ordering::Relaxed);
@@ -549,16 +514,13 @@ impl GraphShard {
             .bulk_import_batch_build_us
             .fetch_add(duration_micros_u64(batch_build), Ordering::Relaxed);
         self.operation_metrics
-            .bulk_import_counter_read_us
-            .fetch_add(duration_micros_u64(counter_read), Ordering::Relaxed);
-        self.operation_metrics
             .bulk_import_commit_us
             .fetch_add(duration_micros_u64(commit), Ordering::Relaxed);
     }
 
     /// The relationship CREATE/MERGE counterpart of
     /// [`Self::record_bulk_import_profile`]: one call per committed
-    /// `import_relationships_batch_txn_locked` transaction, attributing its
+    /// `import_relationships_batch_txn` transaction, attributing its
     /// storage time to the phase that spent it. Recorded only on the attempt
     /// that commits, so every `_us` sum divides by `batches_profiled`; the
     /// per-attempt story, including the attempts that fail or retry, lives on
@@ -591,9 +553,6 @@ impl GraphShard {
         self.operation_metrics
             .relationship_import_segment_neighbors
             .fetch_add(profile.segment_neighbors, Ordering::Relaxed);
-        self.operation_metrics
-            .relationship_import_counter_read_us
-            .fetch_add(duration_micros_u64(profile.counter_read), Ordering::Relaxed);
         self.operation_metrics
             .relationship_import_commit_us
             .fetch_add(duration_micros_u64(profile.commit), Ordering::Relaxed);
@@ -727,27 +686,6 @@ impl GraphShard {
             shard: self,
             cell_id: cell_id.to_string(),
             read_epoch,
-            storage_snapshot,
-        })
-    }
-
-    /// The writer's state as of now, for a write that holds the cell's local
-    /// write guard and has to read under it.
-    ///
-    /// `snapshot_at` cannot serve that read. It compares against
-    /// `storage.snapshot()`, which is the statement's pinned read snapshot when
-    /// the task has one and the writer's durable snapshot otherwise. Both trail
-    /// the writer's own commits, so asking either for the transaction's epoch
-    /// fails with `SnapshotAhead`, which clients see as `BookmarkTimeout`. The
-    /// guard keeps every other writer off the cell, so the writer's current
-    /// snapshot holds the cell exactly as the transaction does.
-    pub(crate) async fn guarded_writer_snapshot(&self, cell_id: &str, _lock: &LocalWriteGuard) -> Result<GraphSnapshot<'_>> {
-        validate_component("cell_id", cell_id)?;
-        let storage_snapshot = self.storage.writer_snapshot().await?;
-        Ok(GraphSnapshot {
-            shard: self,
-            cell_id: cell_id.to_string(),
-            read_epoch: storage_snapshot.seq(),
             storage_snapshot,
         })
     }

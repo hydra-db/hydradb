@@ -1,0 +1,11 @@
+[package]
+license = "Elastic-2.0"
+name = "hydradb-cypher-numeric"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.99"
+description = "Exact integer and float comparisons shared by HydraDB query engines"
+publish = false
+
+[dev-dependencies]
+proptest = { workspace = true }

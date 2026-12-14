@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use hydradb_proxy_types::NodeInfo;
 use tokio::sync::watch;
-use turbolay_proxy_types::NodeInfo;
 
 /// Which backend nodes exist. Runs until the proxy stops, sending every change.
 #[async_trait::async_trait]

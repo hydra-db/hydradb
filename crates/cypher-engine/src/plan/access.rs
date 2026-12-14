@@ -1,6 +1,8 @@
 //! Predicate restrictions and cardinality arithmetic shared by vertex and relationship access planning.
-use crate::model::compare_property_values;
-use crate::{BoundValue, PhysicalBinaryOperator, PhysicalExpression, PhysicalUnaryOperator, ScalarValue, StatisticsProvider, Symbol};
+pub(crate) use super::expression_analysis::validate_bound_floats;
+use crate::{
+    BoundValue, EngineResult, PhysicalBinaryOperator, PhysicalExpression, PhysicalUnaryOperator, ScalarValue, StatisticsProvider, Symbol,
+};
 use std::collections::BTreeSet;
 /// Restrictions on one string property that an ordered property index can
 /// prove on its own, so no residual `Filter` is needed above the scan.
@@ -234,7 +236,12 @@ pub(crate) fn ordered_window_restrictions(
 ) -> Option<(OrderedWindowPredicate, Option<PhysicalExpression>)> {
     let mut window = OrderedWindowPredicate::default();
     let mut residual = Vec::new();
-    collect_ordered_window_predicate(&predicate, binding, property, &mut window, &mut residual);
+    if collect_ordered_window_predicate(&predicate, binding, property, &mut window, &mut residual).is_err() {
+        return None;
+    }
+    if residual.iter().any(|conjunct| !super::total_condition(conjunct)) {
+        return None;
+    }
     // An equality on the sorted property names the exact values wanted, and a
     // seek on them returns those rows already in order.
     if residual.iter().any(|conjunct| {
@@ -260,16 +267,27 @@ pub(crate) fn collect_ordered_window_predicate(
     property: &Symbol,
     window: &mut OrderedWindowPredicate,
     residual: &mut Vec<PhysicalExpression>,
-) {
+) -> EngineResult<()> {
+    validate_bound_floats(predicate)?;
+    collect_ordered_window_predicate_inner(predicate, binding, property, window, residual)
+}
+
+fn collect_ordered_window_predicate_inner(
+    predicate: &PhysicalExpression,
+    binding: &Symbol,
+    property: &Symbol,
+    window: &mut OrderedWindowPredicate,
+    residual: &mut Vec<PhysicalExpression>,
+) -> EngineResult<()> {
     if let PhysicalExpression::Binary {
         left,
         operator: PhysicalBinaryOperator::And,
         right,
     } = predicate
     {
-        collect_ordered_window_predicate(left, binding, property, window, residual);
-        collect_ordered_window_predicate(right, binding, property, window, residual);
-        return;
+        collect_ordered_window_predicate_inner(left, binding, property, window, residual)?;
+        collect_ordered_window_predicate_inner(right, binding, property, window, residual)?;
+        return Ok(());
     }
     if !fill_ordered_window_slot(predicate, binding, property, window) {
         // An `Or` stays residual -- neither side restricts on its own -- but a
@@ -280,13 +298,14 @@ pub(crate) fn collect_ordered_window_predicate(
         for lower in [true, false] {
             let slot = if lower { &mut window.lower } else { &mut window.upper };
             if slot.is_none() {
-                if let Some(bound) = implied_window_bound(predicate, binding, property, lower) {
+                if let Some(bound) = implied_window_bound(predicate, binding, property, lower)? {
                     *slot = Some(bound);
                 }
             }
         }
         residual.push(predicate.clone());
     }
+    Ok(())
 }
 
 pub(crate) fn ordered_window_operand(expression: &PhysicalExpression) -> Option<BoundValue> {
@@ -309,25 +328,36 @@ pub(crate) fn ordered_window_operand(expression: &PhysicalExpression) -> Option<
     }
 }
 
-fn implied_window_bound(predicate: &PhysicalExpression, binding: &Symbol, property: &Symbol, lower: bool) -> Option<(BoundValue, bool)> {
+fn implied_window_bound(
+    predicate: &PhysicalExpression,
+    binding: &Symbol,
+    property: &Symbol,
+    lower: bool,
+) -> EngineResult<Option<(BoundValue, bool)>> {
     let PhysicalExpression::Binary { left, operator, right } = predicate else {
-        return None;
+        return Ok(None);
     };
-    // Ordered by the same total order the index walks, so a bound on any
-    // stored scalar type participates, not only a string one.
-    let order = |left: &(BoundValue, bool), right: &(BoundValue, bool)| compare_property_values(&left.0.value, &right.0.value);
-    match operator {
+    let order = |left: &(BoundValue, bool), right: &(BoundValue, bool)| {
+        left.0.value.predicate_cmp(&right.0.value).map(|ordering| ordering.ordering())
+    };
+    Ok(match operator {
         // Either branch may be the one that matches, so only a bound both
         // imply is sound -- the weaker of the two.
         PhysicalBinaryOperator::Or => {
             let left = implied_window_bound(left, binding, property, lower)?;
             let right = implied_window_bound(right, binding, property, lower)?;
+            let (Some(left), Some(right)) = (left, right) else {
+                return Ok(None);
+            };
             let weaker = if lower {
                 std::cmp::Ordering::Less
             } else {
                 std::cmp::Ordering::Greater
             };
-            Some(match order(&left, &right) {
+            let Some(ordering) = order(&left, &right)? else {
+                return Ok(None);
+            };
+            Some(match ordering {
                 ordering if ordering == weaker => left,
                 std::cmp::Ordering::Equal => (left.0, left.1 || right.1),
                 _ => right,
@@ -335,8 +365,8 @@ fn implied_window_bound(predicate: &PhysicalExpression, binding: &Symbol, proper
         }
         PhysicalBinaryOperator::And => {
             match (
-                implied_window_bound(left, binding, property, lower),
-                implied_window_bound(right, binding, property, lower),
+                implied_window_bound(left, binding, property, lower)?,
+                implied_window_bound(right, binding, property, lower)?,
             ) {
                 // Both branches hold, so the stronger bound is sound.
                 (Some(left), Some(right)) => {
@@ -345,7 +375,10 @@ fn implied_window_bound(predicate: &PhysicalExpression, binding: &Symbol, proper
                     } else {
                         std::cmp::Ordering::Less
                     };
-                    Some(match order(&left, &right) {
+                    let Some(ordering) = order(&left, &right)? else {
+                        return Ok(None);
+                    };
+                    Some(match ordering {
                         ordering if ordering == stronger => left,
                         std::cmp::Ordering::Equal => (left.0, left.1 && right.1),
                         _ => right,
@@ -364,7 +397,7 @@ fn implied_window_bound(predicate: &PhysicalExpression, binding: &Symbol, proper
                 )
             };
             let (value, operator) = if is_target(left) {
-                (ordered_window_operand(right)?, *operator)
+                (ordered_window_operand(right), *operator)
             } else if is_target(right) {
                 let flipped = match operator {
                     PhysicalBinaryOperator::LessThan => PhysicalBinaryOperator::GreaterThan,
@@ -372,11 +405,14 @@ fn implied_window_bound(predicate: &PhysicalExpression, binding: &Symbol, proper
                     PhysicalBinaryOperator::GreaterThan => PhysicalBinaryOperator::LessThan,
                     PhysicalBinaryOperator::GreaterThanOrEqual => PhysicalBinaryOperator::LessThanOrEqual,
                     PhysicalBinaryOperator::Equal => PhysicalBinaryOperator::Equal,
-                    _ => return None,
+                    _ => return Ok(None),
                 };
-                (ordered_window_operand(left)?, flipped)
+                (ordered_window_operand(left), flipped)
             } else {
-                return None;
+                return Ok(None);
+            };
+            let Some(value) = value else {
+                return Ok(None);
             };
             match (operator, lower) {
                 (PhysicalBinaryOperator::GreaterThan, true) | (PhysicalBinaryOperator::LessThan, false) => Some((value, false)),
@@ -386,7 +422,7 @@ fn implied_window_bound(predicate: &PhysicalExpression, binding: &Symbol, proper
                 _ => None,
             }
         }
-    }
+    })
 }
 
 fn fill_ordered_window_slot(
@@ -404,8 +440,8 @@ fn fill_ordered_window_slot(
             PhysicalExpression::Property { binding: b, property: p } if b == binding && p == property
         )
     };
-    // Any non-null operand: a range comparison on a stored value decides
-    // exactly what the index order does. Only a prefix needs a string.
+    // Bounds use predicate comparison within their comparable domain;
+    // the index still walks that domain in total sort order.
     let scalar_value = ordered_window_operand;
     // Normalize `value OP property` into `property OP' value`.
     let (value, operator) = if is_target(left) {
