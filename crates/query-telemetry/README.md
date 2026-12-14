@@ -15,8 +15,8 @@ export QUERY_TELEMETRY_ADDR=127.0.0.1:18500
 just query-telemetry-receiver
 ```
 
-The receiver creates `query_failures`, `usage_reports` and `pg_usage_reports` in the selected
-database at startup, so its user needs `CREATE TABLE` and `INSERT` there.
+The receiver creates `query_failures`, `usage_reports`, `pg_usage_reports` and
+`selfgraph_usage_reports` in the selected database at startup, so its user needs `CREATE TABLE` and `INSERT` there.
 `CLICKHOUSE_USER` defaults to `default`. Set `CLICKHOUSE_PASSWORD_FILE` to a
 password file when authentication requires it. For ClickHouse Cloud, use its
 HTTPS endpoint. Set `QUERY_TELEMETRY_TOKEN_FILE` to a bearer-token file to
@@ -30,8 +30,8 @@ load-balanced endpoint), create the database `ON CLUSTER` and set
 CREATE DATABASE IF NOT EXISTS telemetry ON CLUSTER <cluster_name>;
 ```
 
-The receiver then creates both tables `ON CLUSTER`, with
-`ReplicatedReplacingMergeTree`, so they exist on every replica and a row
+The receiver then creates every table `ON CLUSTER`, with the replicated variant
+of its engine (`ReplicatedReplacingMergeTree` or `ReplicatedMergeTree`), so they exist on every replica and a row
 inserted through any replica reaches all of them. Without it, each table is a
 local table on whichever replica took the statement, and inserts and reads that
 reach another replica fail with `UNKNOWN_TABLE`. An `ON CLUSTER` statement
@@ -75,7 +75,24 @@ ingress in front of it.
 no token, 16 KiB, and `hydradb_pg_usage_report::validate`. It is stored in
 `pg_usage_reports`. Its activity counts are totals since the PostgreSQL server
 started, so take the latest row per `(install_id, server_started_at_unix_ms)`
-and sum those. Each route accepts only its own report format.
+and sum those.
+
+`POST /v1/selfgraph-usage` accepts a SelfGraph SDK's report (see
+[`src/selfgraph_usage.rs`](src/selfgraph_usage.rs)) on the same terms: no
+token, 16 KiB, and `selfgraph_usage::validate`. A version-1 report looks like:
+
+```json
+{"schema_version":1,"sdk":"python","version":"0.3.0","os":"linux","arch":"x64",
+ "operations":{"retrieve":[3,1,0,0]},"errors":{"not_found":1}}
+```
+
+`sdk`, `os`, `arch` and the `operations` keys come from fixed lists, each
+operation holds four counts (up to 10 ms, 10 to 100 ms, 100 to 1000 ms, over
+1000 ms), and `errors` holds at most 64 snake_case codes. Unknown fields are
+refused. It is stored in `selfgraph_usage_reports`, a plain `MergeTree` with
+one row per report: the report carries no ID, so rows are never deduplicated.
+
+Each route accepts only its own report format.
 
 ## Enable or disable GraphNode reporting
 
@@ -142,13 +159,14 @@ HTTP requests and the final batch flush share a thirty-second shutdown deadline.
 An unfinished request body cannot keep the receiver alive past this deadline.
 A failed drain exits with an error.
 
-Both queues are bounded and live in memory. `202` acknowledges buffering, not a
+Every queue is bounded and lives in memory. `202` acknowledges buffering, not a
 durable ClickHouse write. Crashes and exhausted shutdown deadlines can lose
 pending events. Retries can create duplicate rows. Events and usage reports
-retain their IDs across retries, and both tables use `ReplacingMergeTree`; query
+retain their IDs across retries, and their tables use `ReplacingMergeTree`; query
 with `FINAL` when you need immediate deduplication. Of two `usage_reports` or `pg_usage_reports` rows
 with one `report_id`, the one with the later `sent_at_unix_ms` stays, whichever
-arrived last.
+arrived last. SelfGraph reports have no ID, so a retried insert into
+`selfgraph_usage_reports` can leave a duplicate row.
 
 ClickHouse inserts use its [HTTP API](https://clickhouse.com/docs/interfaces/http)
 with `JSONEachRow` and `wait_end_of_query=1`. The receiver checks both status and
@@ -164,6 +182,11 @@ SELECT engine, stage, error_class, failure_reason, count()
 FROM query_failures FINAL
 GROUP BY engine, stage, error_class, failure_reason
 ORDER BY count() DESC;
+
+SELECT sdk, version, operation, sumForEach(buckets) AS calls_by_duration
+FROM selfgraph_usage_reports
+ARRAY JOIN mapKeys(operations) AS operation, mapValues(operations) AS buckets
+GROUP BY sdk, version, operation;
 
 SELECT query, JSONExtractString(event, 'error') AS error,
        JSONExtractString(event, 'caller_step') AS caller_step

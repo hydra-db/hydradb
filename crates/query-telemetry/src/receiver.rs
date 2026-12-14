@@ -22,6 +22,10 @@ use serde_json::json;
 use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, watch};
 
+mod selfgraph_usage;
+
+use selfgraph_usage::SelfGraphUsageReport;
+
 /// One row type the receiver buffers and batch-inserts into its own table.
 trait Row: Send + 'static {
     const TABLE: &'static str;
@@ -82,10 +86,24 @@ impl Row for PgUsageReport {
     }
 }
 
+impl Row for SelfGraphUsageReport {
+    const TABLE: &'static str = "selfgraph_usage_reports";
+    const NAME: &'static str = "SelfGraph usage report";
+    const SCHEMA: &'static str = include_str!("selfgraph_usage_schema.sql");
+
+    fn row(&self) -> Result<serde_json::Value, Error> {
+        Ok(json!({
+            "schema_version": self.schema_version, "sdk": self.sdk, "version": self.version,
+            "os": self.os, "arch": self.arch, "operations": self.operations, "errors": self.errors,
+        }))
+    }
+}
+
 struct Receiver {
     failures: mpsc::Sender<QueryFailureEvent>,
     usage: mpsc::Sender<UsageReport>,
     pg_usage: mpsc::Sender<PgUsageReport>,
+    selfgraph_usage: mpsc::Sender<SelfGraphUsageReport>,
     accepted: AtomicU64,
     /// Applies to `/v1/query-failures` only. Usage reports come from every
     /// install, whose binaries cannot keep a token secret, so that route is
@@ -95,6 +113,7 @@ struct Receiver {
     failures_healthy: Arc<AtomicBool>,
     usage_healthy: Arc<AtomicBool>,
     pg_usage_healthy: Arc<AtomicBool>,
+    selfgraph_usage_healthy: Arc<AtomicBool>,
     inserted: Arc<AtomicU64>,
 }
 
@@ -192,14 +211,15 @@ impl ClickHouse {
     async fn initialize(&self) -> Result<(), Error> {
         self.request(&self.create_table::<QueryFailureEvent>(), String::new()).await?;
         self.request(&self.create_table::<UsageReport>(), String::new()).await?;
-        self.request(&self.create_table::<PgUsageReport>(), String::new()).await
+        self.request(&self.create_table::<PgUsageReport>(), String::new()).await?;
+        self.request(&self.create_table::<SelfGraphUsageReport>(), String::new()).await
     }
 
     /// On a cluster, the table is created `ON CLUSTER` with the replicated
-    /// engine, so it exists on every replica and a row inserted through any
-    /// of them reaches all. The single-server statement would create a local
-    /// table on whichever replica took the request, and inserts and reads
-    /// landing on another replica would fail.
+    /// variant of its engine, so it exists on every replica and a row inserted
+    /// through any of them reaches all. The single-server statement would
+    /// create a local table on whichever replica took the request, and inserts
+    /// and reads landing on another replica would fail.
     fn create_table<T: Row>(&self) -> String {
         let Some(cluster) = &self.cluster else {
             return T::SCHEMA.to_owned();
@@ -207,7 +227,7 @@ impl ClickHouse {
         let create = format!("CREATE TABLE IF NOT EXISTS {}", T::TABLE);
         T::SCHEMA
             .replacen(&create, &format!("{create} ON CLUSTER '{cluster}'"), 1)
-            .replacen("ENGINE = ReplacingMergeTree", "ENGINE = ReplicatedReplacingMergeTree", 1)
+            .replacen("ENGINE = ", "ENGINE = Replicated", 1)
     }
 
     async fn insert<T: Row>(&self, rows: &[T]) -> Result<(), Error> {
@@ -252,28 +272,41 @@ async fn receive_pg_usage(State(state): State<Arc<Receiver>>, Json(report): Json
     state.admit(&state.pg_usage, report)
 }
 
+/// `POST /v1/selfgraph-usage`: the SelfGraph SDKs' report, open and checked
+/// like `/v1/usage`, with [`selfgraph_usage::validate`].
+async fn receive_selfgraph_usage(State(state): State<Arc<Receiver>>, Json(report): Json<SelfGraphUsageReport>) -> StatusCode {
+    if selfgraph_usage::validate(&report).is_err() {
+        return StatusCode::UNPROCESSABLE_ENTITY;
+    }
+    state.admit(&state.selfgraph_usage, report)
+}
+
 async fn health(State(state): State<Arc<Receiver>>) -> Json<serde_json::Value> {
     let inserted = state.inserted.load(Ordering::Relaxed);
     let failures_healthy = state.failures_healthy.load(Ordering::Relaxed);
     let usage_healthy = state.usage_healthy.load(Ordering::Relaxed);
     let pg_usage_healthy = state.pg_usage_healthy.load(Ordering::Relaxed);
+    let selfgraph_usage_healthy = state.selfgraph_usage_healthy.load(Ordering::Relaxed);
     let queued = |capacity: usize, max: usize| max - capacity;
     Json(json!({"queued": queued(state.failures.capacity(), state.failures.max_capacity())
             + queued(state.usage.capacity(), state.usage.max_capacity())
-            + queued(state.pg_usage.capacity(), state.pg_usage.max_capacity()),
+            + queued(state.pg_usage.capacity(), state.pg_usage.max_capacity())
+            + queued(state.selfgraph_usage.capacity(), state.selfgraph_usage.max_capacity()),
         "pending": state.accepted.load(Ordering::Relaxed).saturating_sub(inserted),
-        "inserted": inserted, "clickhouse_healthy": failures_healthy && usage_healthy && pg_usage_healthy,
+        "inserted": inserted, "clickhouse_healthy": failures_healthy && usage_healthy && pg_usage_healthy && selfgraph_usage_healthy,
         "clickhouse_healthy_by_table": {"query_failures": failures_healthy, "usage_reports": usage_healthy,
-            "pg_usage_reports": pg_usage_healthy}}))
+            "pg_usage_reports": pg_usage_healthy, "selfgraph_usage_reports": selfgraph_usage_healthy}}))
 }
 
 async fn ready(State(state): State<Arc<Receiver>>) -> StatusCode {
     if state.failures_healthy.load(Ordering::Relaxed)
         && state.usage_healthy.load(Ordering::Relaxed)
         && state.pg_usage_healthy.load(Ordering::Relaxed)
+        && state.selfgraph_usage_healthy.load(Ordering::Relaxed)
         && state.failures.capacity() > 0
         && state.usage.capacity() > 0
         && state.pg_usage.capacity() > 0
+        && state.selfgraph_usage.capacity() > 0
     {
         StatusCode::OK
     } else {
@@ -383,6 +416,10 @@ fn router(state: Arc<Receiver>) -> Router {
             "/v1/pg-usage",
             post(receive_pg_usage).layer(DefaultBodyLimit::max(hydradb_pg_usage_report::MAX_REPORT_BYTES)),
         )
+        .route(
+            "/v1/selfgraph-usage",
+            post(receive_selfgraph_usage).layer(DefaultBodyLimit::max(selfgraph_usage::MAX_REPORT_BYTES)),
+        )
         .route("/healthz", get(health))
         .route("/readyz", get(ready))
         .layer(DefaultBodyLimit::max(MAX_EVENT_BYTES))
@@ -408,17 +445,20 @@ async fn main() -> Result<(), Error> {
     let (failures, failure_receiver) = mpsc::channel(capacity);
     let (usage, usage_receiver) = mpsc::channel(capacity);
     let (pg_usage, pg_usage_receiver) = mpsc::channel(capacity);
+    let (selfgraph_usage, selfgraph_usage_receiver) = mpsc::channel(capacity);
     let (stop, stopping) = watch::channel(false);
     let inserted = Arc::new(AtomicU64::new(0));
     let state = Arc::new(Receiver {
         failures,
         usage,
         pg_usage,
+        selfgraph_usage,
         accepted: AtomicU64::new(0),
         authorization: token.map(|t| format!("Bearer {}", t.trim())),
         failures_healthy: Arc::new(AtomicBool::new(true)),
         usage_healthy: Arc::new(AtomicBool::new(true)),
         pg_usage_healthy: Arc::new(AtomicBool::new(true)),
+        selfgraph_usage_healthy: Arc::new(AtomicBool::new(true)),
         inserted: inserted.clone(),
     });
     let config = |healthy| WorkerConfig {
@@ -440,10 +480,16 @@ async fn main() -> Result<(), Error> {
         config(state.usage_healthy.clone()),
     ));
     let mut pg_usage_task = tokio::spawn(worker(
-        clickhouse,
+        clickhouse.clone(),
         pg_usage_receiver,
-        stopping,
+        stopping.clone(),
         config(state.pg_usage_healthy.clone()),
+    ));
+    let mut selfgraph_usage_task = tokio::spawn(worker(
+        clickhouse,
+        selfgraph_usage_receiver,
+        stopping,
+        config(state.selfgraph_usage_healthy.clone()),
     ));
     eprintln!("query telemetry receiver listening on {address}");
     let (shutdown, mut shutting_down) = watch::channel(false);
@@ -457,7 +503,7 @@ async fn main() -> Result<(), Error> {
         result = &mut server => Some(result),
         _ = shutting_down.changed() => None,
     };
-    // One deadline covers HTTP connections and both ClickHouse workers.
+    // One deadline covers HTTP connections and every ClickHouse worker.
     let drain = async {
         let http_result = match result {
             Some(result) => result,
@@ -467,6 +513,7 @@ async fn main() -> Result<(), Error> {
         (&mut failure_task).await?;
         (&mut usage_task).await?;
         (&mut pg_usage_task).await?;
+        (&mut selfgraph_usage_task).await?;
         http_result?;
         Ok::<_, Error>(())
     };
@@ -476,8 +523,123 @@ async fn main() -> Result<(), Error> {
             failure_task.abort();
             usage_task.abort();
             pg_usage_task.abort();
+            selfgraph_usage_task.abort();
             return Err("query telemetry shutdown timed out; buffered events were not persisted".into());
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use selfgraph_usage::tests::SAMPLE;
+
+    async fn serve() -> (String, Client, mpsc::Receiver<SelfGraphUsageReport>) {
+        let (failures, _) = mpsc::channel(1);
+        let (usage, _) = mpsc::channel(1);
+        let (pg_usage, _) = mpsc::channel(1);
+        let (selfgraph_usage, selfgraph_usage_receiver) = mpsc::channel(8);
+        let state = Arc::new(Receiver {
+            failures,
+            usage,
+            pg_usage,
+            selfgraph_usage,
+            accepted: AtomicU64::new(0),
+            authorization: Some("Bearer secret".into()),
+            failures_healthy: Arc::new(AtomicBool::new(true)),
+            usage_healthy: Arc::new(AtomicBool::new(true)),
+            pg_usage_healthy: Arc::new(AtomicBool::new(true)),
+            selfgraph_usage_healthy: Arc::new(AtomicBool::new(true)),
+            inserted: Arc::new(AtomicU64::new(0)),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/selfgraph-usage", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router(state)).await });
+        (url, Client::new(), selfgraph_usage_receiver)
+    }
+
+    async fn post(client: &Client, url: &str, body: String) -> StatusCode {
+        let response = client
+            .post(url)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        StatusCode::from_u16(response.status().as_u16()).unwrap()
+    }
+
+    fn with(field: &str, value: serde_json::Value) -> String {
+        let mut body: serde_json::Value = serde_json::from_str(SAMPLE).unwrap();
+        body[field] = value;
+        body.to_string()
+    }
+
+    #[tokio::test]
+    async fn a_valid_report_is_admitted_without_a_token() {
+        let (url, client, mut queue) = serve().await;
+        assert_eq!(post(&client, &url, SAMPLE.into()).await, StatusCode::ACCEPTED);
+        assert_eq!(queue.recv().await.unwrap(), serde_json::from_str(SAMPLE).unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_invalid_report_is_refused_with_422() {
+        let (url, client, mut queue) = serve().await;
+        for (field, value) in [
+            ("schema_version", json!(2)),
+            ("sdk", json!("rust")),
+            ("version", json!("0.3 beta")),
+            ("version", json!("")),
+            ("os", json!("macos")),
+            ("arch", json!("x86_64")),
+            ("operations", json!({"delete": [0, 0, 0, 0]})),
+            ("operations", json!({"retrieve": [0, 0, 0]})),
+            ("operations", json!({"retrieve": [-1, 0, 0, 0]})),
+            ("errors", json!({"NotFound": 1})),
+            ("errors", json!({"not_found": -1})),
+            ("unknown", json!(1)),
+        ] {
+            assert_eq!(
+                post(&client, &url, with(field, value.clone())).await,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{field} = {value}"
+            );
+        }
+        assert!(queue.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn an_oversized_body_is_refused() {
+        let (url, client, mut queue) = serve().await;
+        let body = with("version", json!("x".repeat(selfgraph_usage::MAX_REPORT_BYTES)));
+        assert_eq!(post(&client, &url, body).await, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(queue.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_row_has_one_column_per_field() {
+        let report: SelfGraphUsageReport = serde_json::from_str(SAMPLE).unwrap();
+        assert_eq!(
+            report.row().unwrap(),
+            json!({"schema_version": 1, "sdk": "python", "version": "0.3.0", "os": "linux", "arch": "x64",
+                "operations": {"retrieve": [3, 1, 0, 0]}, "errors": {"not_found": 1}})
+        );
+    }
+
+    #[test]
+    fn a_cluster_gets_the_replicated_engine_on_every_table() {
+        let clickhouse = ClickHouse {
+            client: Client::new(),
+            url: Url::parse("http://127.0.0.1:8123").unwrap(),
+            database: "default".into(),
+            cluster: Some("main".into()),
+        };
+        let selfgraph = clickhouse.create_table::<SelfGraphUsageReport>();
+        assert!(selfgraph.contains("CREATE TABLE IF NOT EXISTS selfgraph_usage_reports ON CLUSTER 'main'"));
+        assert!(selfgraph.contains("ENGINE = ReplicatedMergeTree\n"));
+        assert!(clickhouse
+            .create_table::<PgUsageReport>()
+            .contains("ENGINE = ReplicatedReplacingMergeTree(sent_at_unix_ms)"));
+    }
 }
