@@ -190,6 +190,66 @@ class AggregateGateTests(unittest.TestCase):
         self.write_fixture(mutate)
         self.assertTrue(any("unexpected blocked verdict" in error for error in self.aggregate()))
 
+    def allow_divergence(self, layer: str, records: list[dict]) -> None:
+        failing = [record for record in records if record["layer"] == layer]
+        entry = {
+            "corpus_revision": "revision",
+            "case_id": self.case_id,
+            "engine": "legacy",
+            "layer": layer,
+            "expected_signature": aggregate_script.signature(failing),
+            "reason": "known divergence",
+            "owner": "query-language",
+            "reference": "https://github.com/hydra-db/hydradb/issues/408",
+            "review_by": "2999-01-01",
+        }
+        self.policy.write_text(json.dumps({"schema_version": 1, "divergences": [entry]}), encoding="utf-8")
+
+    def block_after(self, failed_layer: str, blocked_layers: set[str]):
+        def mutate(engine, inventory, records):
+            if engine != "legacy":
+                return
+            for record in records:
+                if record["layer"] == failed_layer:
+                    record["verdict"] = "fail"
+                    record["evidence"] = {"mismatch": failed_layer}
+                elif record["layer"] in blocked_layers:
+                    record["verdict"] = "blocked"
+            self.allow_divergence(failed_layer, records)
+
+        return mutate
+
+    def test_blocked_after_known_semantics_failure_passes(self) -> None:
+        self.write_fixture(self.block_after("semantics", {"execution"}))
+        self.assertEqual(self.aggregate(), [])
+
+    def test_blocked_after_known_parser_failure_passes(self) -> None:
+        self.write_fixture(self.block_after("parser", {"semantics", "execution"}))
+        self.assertEqual(self.aggregate(), [])
+
+    def test_blocked_after_unknown_failure_still_fails(self) -> None:
+        self.write_fixture(self.block_after("semantics", {"execution"}))
+        self.policy.write_text(json.dumps({"schema_version": 1, "divergences": []}), encoding="utf-8")
+        errors = self.aggregate()
+        self.assertTrue(any("unexpected failure" in error for error in errors))
+        self.assertFalse(any("unexpected blocked verdict" in error for error in errors))
+
+    def test_blocked_after_passing_layers_fails(self) -> None:
+        def mutate(engine, inventory, records):
+            if engine == "legacy":
+                next(record for record in records if record["layer"] == "execution")["verdict"] = "blocked"
+
+        self.write_fixture(mutate)
+        errors = self.aggregate()
+        self.assertEqual(len(errors), 1)
+        self.assertIn("unexpected blocked verdict", errors[0])
+        self.assertIn("'execution'", errors[0])
+
+    def test_blocked_before_failure_fails(self) -> None:
+        self.write_fixture(self.block_after("execution", {"semantics"}))
+        errors = self.aggregate()
+        self.assertTrue(any("unexpected blocked verdict" in error and "'semantics'" in error for error in errors))
+
     def test_cleanup_failure_fails(self) -> None:
         self.write_fixture(
             lambda engine, inventory, records: records[0]["evidence"].update(cleanup_failure="close failed")
