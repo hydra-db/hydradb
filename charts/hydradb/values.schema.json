@@ -229,6 +229,7 @@
       "type": "object",
       "properties": {
         "rustLog": { "type": "string" },
+        "rustMinStack": { "$ref": "#/definitions/positiveUnsignedDecimal" },
         "maxOpenScopes": { "$ref": "#/definitions/positiveUnsignedDecimal" },
         "slatedbCacheBytes": { "$ref": "#/definitions/unsignedDecimal" },
         "dataCacheMaxOpenFiles": { "$ref": "#/definitions/positiveUnsignedDecimal" },

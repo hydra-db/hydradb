@@ -251,6 +251,7 @@ mod artifact_build;
 mod artifact_gc;
 mod cluster;
 mod index_store;
+mod local_store;
 mod placement;
 mod planner_statistics;
 pub(crate) mod remote_io;
@@ -283,8 +284,12 @@ pub(crate) use planner_statistics::{
     encode_write_back_property_statistics, exact_float_property_statistics, CarriedIndexValues, IndexOrderedFloats,
 };
 
+/// A store on a local directory. It supports conditional updates
+/// (`PutMode::Update`), which `LocalFileSystem` alone does not; see
+/// [`local_store`].
 pub fn local_object_store(path: impl AsRef<std::path::Path>) -> Result<Arc<dyn ObjectStore>> {
-    Ok(Arc::new(LocalFileSystem::new_with_prefix(path.as_ref())?) as Arc<dyn ObjectStore>)
+    let store = Arc::new(LocalFileSystem::new_with_prefix(path.as_ref())?) as Arc<dyn ObjectStore>;
+    Ok(Arc::new(local_store::LocalConditionalStore::new(store, path.as_ref())))
 }
 
 /// The configured object store. A remote one has its GETs and PUTs counted into
@@ -295,6 +300,12 @@ pub fn object_store_from_env(env_file: Option<String>) -> Result<Arc<dyn ObjectS
     // The loader has just read `CLOUD_PROVIDER`, from the process environment
     // or the env file it loaded into it, so the value is there to read again.
     let cloud_provider = std::env::var("CLOUD_PROVIDER").unwrap_or_default();
+    if cloud_provider.eq_ignore_ascii_case("local") {
+        // The loader built a plain `LocalFileSystem` on `LOCAL_PATH`, which it
+        // has just read, so the value is there to read again.
+        let root = std::env::var("LOCAL_PATH").unwrap_or_default();
+        return Ok(Arc::new(local_store::LocalConditionalStore::new(store, root)));
+    }
     Ok(remote_io::count_if_remote(&cloud_provider, store))
 }
 
