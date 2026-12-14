@@ -4457,9 +4457,7 @@ fn valid_wake_bearer(headers: &HeaderMap, expected: &str) -> bool {
     let Some((scheme, supplied)) = value.split_once(' ') else {
         return false;
     };
-    scheme.eq_ignore_ascii_case("bearer")
-        && !supplied.is_empty()
-        && hydradb::constant_time_secret_eq(supplied, expected)
+    scheme.eq_ignore_ascii_case("bearer") && !supplied.is_empty() && hydradb::constant_time_secret_eq(supplied, expected)
 }
 
 /// The `/metrics` body.
