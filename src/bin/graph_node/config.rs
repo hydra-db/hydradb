@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use hydradb::{
     BoltReadRouting, CypherEngineMode, GraphBackpressurePolicy, GraphCacheConfig, GraphCachePolicy, GraphDurabilityConfig, GraphId,
-    GraphIndexPolicy, GraphLimits, GraphMemoryConfig, GraphOpenOptions, GraphScope, GraphStorageMemoryConfig, MutationAtomicityPolicy,
-    NamespacePath, PlannerStatisticsConfig, SparseKernelBackend,
+    GraphIndexPolicy, GraphLimits, GraphMemoryConfig, GraphOpenOptions, GraphScope, GraphStorageMemoryConfig, HttpCorsOrigins,
+    MutationAtomicityPolicy, NamespacePath, PlannerStatisticsConfig, SparseKernelBackend,
 };
 use hydradb_placement::NodeAddresses;
 
@@ -85,6 +85,11 @@ pub struct RuntimeConfig {
     /// answers name `bolt_node_addresses` like the public one.
     pub bolt_internal_addr: Option<SocketAddr>,
     pub http_internal_addr: Option<SocketAddr>,
+    /// `GRAPH_HTTP_CORS_ORIGINS`: browser origins allowed to read HTTP query
+    /// API responses, comma-separated, or `*` for any. Unset sends no CORS
+    /// headers. Applies to the internal HTTP listener too, so a TLS proxy in
+    /// front of it passes the headers through.
+    pub http_cors_origins: HttpCorsOrigins,
     pub admin_addr: SocketAddr,
     pub bolt_node_addresses: BTreeMap<String, String>,
     pub read_routing: BoltReadRouting,
@@ -300,6 +305,7 @@ impl RuntimeConfig {
             http_addr: parse_socket(&values, "GRAPH_HTTP_ADDR", "0.0.0.0:8443")?,
             bolt_internal_addr: parse_optional_socket(&values, "GRAPH_BOLT_INTERNAL_ADDR")?,
             http_internal_addr: parse_optional_socket(&values, "GRAPH_HTTP_INTERNAL_ADDR")?,
+            http_cors_origins: parse_cors_origins(&values, "GRAPH_HTTP_CORS_ORIGINS")?,
             admin_addr: parse_socket(&values, "GRAPH_ADMIN_ADDR", "0.0.0.0:9090")?,
             bolt_node_addresses,
             read_routing: parse_read_routing(&values, "GRAPH_READ_ROUTING")?,
@@ -521,6 +527,11 @@ fn parse_optional_socket(values: &BTreeMap<String, String>, name: &str) -> Confi
                 .map_err(|err| Error::new(ErrorKind::InvalidInput, format!("invalid {name}: {err}")).into())
         })
         .transpose()
+}
+
+/// Unset or blank is [`HttpCorsOrigins::Disabled`].
+fn parse_cors_origins(values: &BTreeMap<String, String>, name: &str) -> ConfigResult<HttpCorsOrigins> {
+    HttpCorsOrigins::parse(&value(values, name, "")).or_else(|err| invalid(format!("invalid {name}: {err}")))
 }
 
 fn parse_duration(values: &BTreeMap<String, String>, name: &str, default_ms: u64) -> ConfigResult<Duration> {

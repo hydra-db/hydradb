@@ -107,4 +107,5 @@ directly, for example by checking Postgres interrupts. A cancelled query
 returns partial results with `cancelled`; a host callback may instead raise
 the host's cancellation error.
 
-Run `just test-pg-graph` and `just check-pg-graph` from the repository root.
+Run `just check-pg-graph` from the repository root. The test suites for this
+crate are not in the public tree.

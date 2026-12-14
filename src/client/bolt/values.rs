@@ -566,6 +566,20 @@ pub(super) fn graph_error_to_bolt(error: GraphError) -> BoltError {
     match error {
         GraphError::GraphScopeAccessDenied { .. } => BoltError::Forbidden(error.to_string()),
         GraphError::AdmissionRejected { .. } => BoltError::ResourceExhausted(error.to_string()),
+        GraphError::CorruptValue { key, reason } => {
+            tracing::error!(target: "hydradb", key = %key, reason = %reason, "Bolt data corruption detected");
+            BoltError::Query {
+                code: "Neo.DatabaseError.General.StorageEngineError".to_string(),
+                message: "internal data corruption detected".to_string(),
+            }
+        }
+        GraphError::SparseKernel { backend, reason } => {
+            tracing::error!(target: "hydradb", backend = backend, reason = %reason, "Bolt sparse kernel execution failed");
+            BoltError::Query {
+                code: "Neo.DatabaseError.Statement.ExecutionFailed".to_string(),
+                message: "sparse traversal kernel execution error".to_string(),
+            }
+        }
         GraphError::SnapshotAhead { .. } => BoltError::Query {
             code: "Neo.TransientError.Transaction.BookmarkTimeout".to_string(),
             message: error.to_string(),
@@ -702,6 +716,43 @@ pub(super) fn graph_error_to_bolt(error: GraphError) -> BoltError {
         _ => {
             tracing::warn!(target: "hydradb", error = %error, "Bolt suppressed internal graph error");
             BoltError::Backend("internal query execution error".to_string())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corruption_and_kernel_errors_are_sanitized_and_classified() {
+        let cases = [
+            (
+                GraphError::CorruptValue {
+                    key: "secret-storage-key".into(),
+                    reason: "secret decoder detail".into(),
+                },
+                "Neo.DatabaseError.General.StorageEngineError",
+                "internal data corruption detected",
+            ),
+            (
+                GraphError::SparseKernel {
+                    backend: "internal-backend",
+                    reason: "secret matrix dimensions".into(),
+                },
+                "Neo.DatabaseError.Statement.ExecutionFailed",
+                "sparse traversal kernel execution error",
+            ),
+        ];
+
+        for (error, expected_code, expected_message) in cases {
+            match graph_error_to_bolt(error) {
+                BoltError::Query { code, message } => {
+                    assert_eq!(code, expected_code);
+                    assert_eq!(message, expected_message);
+                }
+                other => panic!("expected query error, got {other:?}"),
+            }
         }
     }
 }

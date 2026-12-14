@@ -98,6 +98,7 @@ reported yet.
 ## Verify
 
 ```sh
-just test-usage-report
-just test-usage-report-node
+just clippy-usage-report
 ```
+
+The test suites for this crate are not in the public tree.
