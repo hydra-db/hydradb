@@ -26,6 +26,14 @@ packages = ["python/hydradb"]
 [tool.hatch.build.targets.wheel.hooks.maturin]
 features = ["pyo3/abi3-py310"]
 
+# Optional Nuitka compilation hook (disabled during normal builds)
+[tool.hatch.build.targets.wheel.hooks.nuitka]
+enable-by-default = false
+dependencies = [
+    "nuitka-hatch",
+    "nuitka",
+]
+
 [tool.maturin]
 manifest-path = "crates/hydradb-py/Cargo.toml"
 python-source = "python"
@@ -44,3 +52,4 @@ RUST_MIN_STACK = "33554432"
 [tool.hatch.envs.default.scripts]
 dev = "HATCH_MATURIN_PROFILE=dev pip install --no-build-isolation -e ."
 test = "pytest {args:tests}"
+build-nuitka = "HATCH_BUILD_HOOK_ENABLE_NUITKA=true hatch build -t wheel"

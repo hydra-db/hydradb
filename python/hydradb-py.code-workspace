@@ -1,0 +1,95 @@
+{
+  "settings": {
+    "rust-analyzer.cargo.extraEnv": {
+      "VIRTUAL_ENV": "${workspaceFolder:hydradb-python}\\.venv"
+    },
+    "terminal.integrated.defaultProfile.windows": "PowerShell",
+    "rust-analyzer.linkedProjects": [
+      "crates/hydradb-py/Cargo.toml"
+    ],
+    "python.defaultInterpreterPath": "${workspaceFolder:hydradb-python}\\.venv\\Scripts\\python.exe"
+  },
+  "launch": {
+    "version": "0.2.0",
+    "configurations": [
+      {
+        "preLaunchTask": "maturin: develop (debug)",
+        "type": "debugpy",
+        "request": "launch",
+        "program": "${file}",
+        "name": "Python: Run Current File (Builds PyO3 First)",
+        "console": "integratedTerminal"
+      },
+      {
+        "request": "attach",
+        "type": "lldb",
+        "name": "Rust (CodeLLDB): Attach to Python Process",
+        "program": "${workspaceFolder:hydradb-python}\\.venv\\Scripts\\python.exe"
+      }
+    ]
+  },
+  "extensions": {
+    "recommendations": [
+      "ms-python.python",
+      "ms-python.debugpy",
+      "rust-lang.rust-analyzer",
+      "vadimcn.vscode-lldb",
+      "tamasfe.even-better-toml"
+    ]
+  },
+  "tasks": {
+    "version": "2.0.0",
+    "tasks": [
+      {
+        "type": "shell",
+        "command": "${workspaceFolder:hydradb-python}\\.venv\\Scripts\\maturin.exe",
+        "group": {
+          "kind": "build",
+          "isDefault": true
+        },
+        "problemMatcher": [
+          "$rustc"
+        ],
+        "args": [
+          "develop",
+          "--manifest-path",
+          "${workspaceFolder:hydradb-py (Rust Crate)}\\Cargo.toml"
+        ],
+        "label": "maturin: develop (debug)"
+      },
+      {
+        "type": "shell",
+        "command": "${workspaceFolder:hydradb-python}\\.venv\\Scripts\\maturin.exe",
+        "group": "build",
+        "problemMatcher": [
+          "$rustc"
+        ],
+        "args": [
+          "develop",
+          "--release",
+          "--manifest-path",
+          "${workspaceFolder:hydradb-py (Rust Crate)}\\Cargo.toml"
+        ],
+        "label": "maturin: develop (release)"
+      }
+    ]
+  },
+  "folders": [
+    {
+      "name": "hydradb-python",
+      "path": "python"
+    },
+    {
+      "name": "python",
+      "path": "."
+    },
+    {
+      "name": "hydradb-py",
+      "path": "../crates/hydradb-py"
+    },
+    {
+      "name": "hydradb-py (Rust Crate)",
+      "path": "crates/hydradb-py"
+    }
+  ]
+}

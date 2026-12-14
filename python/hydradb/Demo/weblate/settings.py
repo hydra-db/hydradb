@@ -1,0 +1,3 @@
+##### example weblate_hydradb settings.py insted of mysql etc..... 
+WEBLATE_MACHINERY += ("your_app.weblate_hydradb.HydraDBMachinery",)
+HYDRADB_L10N_PATH = "/var/lib/weblate/hydradb"
