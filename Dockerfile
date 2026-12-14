@@ -146,8 +146,12 @@ ENTRYPOINT ["/usr/local/bin/query-telemetry-receiver"]
 
 FROM ubuntu:24.04 AS runtime-base
 
+# OpenCypher async futures overflow the default 2 MiB thread stack, and the
+# node can abort on a normal query. Same value as the justfile and CI.
+# https://github.com/hydra-db/hydradb/issues/177
 ENV DEBIAN_FRONTEND=noninteractive \
-    RUST_LOG=info
+    RUST_LOG=info \
+    RUST_MIN_STACK=33554432
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates libcypher-parser-dev libgraphblas-dev && \

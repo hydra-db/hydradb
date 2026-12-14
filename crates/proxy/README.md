@@ -36,7 +36,6 @@ none of this needs native graph libraries
   replica tests that spawn real proxy processes in front of fake nodes. the
   replica set comes from a file the tests rewrite, which is what EndpointSlice
   events do in k8s
-- `just test-proxy-image`: the k8s source and the image feature set
 - `just proxy-e2e`: three real graph-nodes in docker with RustFS, two proxies
   on the host, driven by the official neo4j driver under both read policies.
   needs colima and a python 3.10+ (`PYTHON=...`)

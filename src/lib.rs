@@ -30,7 +30,7 @@ pub use client::bolt::{
     ObjectStoreBoltRoutingTableProvider,
 };
 #[cfg(feature = "http-api")]
-pub use client::http::{ClientHttpServer, HttpQueryServerConfig, HttpQueryServerHandle};
+pub use client::http::{ClientHttpServer, HttpCorsOrigins, HttpQueryServerConfig, HttpQueryServerHandle, InvalidCorsOrigins};
 #[cfg(feature = "client-api")]
 pub use client::service::{
     ClientBookmark, ClientDatabaseResolver, ClientQueryCredentials, ClientQueryMetricsSnapshot, ClientQueryPage, ClientQueryRequest,
@@ -153,11 +153,6 @@ pub use query::coordination::{
     QueryTransportTlsClientConfigProvider, QueryTransportTlsServerConfigProvider, ReloadableQueryTransportTlsClientConfigProvider,
     ReloadableQueryTransportTlsServerConfigProvider, StaticQueryTransportTlsClientConfigProvider,
     StaticQueryTransportTlsServerConfigProvider,
-};
-#[cfg(feature = "opencypher")]
-pub use query::corpus::{
-    parse_opencypher_tck_corpus, parse_opencypher_tck_corpus_dir, CypherTckCase, CypherTckCompatibilityReport, CypherTckCorpus,
-    CypherTckOutcome,
 };
 #[cfg(feature = "experimental-cypher-engine")]
 pub use query::experimental_cypher::validate_experimental_cypher_preparation;

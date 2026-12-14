@@ -82,7 +82,11 @@ visible WAL tail is applied to the indexed base. See
 The published image needs no Rust toolchain or native libraries. Each release
 pushes `ghcr.io/hydra-db/hydradb` for `linux/amd64` and `linux/arm64`, tagged
 `latest`, the version (`0.5.0`, `0.5`, `0`), and `sha-<commit>`. Its entrypoint
-is `graph-node`. A single plaintext development node on a local directory:
+is `graph-node`. Use `0.5.0` or later: a `0.4.x` node can abort with
+`has overflowed its stack` on a normal write unless you pass
+`-e RUST_MIN_STACK=33554432`
+([issue 177](https://github.com/hydra-db/hydradb/issues/177)). A single
+plaintext development node on a local directory:
 
 ```bash
 mkdir -p .hydradb/store

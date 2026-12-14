@@ -1395,6 +1395,22 @@ fn matrix_entries(matrix: &Matrix, with_values: bool) -> Result<Vec<MatrixEntry>
                 message: "matrix dimensions overflow".into(),
             })?;
             let bitmap = matrix.vectors.get("b").unwrap();
+            // Checked before the loop, which visits every cell: the dimensions
+            // are only a header's claim, and can ask for 2^60 of them.
+            if matrix.format == 8 && cells != matrix.values {
+                return invalid(
+                    "graphblas-matrix",
+                    0,
+                    format!("full matrix has {cells} cells, declares {} values", matrix.values),
+                );
+            }
+            if matrix.format == 4 && (bitmap.bytes.len() as u64) < cells {
+                return invalid(
+                    "graphblas-matrix",
+                    0,
+                    format!("bitmap has {} bytes for {cells} cells", bitmap.bytes.len()),
+                );
+            }
             for dense in 0..usize_from(cells, "matrix cells", 0)? {
                 let present = matrix.format == 8 || bitmap.bytes.get(dense).copied().unwrap_or(0) != 0;
                 if present {
@@ -1873,4 +1889,58 @@ fn invalid<T>(layer: &'static str, offset: usize, message: impl Into<String>) ->
 }
 fn truncated<T>(layer: &'static str, offset: usize, need: usize, have: usize) -> Result<T> {
     Err(DecodeError::Truncated { layer, offset, need, have })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dense_matrix(format: i32, rows: u64, cols: u64, values: u64, bitmap: &[u8]) -> Matrix {
+        let vectors = ["x", "h", "p", "i", "b"]
+            .into_iter()
+            .map(|name| {
+                let bytes = if name == "b" { bitmap.to_vec() } else { Vec::new() };
+                let vector = Vector {
+                    entries: bytes.len() as u64,
+                    bytes,
+                    kind: "GrB_INT8".into(),
+                };
+                (name, vector)
+            })
+            .collect();
+        Matrix {
+            rows,
+            cols,
+            values,
+            format,
+            orientation: 0,
+            iso: false,
+            vectors,
+        }
+    }
+
+    fn cells(matrix: &Matrix) -> Vec<(u64, u64)> {
+        let entries = matrix_entries(matrix, false).unwrap();
+        entries.iter().map(|entry| (entry.row, entry.col)).collect()
+    }
+
+    fn rejection(matrix: &Matrix) -> String {
+        matrix_entries(matrix, false).err().expect("the matrix is rejected").to_string()
+    }
+
+    #[test]
+    fn full_matrix_dimensions_must_agree_with_nvals() {
+        let error = rejection(&dense_matrix(8, 1 << 32, 1 << 16, 1, &[]));
+        assert!(error.contains("full matrix"), "{error}");
+        assert_eq!(cells(&dense_matrix(8, 2, 2, 4, &[])), [(0, 0), (0, 1), (1, 0), (1, 1)]);
+    }
+
+    #[test]
+    fn bitmap_must_cover_the_matrix_dimensions() {
+        let error = rejection(&dense_matrix(4, 1 << 30, 1 << 30, 1, &[]));
+        assert!(error.contains("bitmap"), "{error}");
+        let error = rejection(&dense_matrix(4, 2, 2, 1, &[1, 0, 0]));
+        assert!(error.contains("bitmap"), "{error}");
+        assert_eq!(cells(&dense_matrix(4, 2, 2, 2, &[0, 1, 1, 0])), [(0, 1), (1, 0)]);
+    }
 }
