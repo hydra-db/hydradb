@@ -1,0 +1,46 @@
+[build-system]
+requires = ["hatchling", "hatch-vcs", "hatch-maturin-build"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hydradb"
+dynamic = ["version"]
+requires-python = ">=3.10"
+dependencies = []
+
+# 1. Dynamic versioning from Git tags via hatch-vcs
+[tool.hatch.version]
+source = "vcs"
+
+[tool.hatch.version.raw-options]
+local_scheme = "no-local-version" # Strips '+g<hash>' for clean PyPI/wheel tags
+
+# Optional: Write the resolved Git version into a Python file at build time
+[tool.hatch.build.hooks.vcs]
+version-file = "python/hydradb/_version.py"
+
+# 2. Wheel packaging & Rust compilation via hatch-maturin-build
+[tool.hatch.build.targets.wheel]
+packages = ["python/hydradb"]
+
+[tool.hatch.build.targets.wheel.hooks.maturin]
+features = ["pyo3/abi3-py310"]
+
+[tool.maturin]
+manifest-path = "crates/hydradb-py/Cargo.toml"
+python-source = "python"
+module-name = "hydradb._hydradb"
+
+# 3. Hatch environment & scripts
+[tool.hatch.envs.default]
+dependencies = [
+    "pytest",
+    "maturin",
+]
+
+[tool.hatch.envs.default.env-vars]
+RUST_MIN_STACK = "33554432"
+
+[tool.hatch.envs.default.scripts]
+dev = "HATCH_MATURIN_PROFILE=dev pip install --no-build-isolation -e ."
+test = "pytest {args:tests}"
