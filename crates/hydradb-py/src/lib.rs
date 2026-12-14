@@ -7,12 +7,15 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString};
 use tokio::runtime::{Builder, Runtime};
 
+// Verified from `src/client/service.rs`
 use hydradb::client::service::{
     ClientBookmark, ClientQueryCredentials, ClientQueryRequest, ClientQueryService,
     ClientQueryServiceConfig, ClientQueryTarget, ClientReadConsistency,
 };
+use hydradb::query::coordination::QueryCellClient;
 use hydradb::{
-    GraphId, GraphScope, NamespacePath, QueryParameterValue, QueryValue, VertexPropertyValue,
+    CypherEngineMode, GraphId, GraphScope, MutationAtomicityPolicy, NamespacePath,
+    QueryParameterValue, QueryValue, VertexPropertyValue,
 };
 
 const MAX_PARAM_DEPTH: usize = 64;
@@ -58,7 +61,6 @@ fn py_to_query_param(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<QueryPara
     }
 }
 
-/// Convert HydraDB's `QueryValue` (from `src/client/http.rs`) into native Python objects.
 fn query_value_to_py(py: Python<'_>, val: QueryValue) -> PyResult<PyObject> {
     match val {
         QueryValue::Null => Ok(py.None()),
@@ -138,14 +140,74 @@ fn query_value_to_py(py: Python<'_>, val: QueryValue) -> PyResult<PyObject> {
 #[pyclass]
 pub struct HydraClient {
     runtime: Arc<Runtime>,
-    service: Arc<ClientQueryService>,
+    service: ClientQueryService,
     default_target: ClientQueryTarget,
     credentials: ClientQueryCredentials,
 }
 
+impl HydraClient {
+    /// Construct a `HydraClient` from any `Arc<dyn QueryCellClient>` implementation.
+    pub fn from_cell_client(
+        cell_client: Arc<dyn QueryCellClient>,
+        namespace: &str,
+        graph_id: &str,
+        cell_id: &str,
+        bearer_token: Option<String>,
+        cypher_engine: Option<CypherEngineMode>,
+    ) -> PyResult<Self> {
+        let runtime = Builder::new_multi_thread()
+            .thread_stack_size(32 * 1024 * 1024)
+            .enable_all()
+            .build()
+            .map_err(|e| PyRuntimeError::new_err(format!("Tokio runtime error: {e}")))?;
+
+        let ns = NamespacePath::parse(namespace)
+            .map_err(|e| PyValueError::new_err(format!("Invalid namespace: {e}")))?;
+        let gid = GraphId::new(graph_id)
+            .map_err(|e| PyValueError::new_err(format!("Invalid graph_id: {e}")))?;
+        let default_target = ClientQueryTarget::new(GraphScope::new(ns, gid), cell_id)
+            .map_err(|e| PyValueError::new_err(format!("Invalid target: {e}")))?;
+
+        let mut config = ClientQueryServiceConfig::default()
+            .with_mutation_atomicity_policy(MutationAtomicityPolicy::Statement);
+        if let Some(engine) = cypher_engine {
+            config = config.with_cypher_engine(engine);
+        }
+        let credentials = match bearer_token {
+            Some(token) => {
+                config = config.with_required_bearer_token(token.clone());
+                ClientQueryCredentials::Bearer(token)
+            }
+            None => ClientQueryCredentials::None,
+        };
+
+        let service = ClientQueryService::new(cell_client, config)
+            .map_err(|e| PyRuntimeError::new_err(format!("Service init error: {e}")))?;
+
+        Ok(Self {
+            runtime: Arc::new(runtime),
+            service,
+            default_target,
+            credentials,
+        })
+    }
+}
+
 #[pymethods]
 impl HydraClient {
-    /// Execute an OpenCypher query and return a dict: `{"columns": [...], "rows": [...], "bookmark": ..., "read_epoch": ...}`.
+    /// Snapshot key execution counters from `ClientQueryService::metrics()`.
+    fn metrics(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let snap = self.service.metrics();
+        let out = PyDict::new(py);
+        out.set_item("queries_started", snap.queries_started)?;
+        out.set_item("queries_completed", snap.queries_completed)?;
+        out.set_item("queries_failed", snap.queries_failed)?;
+        out.set_item("rows_returned", snap.rows_returned)?;
+        out.set_item("execution_duration_us", snap.execution_duration_us)?;
+        Ok(out.into_any().unbind())
+    }
+
+    /// Execute an OpenCypher query and return `{"columns", "rows", "read_epoch", "bookmark"}`.
     #[pyo3(signature = (
         cypher,
         params = None,
@@ -199,41 +261,41 @@ impl HydraClient {
             req = req.with_mutation_idempotency_key(key);
         }
         if let Some(cid) = correlation_id {
-            req = req.with_correlation_id(cid);
-        }
-        if let Some(step) = caller_step {
-            req = req.with_caller_step(step);
-        }
-
-        let rt = Arc::clone(&self.runtime);
-        let svc = Arc::clone(&self.service);
-        let creds = self.credentials.clone();
-
-        let outcome = py
-            .allow_threads(move || {
-                rt.block_on(async move {
-                    let session = svc.authenticate(&creds)?;
-                    svc.execute(&session, req).await
-                })
-            })
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-
-        let out = PyDict::new(py);
-        let columns: Vec<String> = outcome.result.columns.into_iter().map(|c| c.name).collect();
-        out.set_item("columns", columns)?;
-
-        let py_rows = PyList::empty(py);
-        for row in outcome.result.rows {
-            let py_row = PyList::empty(py);
-            for cell in row.values {
-                py_row.append(query_value_to_py(py, cell)?)?;
-            }
-            py_rows.append(py_row)?;
-        }
-        out.set_item("rows", py_rows)?;
-        out.set_item("read_epoch", outcome.read_epoch)?;
-        out.set_item("bookmark", outcome.bookmark.map(|b| b.encode()))?;
-
-        Ok(out.into_any().unbind())
-    }
+req = req.with_correlation_id(cid);
+}
+if let Some(step) = caller_step {
+req = req.with_caller_step(step);
+}
+let rt = Arc::clone(&self.runtime);
+let svc = self.service.clone(); // ClientQueryService implements Clone cheaply via Arc
+let creds = self.credentials.clone();
+let outcome = py
+.allow_threads(move || {
+rt.block_on(async move {
+let session = svc.authenticate(&creds)?;
+svc.execute(&session, req).await
+})
+})
+.map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+let out = PyDict::new(py);
+let columns: Vec = outcome.result.columns.into_iter().map(|c| c.name).collect();
+out.set_item("columns", columns)?;
+let py_rows = PyList::empty(py);
+for row in outcome.result.rows {
+let py_row = PyList::empty(py);
+for cell in row.values {
+py_row.append(query_value_to_py(py, cell)?)?;
+}
+py_rows.append(py_row)?;
+}
+out.set_item("rows", py_rows)?;
+out.set_item("read_epoch", outcome.read_epoch)?;
+out.set_item("bookmark", outcome.bookmark.map(|b| b.encode()))?;
+Ok(out.into_any().unbind())
+}
+}
+#[pymodule]
+fn hydradb(m: &Bound<', PyModule>) -> PyResult<()> {
+m.add_class::()?;
+Ok(())
 }
