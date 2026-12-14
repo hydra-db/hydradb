@@ -42,13 +42,11 @@ use crate::constant_time_secret_eq;
 use crate::QueryCancellationToken;
 use crate::QueryFailureReason;
 use crate::{
-    constant_time_secret_eq, AtomicDurationHistogram, DurationHistogramSnapshot, GraphId,
-    GraphScope, NamespacePath,
-};
-use crate::{
     validate_component, GraphError, ObjectStoreNodeDirectory, QueryColumn, QueryContext, QueryCursorToken, QueryResultPage, QueryResultSet,
     QueryRow, QueryValue, Result, RoutedGraphCluster,
 };
+#[cfg(feature = "query-transport")]
+use crate::{AtomicDurationHistogram, DurationHistogramSnapshot, GraphId, GraphScope, NamespacePath};
 
 #[cfg(feature = "query-transport")]
 // Guarded writes use distinct batch-operation variants. An older peer can
