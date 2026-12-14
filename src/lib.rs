@@ -154,11 +154,6 @@ pub use query::coordination::{
     ReloadableQueryTransportTlsServerConfigProvider, StaticQueryTransportTlsClientConfigProvider,
     StaticQueryTransportTlsServerConfigProvider,
 };
-#[cfg(feature = "opencypher")]
-pub use query::corpus::{
-    parse_opencypher_tck_corpus, parse_opencypher_tck_corpus_dir, CypherTckCase, CypherTckCompatibilityReport, CypherTckCorpus,
-    CypherTckOutcome,
-};
 #[cfg(feature = "experimental-cypher-engine")]
 pub use query::experimental_cypher::validate_experimental_cypher_preparation;
 #[cfg(feature = "opencypher")]
