@@ -2,13 +2,14 @@
 name = "hydradb-py"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.99"
+publish = false
 
 [lib]
-name = "hydradb_ext"
+name = "_hydradb"
 crate-type = ["cdylib"]
 
 [dependencies]
-hydradb = { path = "../.." }
+hydradb = { path = "../..", features = ["client-api", "datafusion-cypher-engine"] }
 pyo3 = { version = "0.23", features = ["extension-module", "abi3-py310"] }
-pyo3-async-runtimes = { version = "0.23", features = ["tokio-runtime"] }
-tokio = { version = "1", features = ["full"] }
+tokio = { workspace = true }

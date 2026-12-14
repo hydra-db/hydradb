@@ -1,0 +1,19 @@
+from hydradb._hydradb import (
+    HydraClient,
+    MetricsSnapshot,
+    QueryPageResult,
+    QueryResult,
+)
+
+try:
+    from hydradb._version import __version__
+except ImportError:
+    __version__ = "0.0.0+unknown"
+
+__all__ = [
+    "HydraClient",
+    "MetricsSnapshot",
+    "QueryPageResult",
+    "QueryResult",
+    "__version__",
+]
