@@ -26,6 +26,9 @@ jobs:
     with:
       tools-ref: 50607253a5c6a299d88ce8656d4bc852b5dd0f41
       gate-start: "2026-10-08T11:57:53Z"
+      # CONTRIBUTING.md promises a flat 3; the shared defaults are 2 before a first merge and 10 after.
+      max-open-prs-new: 3
+      max-open-prs: 3
     permissions:
       contents: read
       issues: write
@@ -43,7 +46,9 @@ jobs:
       contents: read
       issues: write
       pull-requests: write
-    secrets: inherit
+    secrets:
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      SLACK_OSS_WEBHOOK_URL: ${{ secrets.SLACK_OSS_WEBHOOK_URL }}
 
   issue-welcome:
     if: github.event_name == 'issues'
@@ -65,7 +70,9 @@ jobs:
       contents: read
       issues: write
       pull-requests: write
-    secrets: inherit
+    secrets:
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      SLACK_OSS_WEBHOOK_URL: ${{ secrets.SLACK_OSS_WEBHOOK_URL }}
 
   approve-issue:
     if: github.event_name == 'issue_comment' && !github.event.issue.pull_request && startsWith(github.event.comment.body, '/approved')

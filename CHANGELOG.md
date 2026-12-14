@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Public justfile lists only public tests.** Recipes for test suites that
+  are not in this tree moved to `tests.just`, which the public repo does not
+  ship. `just ci` no longer runs empty test targets.
+  ([issue 406](https://github.com/hydra-db/hydradb/issues/406))
+- **Thread stack default.** The image and the Helm chart now set
+  `RUST_MIN_STACK=33554432` (chart value `runtime.rustMinStack`). Without it,
+  a `0.4.x` node can abort with `has overflowed its stack` on a normal write.
+  ([issue 177](https://github.com/hydra-db/hydradb/issues/177))
 - **Local store writes after a restart.** With `CLOUD_PROVIDER=local`, a node
   that was killed while it held the writer lease, or that took longer to stop
   than `docker stop` allows, could not write again: every write failed with
