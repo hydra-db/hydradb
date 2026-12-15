@@ -159,6 +159,27 @@ class AggregateGateTests(unittest.TestCase):
         self.write_fixture()
         self.assertEqual(self.aggregate(), [])
 
+    def test_policy_files_must_contain_their_arrays(self) -> None:
+        self.write_fixture()
+        self.policy.write_text(json.dumps({"schema_version": 1}), encoding="utf-8")
+        self.capabilities.write_text(json.dumps({"schema_version": 1}), encoding="utf-8")
+        errors = self.aggregate()
+        self.assertIn("divergence policy must contain a divergences array", errors)
+        self.assertIn("capability policy must contain an unsupported array", errors)
+
+    def test_capability_name_must_match_schema_pattern(self) -> None:
+        recorded = 'Unsupported("parameter $expr uses a composite value unsupported by the production shard context")'
+        self.unsupported_fixture(recorded, recorded)
+        policy = json.loads(self.capabilities.read_text(encoding="utf-8"))
+        policy["unsupported"][0]["capability"] = "composite parameters"
+        self.capabilities.write_text(json.dumps(policy), encoding="utf-8")
+        self.assertTrue(any("invalid capability name" in error for error in self.aggregate()))
+
+    def test_non_canonical_step_index_is_rejected(self) -> None:
+        self.inventory["execution_ids"].append(self.case_id + "#00")
+        self.write_fixture()
+        self.assertTrue(any("invalid execution identity" in error for error in self.aggregate()))
+
     def test_datafusion_report_and_repository_revision_are_required(self) -> None:
         self.write_fixture()
         report = self.shards / "datafusion" / "report.json"
@@ -364,7 +385,7 @@ class AggregateGateTests(unittest.TestCase):
                 "unsupported": [{
                     "corpus_revision": self.revision,
                     "case_id": self.case_id,
-                    "capability": "composite parameters",
+                    "capability": "composite_parameters",
                     "observed_reason": observed_reason,
                     "reason": "fixture",
                     "owner": "fixture",

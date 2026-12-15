@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from collections import defaultdict
@@ -155,9 +156,9 @@ def aggregate(
             for execution_id in inventory_execution_ids if isinstance(inventory_execution_ids, list) else []:
                 try:
                     case_id, step = execution_id.rsplit("#", 1)
-                    step_index = int(step)
-                    if step_index < 0:
+                    if not step.isascii() or not step.isdigit() or (len(step) > 1 and step[0] == "0"):
                         raise ValueError
+                    step_index = int(step)
                 except (AttributeError, ValueError):
                     errors.append(f"{inventory.get('engine')} invalid execution identity {execution_id!r}")
                     continue
@@ -265,7 +266,11 @@ def aggregate(
         errors.append("unsupported divergence policy schema")
     entries: dict[tuple, dict] = {}
     today = dt.date.today().isoformat()
-    for entry in policy.get("divergences", []):
+    divergences = policy.get("divergences")
+    if not isinstance(divergences, list):
+        errors.append("divergence policy must contain a divergences array")
+        divergences = []
+    for entry in divergences:
         key = (entry.get("case_id"), entry.get("engine"), entry.get("layer"))
         required = [
             "corpus_revision",
@@ -348,7 +353,11 @@ def aggregate(
     if capabilities.get("schema_version") != 1:
         errors.append("unsupported capability policy schema")
     unsupported_expected: dict[tuple[str, str], str] = {}
-    for entry in capabilities.get("unsupported", []):
+    unsupported = capabilities.get("unsupported")
+    if not isinstance(unsupported, list):
+        errors.append("capability policy must contain an unsupported array")
+        unsupported = []
+    for entry in unsupported:
         required = [
             "corpus_revision",
             "case_id",
@@ -364,6 +373,8 @@ def aggregate(
             errors.append(f"incomplete capability entry {base}")
         if any("*" in str(entry.get(field, "")) for field in required):
             errors.append(f"wildcard capability entry {base}")
+        if not isinstance(entry.get("capability"), str) or not re.fullmatch(r"[a-z][a-z0-9_]+", entry["capability"]):
+            errors.append(f"invalid capability name {base}")
         if entry.get("corpus_revision") != (inventories[0].get("corpus_revision") if inventories else None):
             errors.append(f"wrong capability corpus revision {base}")
         if entry.get("case_id") not in known_cases:
