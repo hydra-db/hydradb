@@ -218,6 +218,12 @@ UNWIND $rows AS row MATCH ()-[r:RELATES {chunk_id: row.chunk_id}]->() DELETE r
 UNWIND $vertices AS row MATCH (n {id: row.vertex}) DETACH DELETE n
 ```
 
+The `UNWIND … MATCH … CREATE` example above requires an explicit relationship
+`id`, but that id does not make the write an upsert key: running the same batch
+again creates another relationship with the same id. Treat this form as
+non-idempotent and do not retry it after an uncertain result. Use the
+relationship `MERGE` form when retries must not add another relationship.
+
 A vertex upsert has to be `MERGE` by id followed by `SET`. Folding the other
 properties into the `MERGE` pattern, as in
 `MERGE (n:Source {id: row.vertex, source_id: row.source_id})`, is rejected:

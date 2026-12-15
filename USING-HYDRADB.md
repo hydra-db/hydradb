@@ -239,20 +239,27 @@ Choose a write form deliberately:
 |---|---|---|
 | `CREATE (a {..})-[:R]->(b {..})` | **duplicates the edge every time** | One-shot writes you know run once |
 | `MERGE (a {..})-[:R]->(b {..})` | idempotent — 3 runs, 1 edge | Anything that might re-run |
-| `UNWIND $rows AS row CREATE ...` | idempotent — 3 runs, 1 edge | Bulk seeding |
+| `UNWIND $rows AS row CREATE ...` (no relationship `id`) | idempotent by `(src, dst, type)` — 3 runs, 1 edge | Bulk seeding without parallel edges |
 
-Verified: 3× `MERGE` → 1 edge. 3× `UNWIND … CREATE` → 1 edge. 3× plain
+Verified: 3× `MERGE` → 1 edge. 3× simple `UNWIND … CREATE` → 1 edge. 3× plain
 `CREATE` → 3 edges.
 
 Yes, that means `CREATE` behaves differently inside `UNWIND` than alone — the
 batch path is a distinct upsert-style write, not a loop over single `CREATE`s.
 Both rows of the table above are correct; rely on the table, not on intuition
 carried over from either form. In particular, "relationships do not deduplicate"
-applies to **single-statement `CREATE` only**; the batch form deduplicates on
-(src, dst, type) and is safe to re-run.
+applies to **single-statement `CREATE` only**; the simple batch form without an
+explicit relationship `id` deduplicates on (src, dst, type) and is safe to
+re-run. This guarantee does not cover `UNWIND … MATCH … CREATE` when the
+relationship pattern supplies an `id`: that form creates an identified
+relationship on each execution, even when the input id is repeated. Use it only
+when each execution is meant to create another relationship; use `MERGE` for
+retryable writes.
 
-**Prefer `MERGE` or the `UNWIND` batch form for any script that might run
-twice.** If you must use plain `CREATE`, make your seed script delete first.
+**Prefer `MERGE` or the simple `UNWIND … CREATE` form without relationship ids
+for any script that might run twice.** `UNWIND … MATCH … CREATE` with an
+explicit relationship id is not retry-safe. If you must use plain `CREATE`,
+make your seed script delete first.
 
 The practical defence is to **verify your id range is empty before seeding**, or
 have the script clear the ids it owns. A single stale edge left by an earlier
@@ -601,7 +608,9 @@ MATCH (n:Person {id: 2}) SET n.nickname = 'bobby'
 Batch input is always a **parameter** whose elements are maps, read via field
 access on the loop variable. The **edge batch** uses `CREATE` (a `MERGE` edge
 pattern under `UNWIND` is rejected); the **node batch** below uses `MERGE`. The
-edge batch is idempotent — re-running does not duplicate edges.
+simple edge batch shown here is idempotent — re-running does not duplicate
+edges. This guarantee applies to the no-id `UNWIND … CREATE` form only, not to
+`UNWIND … MATCH … CREATE` with an explicit relationship `id`.
 
 ```json
 {
@@ -612,7 +621,7 @@ edge batch is idempotent — re-running does not duplicate edges.
 ```
 
 Use this for bulk ingestion rather than one request per edge. Within and across
-batches it deduplicates on **(src, dst, relationship type)** — the same pair
+batches, this no-id form deduplicates on **(src, dst, relationship type)** — the same pair
 twice in one batch still creates one edge, but the same pair with two different
 types correctly creates one edge of each. Loading several relationship types
 between the same nodes is safe.
@@ -1017,8 +1026,9 @@ locally or against S3; the harness drives a `graph-node` built from this tree.
 ## Checklist before you ship
 
 - `id` is an upsert key; nodes with the same `id` are the same node
-- Use `MERGE` or `UNWIND … CREATE` for anything re-runnable; plain `CREATE`
-  duplicates relationships
+- Use `MERGE` or the no-id `UNWIND … CREATE` edge batch for anything
+  re-runnable; plain `CREATE` duplicates relationships, as does
+  `UNWIND … MATCH … CREATE` with an explicit relationship id
 - Read cells with `.get("value")` — a null cell has no `value` key
 - Treat `"rows": []` on a mutation as success
 - Every relationship pattern is directed and has exactly one type
