@@ -9002,7 +9002,11 @@ fn graph_kernel_row_query_request(query: &ParsedRowQuery) -> Option<GraphKernelR
     };
     let src = edge.src.id?;
     let hop_range = edge.hop_range?;
-    if edge.direction == EdgeDirection::Bidirectional
+    // The kernel returns every vertex it reaches. `(a)-[*]->(a)` keeps only the
+    // source, which the row engine checks when it binds both ends.
+    let repeats_source = edge.src.binding.is_some() && edge.src.binding == edge.dst.binding;
+    if repeats_source
+        || edge.direction == EdgeDirection::Bidirectional
         || edge.binding.is_some()
         || !edge.properties.is_empty()
         || !graph_kernel_node_pattern(&edge.src)
