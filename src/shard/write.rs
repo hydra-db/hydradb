@@ -6618,10 +6618,11 @@ impl GraphShard {
         self.validate_write_fence_txn(&txn, &mutation.cell_id, operation)
             .instrument(tracing::info_span!("write.fence_validate", hydradb.cell_id = %mutation.cell_id))
             .await?;
+        let fingerprint = relationship_create_fingerprint(mutation, metadata_updates, edge_metadata);
         let idem_key = keys::idempotency(&mutation.cell_id, "create", &mutation.idempotency_key);
 
         if let Some(value) = read_txn_remote(&txn, &idem_key).await? {
-            return decode_commit_idempotency(&idem_key, mutation, &value);
+            return decode_commit_idempotency(&idem_key, mutation, fingerprint, &value);
         }
 
         let current_epoch = txn.seqnum();
@@ -6670,7 +6671,7 @@ impl GraphShard {
                     epoch: existing_epoch,
                     already_existed: true,
                 };
-                txn.put(idem_key.as_bytes(), encode_commit_idempotency(mutation, &result))?;
+                txn.put(idem_key.as_bytes(), encode_commit_idempotency(mutation, fingerprint, &result))?;
                 commit_txn_traced(txn, self.await_durable_writes, &mutation.cell_id, &mutation.edge_type, result.epoch).await?;
                 return Ok(result);
             }
@@ -6711,7 +6712,7 @@ impl GraphShard {
             )?;
         }
         if existing_edge_epoch.is_some() {
-            txn.put(idem_key.as_bytes(), encode_commit_idempotency(mutation, &result))?;
+            txn.put(idem_key.as_bytes(), encode_commit_idempotency(mutation, fingerprint, &result))?;
             commit_txn_traced(txn, self.await_durable_writes, &mutation.cell_id, &mutation.edge_type, epoch).await?;
             return Ok(result);
         }
@@ -6757,7 +6758,7 @@ impl GraphShard {
         if let Some((in_degree_key, in_degree)) = in_degree {
             txn.put(in_degree_key.as_bytes(), encode_u64(in_degree))?;
         }
-        txn.put(idem_key.as_bytes(), encode_commit_idempotency(mutation, &result))?;
+        txn.put(idem_key.as_bytes(), encode_commit_idempotency(mutation, fingerprint, &result))?;
 
         commit_txn_traced(txn, self.await_durable_writes, &mutation.cell_id, &mutation.edge_type, epoch).await?;
         Ok(result)
@@ -7736,9 +7737,10 @@ impl GraphShard {
         let mut inserted_endpoints = BTreeSet::<VertexId>::new();
 
         for mutation in mutations {
+            let fingerprint = relationship_create_fingerprint(mutation, &[], &EdgeMetadata::default());
             let idem_key = keys::idempotency(cell_id, "create", &mutation.idempotency_key);
             if let Some(value) = read_txn_remote(&txn, &idem_key).await? {
-                let result = decode_commit_idempotency(&idem_key, mutation, &value)?;
+                let result = decode_commit_idempotency(&idem_key, mutation, fingerprint, &value)?;
                 if result.already_existed {
                     already_existed = already_existed.saturating_add(1);
                 } else {
@@ -7778,7 +7780,7 @@ impl GraphShard {
                     epoch,
                     already_existed: true,
                 };
-                txn.put(idem_key.as_bytes(), encode_commit_idempotency(mutation, &result))?;
+                txn.put(idem_key.as_bytes(), encode_commit_idempotency(mutation, fingerprint, &result))?;
                 already_existed = already_existed.saturating_add(1);
                 results.push(result);
                 continue;
@@ -7792,7 +7794,7 @@ impl GraphShard {
                     already_existed: true,
                 };
                 known_edges.insert(identity, current_epoch);
-                txn.put(idem_key.as_bytes(), encode_commit_idempotency(mutation, &result))?;
+                txn.put(idem_key.as_bytes(), encode_commit_idempotency(mutation, fingerprint, &result))?;
                 already_existed = already_existed.saturating_add(1);
                 results.push(result);
                 continue;
@@ -7814,7 +7816,7 @@ impl GraphShard {
                     already_existed: true,
                 };
                 known_edges.insert(identity, epoch);
-                txn.put(idem_key.as_bytes(), encode_commit_idempotency(mutation, &result))?;
+                txn.put(idem_key.as_bytes(), encode_commit_idempotency(mutation, fingerprint, &result))?;
                 already_existed = already_existed.saturating_add(1);
                 results.push(result);
                 continue;
@@ -7850,7 +7852,7 @@ impl GraphShard {
                     &edge_value,
                 )?;
             }
-            txn.put(idem_key.as_bytes(), encode_commit_idempotency(mutation, &result))?;
+            txn.put(idem_key.as_bytes(), encode_commit_idempotency(mutation, fingerprint, &result))?;
             known_edges.insert(identity, next_epoch);
             if endpoint_labels.is_none() {
                 inserted_endpoints.extend([mutation.src, mutation.dst]);
@@ -9051,4 +9053,114 @@ async fn read_txn_remote_traced(txn: &DbTransaction, key: &str, span: tracing::S
     let value = read_txn_remote(txn, key).instrument(span.clone()).await?;
     span.record("hydradb.read.found", value.is_some());
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mutation(src: VertexId, dst: VertexId, idempotency_key: &str) -> EdgeMutation {
+        EdgeMutation {
+            cell_id: "cell-0".to_string(),
+            edge_type: "FOLLOWS".to_string(),
+            src,
+            dst,
+            idempotency_key: idempotency_key.to_string(),
+        }
+    }
+
+    fn assert_payload_conflict(error: GraphError, key: &str) {
+        assert!(
+            matches!(
+                error,
+                GraphError::IdempotencyConflict {
+                    operation: "create",
+                    ref idempotency_key,
+                    reason: "this key already stored a result for a different payload"
+                } if idempotency_key == key
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn idempotency_keys_are_bound_to_the_original_metadata_payload() {
+        let shard = GraphShard::open_standalone_writer(
+            "idempotency-metadata-conflict",
+            Arc::new(slatedb::object_store::memory::InMemory::new()),
+        )
+        .await
+        .unwrap();
+
+        let alice = VertexMetadata::default().with_property("name", VertexPropertyValue::String("alice".to_string()));
+        let bob = VertexMetadata::default().with_property("name", VertexPropertyValue::String("bob".to_string()));
+        shard
+            .write_edge_with_vertex_metadata(mutation(1, 2, "vertex-metadata"), alice.clone(), VertexMetadata::default())
+            .await
+            .unwrap();
+        let error = shard
+            .write_edge_with_vertex_metadata(mutation(1, 2, "vertex-metadata"), bob, VertexMetadata::default())
+            .await
+            .unwrap_err();
+        assert_payload_conflict(error, "vertex-metadata");
+        let alice_key = keys::vertex("cell-0", 1);
+        let stored = decode_vertex_metadata(&alice_key, &shard.read_remote(&alice_key).await.unwrap().unwrap()).unwrap();
+        assert_eq!(stored, alice);
+
+        let since = EdgeMetadata::default().with_property("since", VertexPropertyValue::Integer(2020));
+        let updated = EdgeMetadata::default().with_property("since", VertexPropertyValue::Integer(2021));
+        shard
+            .write_edge_with_full_metadata(
+                mutation(3, 4, "full-metadata"),
+                VertexMetadata::default(),
+                VertexMetadata::default(),
+                since.clone(),
+            )
+            .await
+            .unwrap();
+        let error = shard
+            .write_edge_with_full_metadata(
+                mutation(3, 4, "full-metadata"),
+                VertexMetadata::default(),
+                VertexMetadata::default(),
+                updated,
+            )
+            .await
+            .unwrap_err();
+        assert_payload_conflict(error, "full-metadata");
+        let edge_key = keys::edge_metadata("cell-0", "FOLLOWS", 3, 4);
+        let stored = decode_edge_metadata(&edge_key, &shard.read_remote(&edge_key).await.unwrap().unwrap()).unwrap();
+        assert_eq!(stored, since);
+
+        // The same payload retried is still the original success.
+        let retry = shard
+            .write_edge_with_full_metadata(
+                mutation(3, 4, "full-metadata"),
+                VertexMetadata::default(),
+                VertexMetadata::default(),
+                since,
+            )
+            .await
+            .unwrap();
+        assert!(!retry.already_existed);
+        shard.close().await.unwrap();
+    }
+
+    #[test]
+    fn decode_commit_idempotency_accepts_pre_fingerprint_records() {
+        let m = mutation(1, 2, "legacy-key");
+        let legacy_record = format!(
+            "graph-commit-idempotency-v1\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            5, 1, m.cell_id, m.edge_type, m.src, m.dst
+        )
+        .into_bytes();
+        let result = decode_commit_idempotency("idempotency-key", &m, 0xdead_beef, &legacy_record).unwrap();
+        assert_eq!(
+            result,
+            CommitResult {
+                epoch: 5,
+                already_existed: true,
+            }
+        );
+    }
 }
