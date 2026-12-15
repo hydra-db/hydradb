@@ -140,6 +140,28 @@ async fn production_adapters_execute_reads_and_shared_transactional_writes() {
 }
 
 #[tokio::test]
+async fn starts_with_on_a_non_string_is_unknown() {
+    let adapter = legacy::adapter(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("query-language/cypher/tck/upstream"));
+    let mut session = adapter.create().await.expect("create isolated graph");
+    for statement in [
+        "CREATE (a:G {id: 511, v: 'apple'})-[:EG]->(b:G {id: 512, v: 'pear'})",
+        "CREATE (a:G {id: 513, v: 10})-[:EG]->(b:G {id: 514})",
+    ] {
+        adapter.setup(&mut session, statement).await.expect(statement);
+    }
+    for (query, expected) in [
+        ("MATCH (n:G) WHERE n.v STARTS WITH 'a' RETURN n.id AS id", 511),
+        // Neither the number (513) nor the missing property (514) matches.
+        ("MATCH (n:G) WHERE NOT n.v STARTS WITH 'a' RETURN n.id AS id", 512),
+    ] {
+        match adapter.execute(&mut session, query, 1).await.expect(query).outcome {
+            QueryOutcome::Rows { rows, .. } => assert_eq!(rows, vec![vec![Value::Integer(expected)]], "{query}"),
+            QueryOutcome::Error(error) => panic!("{query} returned {error:?}"),
+        }
+    }
+}
+
+#[tokio::test]
 async fn named_graph_fixture_resolves_extensionless_pinned_scripts() {
     let corpus = tempfile::tempdir().expect("create corpus directory");
     let graph = corpus.path().join("graphs/sample");
