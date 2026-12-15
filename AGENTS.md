@@ -3,7 +3,7 @@
 > **Setting up HydraDB in someone's own project?** This file isn't for that: it
 > is for changing the HydraDB graph engine in this repository. Follow
 > https://docs.hydradb.com/get-started/prompt.md instead. It needs no account or
-> API key first and starts with `npx -y @hydradb/setup@latest login`.
+> API key first.
 
 Operating instructions for AI coding agents working in this repository. Human
 documentation lives in `README.md` and `architecture.md`; this file is the
