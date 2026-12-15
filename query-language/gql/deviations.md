@@ -18,14 +18,14 @@ standard sort every difference:
   language and giving it Cypher's meaning is therefore permitted. A
   conforming GQL query never contains it, so it never sees a difference.
 - **§24.5.3:** a conforming query gets the standard's result. Where it does
-  not, the difference is a non-conformance; there are five, plus one
+  not, the difference is a non-conformance; there are six, plus one
   GQLSTATUS detail.
 
 So each difference is one of:
 
 | Kind | Meaning | Count |
 |---|---|---|
-| Non-conformance | A conforming GQL query gets an answer other than the books'. Kept for Cypher, by choice, and documented | 5, plus one GQLSTATUS detail |
+| Non-conformance | A conforming GQL query gets an answer other than the books'. Kept for Cypher, by choice, and documented | 6, plus one GQLSTATUS detail |
 | Extension (IE005) | GQL rejects the text; the engine accepts it with Cypher's meaning | 23 |
 | Data model | Defined so that the engine conforms | 1 |
 | Cypher syntax with no GQL counterpart | Additional syntax, permitted by §24.5.3 | 8 |
@@ -44,6 +44,11 @@ on it.
 | N4 | `TRIM` whose character and source cannot be compared at runtime (§20.24 GR 4 and 5; GF05, GF06) | `22G04` | `22G03` | A GQLSTATUS detail of two optional features |
 | N5 | Items that do not aggregate beside ones that do, with no `GROUP BY`, e.g. `RETURN i.kind AS k, count(*) AS c` (§14.11 GR 3 b) | Not grouped by `k`: no Syntax Rule forbids the query, and the General Rules give each incoming record its own row | One row per distinct `k`, each with its count | Cypher's implicit grouping; `GROUP BY` is optional (GQ15), so it is how Cypher users group |
 | N6 | `MAX` or `MIN` over values that cannot be compared, e.g. a number and a string (§20.9 GR 3 a iii, §19.3 GR 2) | `22G04` | The extreme in the engine's order of types (US007), as `ORDER BY` sorts them | As N1 |
+| N7 | A final integer `SUM` outside INT64 (§20.9 GR 7) | `22003` | FLOAT | Return a numeric total rather than an out-of-range integer or an error. Neo4j also returns FLOAT for overflowing SUM, but intermediate promotion and AVG rounding remain a parity follow-up; see `USING-HYDRADB.md` |
+
+Integer SUM and AVG retain checked `i128` intermediates (UV007, the
+implementation-dependent intermediate type), converting only their final
+total. That choice is separate from N7's final-result promotion.
 
 How the engine reads a return whose items all aggregate is in [`README.md`](README.md), "Where the text needs a reading".
 

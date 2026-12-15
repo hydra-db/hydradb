@@ -24,6 +24,7 @@ fn parameters_at_depth(values: &BTreeMap<String, QueryParameterValue>, depth: us
         })
         .sum()
 }
+
 fn parameter_at_depth(value: &QueryParameterValue, depth: usize) -> usize {
     match value {
         QueryParameterValue::Scalar(value) => scalar(value),
@@ -69,6 +70,26 @@ fn policy(value: &QueryBatchMergePolicy) -> usize {
 pub(super) fn request(value: &ClientQueryRequest) -> u64 {
     (value.query.capacity() + value.query_id.capacity() + parameters(&value.parameters)) as u64
 }
+pub(super) fn context_parameters(
+    request: &ClientQueryRequest,
+    mode: crate::CypherEngineMode,
+    scalars: &BTreeMap<String, VertexPropertyValue>,
+    lists: &BTreeMap<String, Vec<VertexPropertyValue>>,
+) -> u64 {
+    #[cfg(feature = "datafusion-cypher-engine")]
+    if mode == crate::CypherEngineMode::DataFusion {
+        let structured_bytes = request
+            .parameters
+            .iter()
+            .filter(|(key, _)| !scalars.contains_key(*key) && !lists.contains_key(*key))
+            .map(|(key, value)| key.capacity() + std::mem::size_of::<(String, QueryParameterValue)>() + parameter_at_depth(value, 1))
+            .sum::<usize>();
+        return bound(scalars, lists).saturating_add(structured_bytes as u64);
+    }
+    let _ = (request, mode);
+    bound(scalars, lists)
+}
+
 pub(super) fn bound(scalars: &BTreeMap<String, VertexPropertyValue>, lists: &BTreeMap<String, Vec<VertexPropertyValue>>) -> u64 {
     (properties(scalars)
         + lists

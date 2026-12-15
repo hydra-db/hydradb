@@ -572,10 +572,10 @@ async fn no_escape_strings_keep_backslashes() {
 }
 
 #[tokio::test]
-async fn an_integer_sum_must_fit_64_bits() {
+async fn an_integer_sum_promotes_a_final_total_outside_64_bits() {
     assert_eq!(
-        status("UNWIND [9223372036854775807, 1] AS x RETURN sum(x) AS v").await,
-        GqlStatus::NUMERIC_VALUE_OUT_OF_RANGE
+        value("UNWIND [9223372036854775807, 1] AS x RETURN sum(x) AS v").await,
+        format!("{}f", i64::MAX as f64)
     );
     assert_eq!(
         value("UNWIND [9223372036854775807, 1, -1] AS x RETURN sum(x) AS v").await,
@@ -1435,10 +1435,10 @@ async fn standalone_sort_scopes_and_hoists_correlated_subqueries() {
     assert_eq!(witness.rows.len(), 12);
     assert!(witness.rows[..6]
         .iter()
-        .all(|row| matches!(row.values[0], QueryValue::VertexId(1000..=1005))));
+        .all(|row| matches!(&row.values[0], QueryValue::Node(node) if (1000..=1005).contains(&node.id))));
     assert!(witness.rows[6..]
         .iter()
-        .all(|row| matches!(row.values[0], QueryValue::VertexId(1010..=1024))));
+        .all(|row| matches!(&row.values[0], QueryValue::Node(node) if (1010..=1024).contains(&node.id))));
     assert_eq!(table(&run("MATCH (n:Node) ORDER BY CASE WHEN EXISTS { (n)-[:R]->(:Node {name: 'd'}) } THEN 1 ELSE 0 END, n.name RETURN n.name AS name").await), [["\"a\""], ["\"d\""], ["\"loop\""], ["\"b\""], ["\"c\""]]);
     assert_eq!(value("MATCH (n:Node) ORDER BY EXISTS { MATCH (n)-[:R]->(:Node {name: 'd'}) RETURN 1 AS x } DESCENDING, n.name OFFSET 1 LIMIT 1 RETURN n.name AS name").await, "\"c\"");
     assert_eq!(
@@ -3223,15 +3223,20 @@ async fn normalized_factors_match_a_finite_multigraph_model() {
                 .filter(|(i, _)| mask & (1 << i) != 0)
                 .map(|(i, (a, b, kind))| RelationshipRecord::new(100 + i as u64, 10 + a, 10 + b, *kind)),
         );
-        let engine = CypherEngine::new(graph);
+        let engine = CypherEngine::new(graph.clone());
         for start in 0..3 {
             let rows = |paths: Vec<Path>| {
                 paths
                     .into_iter()
                     .map(|(nodes, used)| {
-                        let mut word = vec![QueryValue::VertexId(10 + nodes[0])];
+                        let mut word = vec![QueryValue::Node(Box::new(graph.vertices[&(10 + nodes[0])].clone()))];
                         for (edge, node) in used.into_iter().zip(&nodes[1..]) {
-                            word.extend([QueryValue::RelationshipId(100 + edge as u64), QueryValue::VertexId(10 + node)]);
+                            word.extend([
+                                QueryValue::Relationship(Box::new(
+                                    graph.relationships.iter().find(|r| r.id == 100 + edge as u64).unwrap().clone(),
+                                )),
+                                QueryValue::Node(Box::new(graph.vertices[&(10 + node)].clone())),
+                            ]);
                         }
                         hydradb_cypher_engine::QueryRow {
                             values: vec![
@@ -3473,7 +3478,7 @@ async fn quantified_predicates_match_a_finite_edge_identity_model() {
                 .iter()
                 .map(|(i, (a, b, kind))| RelationshipRecord::new(100 + *i as u64, 10 + a, 10 + b, *kind)),
         );
-        let engine = CypherEngine::new(graph);
+        let engine = CypherEngine::new(graph.clone());
         for start in 0..3 {
             let mut expected = Vec::new();
             for (first, (a, middle, kind)) in &present {
@@ -3730,7 +3735,7 @@ async fn quantified_predicates_correlate_incoming_values_against_a_multigraph_mo
                 .iter()
                 .map(|(i, (a, b, kind))| RelationshipRecord::new(100 + *i as u64, 10 + a, 10 + b, *kind)),
         );
-        let engine = CypherEngine::new(graph);
+        let engine = CypherEngine::new(graph.clone());
         for start in 0..3 {
             let mut expected = Vec::new();
             // The null input cannot make an equality true (§19.2).
@@ -6614,14 +6619,16 @@ async fn a_decimal_argument_is_checked_and_measured_exactly() {
 // ---- Review fixes, tenth round: a node's identity through a record ----
 
 #[tokio::test]
-async fn a_node_s_identity_through_a_record_is_the_node() {
+async fn a_node_s_identity_through_a_record_is_a_scalar() {
     assert_eq!(
         table(&run("MATCH (n:Node {name: 'a'}) RETURN {node: n}.node.id AS v, n.id AS w").await),
         [["#1020", "#1020"]]
     );
     assert_eq!(
-        value("MATCH (n:Node {name: 'a'}) LET r = {node: n} RETURN r.node.id = n AS v").await,
-        "true"
+        table(
+            &run("MATCH (n:Node {name: 'a'}) LET r = {node: n} RETURN r.node.id = n.id AS v, r.node.id = n AS w, n = r.node.id AS x").await
+        ),
+        [["true", "false", "false"]]
     );
 }
 
@@ -6973,7 +6980,7 @@ async fn paths_compare_by_their_element_lists() {
 async fn records_order_by_their_fields() {
     // §19.3 General Rule 2 b) iii): `<=` is `<` or `=`, so equal records are
     // `<=`; `<` of records with the same fields is IV002, their values in name
-    // order, as a sort orders them; other records cannot be compared (N1).
+    // order, using predicate comparability; other records cannot be compared (N1).
     assert_eq!(
         table(&run("RETURN {a: 1} <= {a: 1} AS le, {a: 1} < {a: 2} AS lt, [{a: 1}] < [{a: 2}] AS ll, {a: 1} < {b: 2} AS nc").await),
         [["true", "true", "true", "null"]]
@@ -8266,17 +8273,30 @@ async fn element_functions_read_computed_sort_columns() {
             "coalesce(element_id(x), 'unused')",
         ] {
             let result = run(&format!("MATCH (n:Hub) RETURN {projection}coalesce(n, n) AS x ORDER BY {key}")).await;
-            assert_eq!(result.rows[0].values, [hydradb_cypher_engine::QueryValue::VertexId(1010)]);
+            assert_eq!(
+                result.rows[0].values,
+                [hydradb_cypher_engine::QueryValue::Node(Box::new(
+                    common::compat::graph().vertices[&1010].clone()
+                ))]
+            );
         }
     }
     for key in ["same(x, x)", "all_different(x, x)", "element_id(x)"] {
         let result = run(&format!("MATCH (n:Hub) RETURN coalesce(n, n) AS x, count(*) AS c ORDER BY {key}")).await;
-        assert_eq!(result.rows[0].values[0], hydradb_cypher_engine::QueryValue::VertexId(1010));
+        assert_eq!(
+            result.rows[0].values[0],
+            hydradb_cypher_engine::QueryValue::Node(Box::new(common::compat::graph().vertices[&1010].clone()))
+        );
         let result = run(&format!(
             "MATCH ()-[e:HAS]->() RETURN coalesce(e, e) AS x ORDER BY {key}, e.id LIMIT 1"
         ))
         .await;
-        assert_eq!(result.rows[0].values[0], hydradb_cypher_engine::QueryValue::RelationshipId(1));
+        assert_eq!(
+            result.rows[0].values[0],
+            hydradb_cypher_engine::QueryValue::Relationship(Box::new(
+                common::compat::graph().relationships.iter().find(|r| r.id == 1).unwrap().clone()
+            ))
+        );
     }
 }
 
@@ -8303,7 +8323,11 @@ async fn aggregate_element_sort_aliases_preserve_input_multiplicity() {
             );
             let result = run(&query).await;
             assert_eq!(result.rows.len(), 1, "{query}");
-            assert_eq!(result.rows[0].values[0], QueryValue::VertexId(1010), "{query}");
+            assert_eq!(
+                result.rows[0].values[0],
+                hydradb_cypher_engine::QueryValue::Node(Box::new(common::compat::graph().vertices[&1010].clone())),
+                "{query}"
+            );
             assert_eq!(result.rows[0].values[1], QueryValue::Count(3), "{query}");
             assert_eq!(result.rows[0].values[2], QueryValue::Scalar(ScalarValue::Integer(4)), "{query}");
             assert_eq!(
@@ -8318,7 +8342,13 @@ async fn aggregate_element_sort_aliases_preserve_input_multiplicity() {
         }
     }
     let result = run("MATCH (n:Hub) UNWIND [1,1] AS k RETURN max(n) AS x, count(*) AS c ORDER BY x IS LABELED Hub").await;
-    assert_eq!(result.rows[0].values, [QueryValue::VertexId(1010), QueryValue::Count(2)]);
+    assert_eq!(
+        result.rows[0].values,
+        [
+            hydradb_cypher_engine::QueryValue::Node(Box::new(common::compat::graph().vertices[&1010].clone())),
+            QueryValue::Count(2)
+        ]
+    );
     let result = run("MATCH (n:Hub) UNWIND [1,1,2] AS k RETURN max(n) AS x, k, count(*) ORDER BY x IS LABELED Hub, count(*) DESC, k").await;
     assert_eq!(
         result.columns.iter().map(|column| column.name.as_str()).collect::<Vec<_>>(),
@@ -8334,7 +8364,13 @@ async fn aggregate_element_sort_aliases_preserve_input_multiplicity() {
 async fn aggregate_sort_alias_scope_preserves_null_types_and_lazy_groups() {
     use hydradb_cypher_engine::QueryValue;
     let result = run("MATCH (n:Hub) UNWIND [1,1] AS k RETURN coalesce(n,n) AS x, count(*) AS c ORDER BY element_id(x), c").await;
-    assert_eq!(result.rows[0].values, [QueryValue::VertexId(1010), QueryValue::Count(2)]);
+    assert_eq!(
+        result.rows[0].values,
+        [
+            hydradb_cypher_engine::QueryValue::Node(Box::new(common::compat::graph().vertices[&1010].clone())),
+            QueryValue::Count(2)
+        ]
+    );
     for expression in ["max(n)", "coalesce(max(n), null)"] {
         let query = format!("MATCH (n:Missing) RETURN {expression} AS x, count(*) AS c ORDER BY element_id(x)");
         let result = run(&query).await;
@@ -8360,7 +8396,13 @@ async fn aggregate_sort_alias_scope_preserves_null_types_and_lazy_groups() {
         GqlStatus::INVALID_VALUE_TYPE
     );
     let result = run("MATCH (n:Hub) UNWIND [1,1] AS k RETURN coalesce(max(n), 1/0) AS x, count(*) AS c ORDER BY CASE WHEN c = 2 THEN element_id(x) ELSE 1/0 END").await;
-    assert_eq!(result.rows[0].values, [QueryValue::VertexId(1010), QueryValue::Count(2)]);
+    assert_eq!(
+        result.rows[0].values,
+        [
+            hydradb_cypher_engine::QueryValue::Node(Box::new(common::compat::graph().vertices[&1010].clone())),
+            QueryValue::Count(2)
+        ]
+    );
     for query in [
         "MATCH (n:Hub) RETURN max(n) AS x, count(*) AS c ORDER BY element_id(n)",
         "MATCH (n:Hub) RETURN max(n) AS x, count(*) AS c ORDER BY element_id(coalesce(x,x))",
@@ -8387,7 +8429,14 @@ async fn aggregate_sort_scope_survives_typed_expression_recursion() {
         let query = format!("MATCH (n:Hub) UNWIND [1,1] AS k RETURN max(n) AS x, count(*) AS c ORDER BY {key}");
         let result = run(&query).await;
         assert_eq!(result.rows.len(), 1, "{query}");
-        assert_eq!(result.rows[0].values, [QueryValue::VertexId(1010), QueryValue::Count(2)], "{query}");
+        assert_eq!(
+            result.rows[0].values,
+            [
+                hydradb_cypher_engine::QueryValue::Node(Box::new(common::compat::graph().vertices[&1010].clone())),
+                QueryValue::Count(2)
+            ],
+            "{query}"
+        );
     }
     for (key, counts) in [
         ("CAST(c AS INTEGER) DESC, k", [3, 2, 1]),
@@ -8409,7 +8458,7 @@ async fn aggregate_sort_scope_survives_typed_expression_recursion() {
         result.rows[0].values,
         [
             QueryValue::Scalar(ScalarValue::String("loop".into())),
-            QueryValue::VertexId(1024),
+            hydradb_cypher_engine::QueryValue::Node(Box::new(common::compat::graph().vertices[&1024].clone())),
             QueryValue::Count(1),
         ]
     );
@@ -8428,13 +8477,31 @@ async fn aggregate_sort_scope_keeps_element_records_and_raw_aggregate_operands()
     // Aliases shadow incoming names in scalar keys, not inside aggregate
     // operands. The selected element need not come from the first group row.
     let result = run("MATCH (n:Hub) UNWIND [1,2] AS k RETURN max(n) AS k, count(*) AS n ORDER BY element_id(k), max(k) + 0, n").await;
-    assert_eq!(result.rows[0].values, [QueryValue::VertexId(1010), QueryValue::Count(2)]);
+    assert_eq!(
+        result.rows[0].values,
+        [
+            hydradb_cypher_engine::QueryValue::Node(Box::new(common::compat::graph().vertices[&1010].clone())),
+            QueryValue::Count(2)
+        ]
+    );
     let result = run("MATCH (n:Node) UNWIND [1,1] AS k RETURN max(n) AS x, count(*) AS c ORDER BY CASE WHEN x.name = 'loop' THEN 0 ELSE 1/0 END, x IS LABELED Node").await;
-    assert_eq!(result.rows[0].values, [QueryValue::VertexId(1024), QueryValue::Count(10)]);
+    assert_eq!(
+        result.rows[0].values,
+        [
+            hydradb_cypher_engine::QueryValue::Node(Box::new(common::compat::graph().vertices[&1024].clone())),
+            QueryValue::Count(10)
+        ]
+    );
     let result = run("MATCH (n:Hub)-[e:HAS]->() UNWIND [1,1] AS k RETURN max(n) AS s, max(e) AS r, count(*) AS c ORDER BY s IS SOURCE OF r, r IS DIRECTED, r.weight").await;
     assert_eq!(
         result.rows[0].values,
-        [QueryValue::VertexId(1010), QueryValue::RelationshipId(3), QueryValue::Count(6)]
+        [
+            hydradb_cypher_engine::QueryValue::Node(Box::new(common::compat::graph().vertices[&1010].clone())),
+            hydradb_cypher_engine::QueryValue::Relationship(Box::new(
+                common::compat::graph().relationships.iter().find(|r| r.id == 3).unwrap().clone()
+            )),
+            QueryValue::Count(6)
+        ]
     );
     for grouping in ["", " GROUP BY k"] {
         let result = run(&format!("MATCH (n:Hub) UNWIND [1,1,2] AS k RETURN DISTINCT coalesce(max(n), null) AS x, k, count(*) AS c{grouping} ORDER BY x IS LABELED Hub, c DESC, k SKIP 1 LIMIT 1")).await;
@@ -8442,7 +8509,7 @@ async fn aggregate_sort_scope_keeps_element_records_and_raw_aggregate_operands()
         assert_eq!(
             result.rows[0].values,
             [
-                QueryValue::VertexId(1010),
+                hydradb_cypher_engine::QueryValue::Node(Box::new(common::compat::graph().vertices[&1010].clone())),
                 QueryValue::Scalar(ScalarValue::Integer(2)),
                 QueryValue::Count(1)
             ]
@@ -8467,7 +8534,11 @@ async fn aggregate_path_sort_scope_preserves_projected_endpoints() {
         assert_eq!(result.rows.len(), 1, "{query}");
         assert_eq!(
             result.rows[0].values,
-            [QueryValue::VertexId(1020), QueryValue::VertexId(1021), QueryValue::Count(2)],
+            [
+                hydradb_cypher_engine::QueryValue::Node(Box::new(common::compat::graph().vertices[&1020].clone())),
+                hydradb_cypher_engine::QueryValue::Node(Box::new(common::compat::graph().vertices[&1021].clone())),
+                QueryValue::Count(2)
+            ],
             "{query}"
         );
     }
@@ -8501,7 +8572,10 @@ async fn computed_element_sorts_preserve_null_type_laziness_and_scope() {
         GqlStatus::INVALID_VALUE_TYPE
     );
     let result = run("MATCH (n:Hub) RETURN CASE WHEN true THEN n ELSE 1/0 END AS x ORDER BY element_id(x)").await;
-    assert_eq!(result.rows[0].values[0], hydradb_cypher_engine::QueryValue::VertexId(1010));
+    assert_eq!(
+        result.rows[0].values[0],
+        hydradb_cypher_engine::QueryValue::Node(Box::new(common::compat::graph().vertices[&1010].clone()))
+    );
     assert_eq!(
         status("MATCH (n) RETURN coalesce(n,n) AS x ORDER BY element_id(missing)").await,
         GqlStatus::INVALID_REFERENCE
@@ -8529,7 +8603,11 @@ async fn aggregate_node_identity_sort_reads_projected_aliases() {
             let result = run(&query).await;
             assert_eq!(result.rows.len(), ids.len(), "{query}");
             for (row, id) in result.rows.iter().zip(ids) {
-                assert_eq!(row.values[1], QueryValue::VertexId(id), "{query}");
+                assert_eq!(
+                    row.values[1],
+                    hydradb_cypher_engine::QueryValue::Node(Box::new(common::compat::graph().vertices[&id].clone())),
+                    "{query}"
+                );
                 assert_eq!(row.values[2], QueryValue::Count(2), "{query}");
             }
         }

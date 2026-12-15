@@ -94,9 +94,9 @@ fn access(prepared: &hydradb_cypher_engine::PreparedQuery) -> &GraphPhysicalPlan
 fn row(&[a, r, b]: &[u64; 3]) -> QueryRow {
     QueryRow {
         values: vec![
-            QueryValue::VertexId(a),
+            QueryValue::Identity(a),
             QueryValue::Scalar(ScalarValue::Integer(i128::from(r))),
-            QueryValue::VertexId(b),
+            QueryValue::Identity(b),
         ],
     }
 }

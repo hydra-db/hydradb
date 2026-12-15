@@ -363,7 +363,7 @@ async fn import_scope(
             edges: &by_type,
             limits: offline_import_limits(scope.vertices.len(), scope.relationships.len(), config.batch_size)?,
             max_concurrent_artifact_builds: config.workers.clamp(1, 4),
-            statistics_limits: import_statistics_limits(),
+            statistics_limits: PlannerStatisticsBuildLimits::default(),
             verify: !config.defer_deep_verification,
             error_key: format!("direct-import/{scope_sha256}"),
         },
@@ -404,16 +404,6 @@ async fn import_scope(
         planner_statistics_published,
         elapsed_milliseconds: started.elapsed().as_millis(),
     })
-}
-
-/// The import counts every index entry: the image is the scope's only data,
-/// and the online entry budget, which keeps an indexer from stalling on one
-/// scope, would only refuse a large import here.
-fn import_statistics_limits() -> PlannerStatisticsBuildLimits {
-    PlannerStatisticsBuildLimits {
-        max_entries: u64::MAX,
-        ..PlannerStatisticsBuildLimits::default()
-    }
 }
 
 async fn build_direct_image(

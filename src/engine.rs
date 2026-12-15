@@ -123,6 +123,7 @@ pub struct ScopedRoutedGraphCluster {
     writer_gate: crate::WriterGate,
     scope_directory: ObjectStoreGraphScopeDirectory,
     indexer_change_wake: Option<Arc<tokio::sync::Notify>>,
+    index_change_hints: index_change_hints::IndexChangeHints,
     /// The node's one disk cache, read through by every scope; `None` when
     /// the node keeps no disk cache. See [`SharedDiskCache`].
     shared_disk_cache: Option<SharedDiskCache>,
@@ -153,13 +154,13 @@ pub struct ScopedRoutedGraphCluster {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GraphShardRuntimeMetrics {
     pub cell_id: String,
-    /// Number of permits currently held on this scope's write semaphore.
+    /// Writes this scope's write pipeline holds now.
     ///
     /// Kept beside the per-scope snapshot so exporters can calculate a
     /// bounded per-cell maximum without adding a scope label to Prometheus.
-    pub write_permits_in_use: usize,
-    /// Configured capacity of this scope's write semaphore.
-    pub write_permit_capacity: usize,
+    pub writes_in_flight: usize,
+    /// Writes this scope's write pipeline admits at once.
+    pub write_pipeline_capacity: usize,
     pub operational: GraphOperationalMetricsSnapshot,
     pub cache: GraphCacheMetricsSnapshot,
     pub cache_entries: GraphCacheEntryCounts,
@@ -250,6 +251,8 @@ impl MatrixRows {
 mod artifact_build;
 mod artifact_gc;
 mod cluster;
+#[cfg(feature = "query-transport")]
+mod index_change_hints;
 mod index_store;
 mod local_store;
 mod placement;
@@ -272,10 +275,11 @@ mod traversal;
 mod verify;
 
 pub use index_store::{GraphIndexBuildPath, GraphIndexGeneration};
+
 pub use planner_statistics::{
     decode_planner_statistics, encode_planner_statistics, PlannerStatistics, PlannerStatisticsBuildLimits, PlannerStatisticsPublish,
-    PlannerStatisticsPublisher, PropertyIndexStatistics, PropertySample, TagRange, PLANNER_STATISTICS_FORMAT_VERSION,
-    PLANNER_STATISTICS_TOP_VALUES,
+    PlannerStatisticsPublisher, PropertyIndexStatistics, PropertySample, TagRange, PLANNER_STATISTICS_FLOOR_LEVEL,
+    PLANNER_STATISTICS_FORMAT_VERSION, PLANNER_STATISTICS_TOP_VALUES,
 };
 #[cfg(feature = "experimental-cypher-engine")]
 pub(crate) use planner_statistics::{decode_write_back_property_statistics, WriteBackPropertyStatistics};
@@ -662,9 +666,10 @@ async fn prepare_artifact_build(shard: &GraphShard, cell_id: &str, operation: &'
     if batch.is_empty() {
         return Ok(());
     }
-    let lock = shard.acquire_local_write_guard(cell_id, operation).await?;
+    shard.storage.await_prior_write_durability().await?;
+    shard.storage.refresh_writer_fence().await?;
     let result = shard.write_graph_batch_strict_guarded(cell_id, operation, guards, batch).await;
-    crate::finish_local_write(lock, result).await
+    result
 }
 
 async fn publish_artifact_records_guarded(
@@ -685,9 +690,10 @@ async fn publish_artifact_records_guarded_with_cell_lock(
     cleanup_marker_keys: &[String],
     batch: GraphWriteBatch,
 ) -> Result<()> {
-    let lock = shard.acquire_local_write_guard(cell_id, operation).await?;
+    shard.storage.await_prior_write_durability().await?;
+    shard.storage.refresh_writer_fence().await?;
     let result = publish_artifact_records_guarded(shard, cell_id, operation, cleanup_marker_keys, batch).await;
-    crate::finish_local_write(lock, result).await
+    result
 }
 
 fn matrix_manifest_prefix(cell_id: &str, edge_type: &str) -> String {

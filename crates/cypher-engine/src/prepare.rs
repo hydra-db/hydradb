@@ -4,12 +4,14 @@ use std::time::{Duration, Instant};
 
 use crate::{
     explain_physical_plan, explain_physical_plan_shape, lower_cypher_ast_with_id_properties, plan_physical_with_provider, GraphLogicalPlan,
-    GraphPhysicalPlan, PhysicalPlanningContext, PhysicalProjection, StatisticsProvider, Symbol,
+    GraphPhysicalPlan, PhysicalPlanningContext, StatisticsProvider, Symbol,
 };
-use hydradb_cypher_ast::{Document, QueryFailureReason};
+use hydradb_cypher_ast::Document;
 use hydradb_cypher_parser_antlr::parse_cypher25;
 
+use crate::bindings::{REQUEST_TIMESTAMP_PARAMETER, SESSION_USER_PARAMETER};
 use crate::capability::{logical_capability, physical_capability, EngineCapability};
+use crate::plan::column_names;
 use crate::{EngineError, EngineResult, ListParameterMap, ParameterMap, ScalarValue};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -61,23 +63,6 @@ pub fn plan_shape_hash(shape: &str) -> u64 {
     shape
         .bytes()
         .fold(OFFSET, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(PRIME))
-}
-
-pub(crate) fn column_names(plan: &GraphPhysicalPlan) -> EngineResult<Vec<String>> {
-    match plan {
-        GraphPhysicalPlan::Project { items, .. } => Ok(items.iter().map(PhysicalProjection::column_name).collect()),
-        // FINISH has an omitted result: no columns (§14.10).
-        GraphPhysicalPlan::Finish { .. } => Ok(Vec::new()),
-        GraphPhysicalPlan::Next { next, .. } => column_names(next),
-        GraphPhysicalPlan::Union { arms, .. } => arms
-            .first()
-            .ok_or_else(|| EngineError::UnsupportedPlan(QueryFailureReason::Union, "UNION has no arms".to_string()))
-            .and_then(column_names),
-        _ => Err(EngineError::UnsupportedPlan(
-            QueryFailureReason::Other,
-            "a result-producing plan must have Project or Union at its root".to_string(),
-        )),
-    }
 }
 
 /// Parsed and lowered query awaiting a coherent statistics view. Lowering is
@@ -233,16 +218,6 @@ pub(crate) fn lower_query_as(
 ) -> EngineResult<LogicalQuery> {
     Ok(LoweredTemplate::lower(query)?.bind_as(parameters, lists, session_user))
 }
-
-/// The parameter `SESSION_USER` lowers to (GQL §20.3). No `$parameter` in
-/// query text can name it (`$hydradb.session_user` reads a property of
-/// `$hydradb`), and binding sets it from the session alone.
-pub const SESSION_USER_PARAMETER: &str = "hydradb.session_user";
-
-/// The parameter the temporal functions read the request timestamp from
-/// (GQL §20.27 General Rule 1); like [`SESSION_USER_PARAMETER`], no query
-/// can name it.
-pub const REQUEST_TIMESTAMP_PARAMETER: &str = "hydradb.request_timestamp";
 
 /// `SESSION_USER` when the engine is given no session user (ID061, IV015).
 pub const DEFAULT_SESSION_USER: &str = "anonymous";

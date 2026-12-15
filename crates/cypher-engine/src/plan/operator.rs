@@ -33,6 +33,7 @@ impl GraphPhysicalPlan {
             Self::RelationshipPropertyMultiSeek { .. } => "RelationshipPropertyMultiSeek",
             Self::RelationshipPropertyRangeProbe { .. } => "RelationshipPropertyRangeProbe",
             Self::RelationshipTypeProbe { .. } => "RelationshipTypeProbe",
+            Self::OrderedNeighborPage { .. } => "OrderedNeighborPage",
             Self::Expand { .. } => "ExpandExec",
             Self::BoundRelationship { .. } => "BoundRelationshipExec",
             Self::VariableExpand { .. } => "VariableExpandExec",
@@ -67,6 +68,7 @@ impl GraphPhysicalPlan {
             | Self::RelationshipPropertySeek { .. }
             | Self::RelationshipPropertyMultiSeek { .. } => Vec::new(),
             Self::RelationshipPropertyRangeProbe { fallback, .. } | Self::RelationshipTypeProbe { fallback, .. } => vec![fallback],
+            Self::OrderedNeighborPage { anchor, fallback, .. } => vec![anchor, fallback],
             Self::Unwind { input, .. }
             | Self::Expand { input, .. }
             | Self::BoundRelationship { input, .. }
@@ -174,6 +176,8 @@ impl GraphPhysicalPlan {
             | Self::Skip { .. }
             | Self::Limit { .. }
             | Self::Project { .. }
+            // Its fallback binds the same hop.
+            | Self::OrderedNeighborPage { .. }
             | Self::Finish { .. }
             | Self::SelectPaths { .. }
             | Self::BindPath { .. }

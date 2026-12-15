@@ -80,16 +80,21 @@ and sum those. Each route accepts only its own report format.
 ## Enable or disable GraphNode reporting
 
 Reporting requires the optional `query-telemetry` Cargo feature and is disabled at runtime by default.
-To enable it, set these variables in GraphNode's environment and restart:
+Build GraphNode with reporting enabled:
+
+```sh
+cargo build --locked --features server-runtime,query-telemetry --bin graph-node
+```
+
+Set these variables in the node's environment before starting it:
 
 ```sh
 export GRAPH_QUERY_TELEMETRY_ENABLED=true
 export GRAPH_QUERY_TELEMETRY_URL=http://127.0.0.1:18500/v1/query-failures
-# If the receiver requires authentication:
-# export GRAPH_QUERY_TELEMETRY_TOKEN_FILE=/path/to/telemetry-token
 ```
 
-These variables belong to GraphNode. Set them in the node's environment.
+If the receiver requires authentication, set
+`GRAPH_QUERY_TELEMETRY_TOKEN_FILE` to the token file path.
 
 To turn reporting off, restart GraphNode with:
 
@@ -174,17 +179,4 @@ LIMIT 20;
 
 ## Verify
 
-`just clippy-query-telemetry` checks the standalone crate. To verify real
-failures, batches, insert retry, authentication, shutdown, the node's own usage
-report and disabled reporting against a disposable ClickHouse database:
-
-```sh
-just build-query-telemetry
-CLICKHOUSE_URL=http://127.0.0.1:8123 just smoke-query-telemetry
-```
-
-The smoke script creates and removes its own database. It requires permission
-to create databases and uses `CLICKHOUSE_USER` and `CLICKHOUSE_PASSWORD_FILE`.
-With `CLICKHOUSE_CLUSTER` set, it runs its own DDL `ON CLUSTER` and the receiver
-creates replicated tables.
-It does not run `cargo test`.
+`just clippy-query-telemetry` checks the standalone receiver.

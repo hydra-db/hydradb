@@ -1,5 +1,6 @@
 use super::*;
 
+#[derive(Clone, Copy)]
 struct SegmentCompactionRequest<'a> {
     cell_id: &'a str,
     edge_type: &'a str,
@@ -7,7 +8,6 @@ struct SegmentCompactionRequest<'a> {
     compacted_through_epoch: StorageSequence,
     idempotency_key: &'a str,
     started: std::time::Instant,
-    lock: &'a LocalWriteGuard,
 }
 
 impl GraphShard {
@@ -62,23 +62,22 @@ impl GraphShard {
 
         let started = std::time::Instant::now();
         let _permit = self.acquire_gc_permit("compact_out_adjacency_segments").await?;
-        let _writer = self.writer_lane(cell_id).lock().await;
-        let lock = self.acquire_local_write_guard(cell_id, "compact_out_adjacency_segments").await?;
+        self.storage.await_prior_write_durability().await?;
+        self.storage.refresh_writer_fence().await?;
         let result = self
-            .compact_out_adjacency_segments_locked(SegmentCompactionRequest {
+            .compact_source_segments(SegmentCompactionRequest {
                 cell_id,
                 edge_type,
                 src,
                 compacted_through_epoch,
                 idempotency_key,
                 started,
-                lock: &lock,
             })
             .await;
-        finish_local_write(lock, result).await
+        result
     }
 
-    async fn compact_out_adjacency_segments_locked(&self, request: SegmentCompactionRequest<'_>) -> Result<SegmentCompactionResult> {
+    async fn compact_source_segments(&self, request: SegmentCompactionRequest<'_>) -> Result<SegmentCompactionResult> {
         let SegmentCompactionRequest {
             cell_id,
             edge_type,
@@ -86,7 +85,6 @@ impl GraphShard {
             compacted_through_epoch,
             idempotency_key,
             started,
-            lock,
         } = request;
         let idempotency_operation = segment_compaction_idempotency_operation(edge_type, src);
         let idem_key = keys::idempotency(cell_id, &idempotency_operation, idempotency_key);
@@ -117,17 +115,49 @@ impl GraphShard {
                 ),
             });
         }
-        let current_degree = self.out_neighbors(cell_id, edge_type, src).await?.len() as u64;
 
-        let mut segment_iter = self
-            .scan_remote_prefix(&keys::out_segment_src_prefix(cell_id, edge_type, src))
+        // The source is read and rewritten in one transaction. A compaction
+        // or a delete that commits between this one's scans and its commit
+        // makes it conflict, and the retry compacts the rows that are there
+        // then. A rewrite planned from reads outside the transaction would
+        // delete a tombstone and leave a segment another compaction wrote
+        // with the deleted edge still in it.
+        let result = self
+            .transact(cell_id, "compact_out_adjacency_segments", || {
+                self.compact_source_segments_txn(request)
+            })
+            .await?;
+        self.record_gc_completed(
+            result.deleted_segment_keys.saturating_add(result.deleted_tombstone_keys),
+            started.elapsed(),
+        );
+        Ok(result)
+    }
+
+    async fn compact_source_segments_txn(&self, request: SegmentCompactionRequest<'_>) -> Result<SegmentCompactionResult> {
+        let SegmentCompactionRequest {
+            cell_id,
+            edge_type,
+            src,
+            compacted_through_epoch,
+            idempotency_key,
+            ..
+        } = request;
+        let txn = self.storage.begin_scope_txn().await?;
+        self.validate_write_fence_txn(&txn, cell_id, "compact_out_adjacency_segments")
+            .await?;
+        let idempotency_operation = segment_compaction_idempotency_operation(edge_type, src);
+        let idem_key = keys::idempotency(cell_id, &idempotency_operation, idempotency_key);
+        if let Some(value) = read_txn_remote(&txn, &idem_key).await? {
+            return decode_segment_compaction_idempotency(&idem_key, idempotency_key, compacted_through_epoch, &value);
+        }
+
+        let mut segment_iter = txn
+            .scan_prefix(keys::out_segment_src_prefix(cell_id, edge_type, src).as_bytes(), ..)
             .await?;
         let mut source_segments = Vec::new();
         let mut input_edges = 0_u64;
         while let Some(kv) = segment_iter.next().await? {
-            if should_renew_cell_lock_after_items(source_segments.len()) {
-                lock.renew().await?;
-            }
             let key = String::from_utf8_lossy(&kv.key).into_owned();
             let segment = decode_out_edge_segment(&key, &kv.value)?;
             if segment.storage_sequence > compacted_through_epoch {
@@ -137,14 +167,11 @@ impl GraphShard {
             source_segments.push((key, segment));
         }
 
-        let mut tombstone_iter = self
-            .scan_remote_prefix(&keys::out_segment_tombstone_src_prefix(cell_id, edge_type, src))
+        let mut tombstone_iter = txn
+            .scan_prefix(keys::out_segment_tombstone_src_prefix(cell_id, edge_type, src).as_bytes(), ..)
             .await?;
         let mut tombstones = BTreeMap::<VertexId, (StorageSequence, String)>::new();
         while let Some(kv) = tombstone_iter.next().await? {
-            if should_renew_cell_lock_after_items(tombstones.len()) {
-                lock.renew().await?;
-            }
             let key = String::from_utf8_lossy(&kv.key).into_owned();
             let (key_cell_id, key_edge_type, key_src, dst) = parse_out_edge_segment_tombstone_key(&key)?;
             if key_cell_id != cell_id || key_edge_type != edge_type || key_src != src {
@@ -153,10 +180,7 @@ impl GraphShard {
                     reason: "segment tombstone identity does not match scan prefix".to_string(),
                 });
             }
-            let epoch = decode_u64(&key, &kv.value)?;
-            if epoch <= current_epoch {
-                tombstones.insert(dst, (epoch, key));
-            }
+            tombstones.insert(dst, (decode_u64(&key, &kv.value)?, key));
         }
 
         let mut live = BTreeMap::<VertexId, StorageSequence>::new();
@@ -175,30 +199,33 @@ impl GraphShard {
         }
         let compacted_destinations: Vec<_> = live.into_keys().collect();
 
-        let mut batch = GraphWriteBatch::new();
         for (key, _) in &source_segments {
-            batch.delete(key.as_bytes());
+            txn.delete(key.as_bytes())?;
         }
+        // Compaction rewrites segments without changing which edges are live,
+        // so it leaves the out-degree to the writes that change it. The
+        // tombstone scan is a tracked read: a delete that rewrites one of
+        // these tombstones at a newer epoch makes this transaction conflict.
         let mut deleted_tombstone_keys = 0_u64;
         for (_, (epoch, key)) in tombstones {
             if epoch <= compacted_through_epoch {
-                batch.delete(key.as_bytes());
+                txn.delete(key.as_bytes())?;
                 deleted_tombstone_keys = deleted_tombstone_keys.saturating_add(1);
             }
         }
         if !compacted_destinations.is_empty() {
-            batch.put(
+            txn.put(
                 keys::out_segment(
                     cell_id,
                     edge_type,
                     src,
                     compacted_through_epoch,
                     &format!("compact-{idempotency_key}"),
-                ),
+                )
+                .as_bytes(),
                 encode_out_edge_segment_records(&compacted_destinations),
-            );
+            )?;
         }
-        batch.put(keys::degree_out(cell_id, edge_type, src), encode_u64(current_degree));
         let result = SegmentCompactionResult {
             compacted_through_epoch,
             source_segments: source_segments.len() as u64,
@@ -207,20 +234,14 @@ impl GraphShard {
             input_edges,
             output_edges: compacted_destinations.len() as u64,
         };
-        batch.put(idem_key.as_bytes(), encode_segment_compaction_idempotency(idempotency_key, &result));
-        lock.renew().await?;
-        self.write_graph_batch_strict(cell_id, "compact_out_adjacency_segments", batch)
-            .await?;
-        self.record_gc_completed(
-            result.deleted_segment_keys.saturating_add(result.deleted_tombstone_keys),
-            started.elapsed(),
-        );
+        txn.put(idem_key.as_bytes(), encode_segment_compaction_idempotency(idempotency_key, &result))?;
+        commit_txn_strict(txn, self.await_durable_writes).await?;
         Ok(result)
     }
 
     pub(crate) async fn read_counter(&self, key: &str) -> Result<u64> {
         match self.read_remote(key).await? {
-            Some(value) => decode_u64(key, &value),
+            Some(value) => hydradb_graph_slate::counter::decode_counter(key, &value),
             None => Ok(0),
         }
     }
@@ -234,6 +255,17 @@ impl GraphShard {
         let iter = self
             .storage
             .scan_prefix_with_options(prefix.as_bytes(), None, &remote_scan_options())
+            .await?;
+        Ok(iter)
+    }
+
+    /// [`Self::scan_remote_prefix`] with SlateDB's read tracing on
+    /// ([`remote_scan_options_traced`]), labelled `read`.
+    #[cfg(feature = "opencypher")]
+    pub(crate) async fn scan_remote_prefix_traced(&self, prefix: &str, read: &'static str) -> Result<slatedb::DbIterator> {
+        let iter = self
+            .storage
+            .scan_prefix_with_options(prefix.as_bytes(), None, &remote_scan_options_traced(read))
             .await?;
         Ok(iter)
     }
@@ -265,31 +297,10 @@ impl GraphShard {
     }
 
     pub(crate) async fn write_graph_batch_strict(&self, cell_id: &str, operation: &'static str, batch: GraphWriteBatch) -> Result<()> {
-        validate_component("cell_id", cell_id)?;
-        if batch.is_empty() {
-            return Ok(());
-        }
-        let record_count = batch.len();
-        let started = std::time::Instant::now();
-        for attempt in 0..GRAPH_TXN_MAX_RETRIES {
-            match self.write_graph_batch_txn(cell_id, operation, batch.clone()).await {
-                Err(err) if is_retryable_write_conflict(&err) && attempt + 1 < GRAPH_TXN_MAX_RETRIES => {
-                    self.operation_metrics.write_retries.fetch_add(1, Ordering::Relaxed);
-                    tokio::task::yield_now().await;
-                }
-                Ok(()) => {
-                    self.record_graph_batch_commit(operation, record_count, started.elapsed());
-                    return Ok(());
-                }
-                result => return result,
-            }
-        }
-        Err(GraphError::RetryExhausted {
-            operation: "graph transaction",
-            attempts: GRAPH_TXN_MAX_RETRIES,
-        })
+        self.write_graph_batch_strict_guarded(cell_id, operation, Vec::new(), batch).await
     }
 
+    /// Writes `batch` in one transaction once every guard holds inside it.
     pub(crate) async fn write_graph_batch_strict_guarded(
         &self,
         cell_id: &str,
@@ -303,23 +314,12 @@ impl GraphShard {
         }
         let record_count = batch.len();
         let started = std::time::Instant::now();
-        for attempt in 0..GRAPH_TXN_MAX_RETRIES {
-            match self.write_graph_batch_guarded_txn(cell_id, operation, &guards, batch.clone()).await {
-                Err(err) if is_retryable_write_conflict(&err) && attempt + 1 < GRAPH_TXN_MAX_RETRIES => {
-                    self.operation_metrics.write_retries.fetch_add(1, Ordering::Relaxed);
-                    tokio::task::yield_now().await;
-                }
-                Ok(()) => {
-                    self.record_graph_batch_commit(operation, record_count, started.elapsed());
-                    return Ok(());
-                }
-                result => return result,
-            }
-        }
-        Err(GraphError::RetryExhausted {
-            operation: "graph transaction",
-            attempts: GRAPH_TXN_MAX_RETRIES,
+        self.transact(cell_id, operation, || {
+            self.write_graph_batch_guarded_txn(cell_id, operation, &guards, batch.clone())
         })
+        .await?;
+        self.record_graph_batch_commit(operation, record_count, started.elapsed());
+        Ok(())
     }
 
     pub(crate) async fn write_graph_batch_strict_with_cell_lock(
@@ -331,25 +331,10 @@ impl GraphShard {
         if batch.is_empty() {
             return Ok(());
         }
-        let lock = self.acquire_local_write_guard(cell_id, operation).await?;
+        self.storage.await_prior_write_durability().await?;
+        self.storage.refresh_writer_fence().await?;
         let result = self.write_graph_batch_strict(cell_id, operation, batch).await;
-        finish_local_write(lock, result).await
-    }
-
-    async fn write_graph_batch_txn(&self, cell_id: &str, operation: &'static str, batch: GraphWriteBatch) -> Result<()> {
-        let writer = self.storage.writer()?;
-        let txn = writer.begin(IsolationLevel::SerializableSnapshot)?;
-        if self.await_durable_writes {
-            super::write_pipeline::wait_durable(&writer, txn.seqnum()).await?;
-        }
-        self.validate_write_fence_txn(&txn, cell_id, operation).await?;
-        for op in batch.ops {
-            match op {
-                GraphWriteOp::Put(key, value) => txn.put(key.as_ref(), value.as_ref())?,
-                GraphWriteOp::Delete(key) => txn.delete(key.as_ref())?,
-            }
-        }
-        commit_txn_strict(txn, self.await_durable_writes).await
+        result
     }
 
     async fn write_graph_batch_guarded_txn(
@@ -359,13 +344,9 @@ impl GraphShard {
         guards: &[GraphWriteGuard],
         batch: GraphWriteBatch,
     ) -> Result<()> {
-        let writer = self.storage.writer()?;
-        let txn = writer.begin(IsolationLevel::SerializableSnapshot)?;
-        // Artifact work can bypass the foreground mutex. Make its fixed
-        // transaction snapshot durable before testing guards with Remote reads.
-        if self.await_durable_writes {
-            super::write_pipeline::wait_durable(&writer, txn.seqnum()).await?;
-        }
+        // Outside a write pipeline the transaction waits for its snapshot to be
+        // durable when it begins, so the guards' Remote reads see all of it.
+        let txn = self.storage.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, cell_id, operation).await?;
         for guard in guards {
             let (key, matches) = match guard {
@@ -382,6 +363,14 @@ impl GraphShard {
                         .is_some_and(|actual| actual.as_ref() == expected.as_ref());
                     (key_text, matches)
                 }
+                GraphWriteGuard::AtMost(key, bound) => {
+                    let key_text = String::from_utf8_lossy(key).into_owned();
+                    let counter = match read_txn_remote(&txn, &key_text).await? {
+                        Some(value) => decode_u64(&key_text, &value)?,
+                        None => 0,
+                    };
+                    (key_text, counter <= *bound)
+                }
             };
             if !matches {
                 return Err(GraphError::ConditionalWriteConflict { operation, key });
@@ -395,8 +384,4 @@ impl GraphShard {
         }
         commit_txn_strict(txn, self.await_durable_writes).await
     }
-}
-
-fn should_renew_cell_lock_after_items(items: usize) -> bool {
-    items == 0 || (items >= GRAPH_MAINTENANCE_BATCH_KEYS && items / GRAPH_MAINTENANCE_BATCH_KEYS * GRAPH_MAINTENANCE_BATCH_KEYS == items)
 }

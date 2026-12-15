@@ -10,7 +10,7 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{internal_err, DataFusionError, Result};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{LogicalPlan, UserDefinedLogicalNode};
-use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+use datafusion::physical_expr::{expressions::Column, EquivalenceProperties, PhysicalExpr, PhysicalSortExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
@@ -19,8 +19,9 @@ use datafusion::physical_plan::{
 };
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use futures::{stream, TryStreamExt};
+use hydradb_graph_provider::GraphProviderError;
 
-use crate::context::GraphExecutionContext;
+use crate::context::{provider_error, GraphExecutionContext};
 use crate::logical::{validate_expressions, GraphLogicalNode, GraphOperator};
 
 /// DataFusion extension planner for every graph logical node in this crate.
@@ -86,8 +87,48 @@ impl GraphOperatorExec {
         } else {
             EmissionType::Incremental
         };
+        let mut equivalences = EquivalenceProperties::new(Arc::clone(&schema));
+        if let GraphOperator::OrderedRelationships {
+            source,
+            target,
+            descending,
+            ..
+        } = &node.operator
+        {
+            let sort = |name: &str, descending: bool| -> Result<PhysicalSortExpr> {
+                Ok(PhysicalSortExpr {
+                    expr: Arc::new(Column::new(name, schema.index_of(name)?)),
+                    options: datafusion::arrow::compute::SortOptions {
+                        descending,
+                        nulls_first: false,
+                    },
+                })
+            };
+            equivalences.add_ordering([sort(crate::runtime::ordered::ORDER_PAIR, false)?]);
+            equivalences.add_ordering([
+                sort(crate::runtime::ordered::ORDER_VALUE, false)?,
+                sort(source, *descending)?,
+                sort(target, *descending)?,
+            ]);
+        } else if matches!(
+            &node.operator,
+            GraphOperator::GraphHydrate { .. } | GraphOperator::NodeLabelFilter { .. }
+        ) {
+            if let Some(input) = inputs.first().filter(|input| {
+                input
+                    .schema()
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .all(|(index, field)| schema.fields().get(index) == Some(field))
+            }) {
+                if let Some(ordering) = input.properties().output_ordering() {
+                    equivalences.add_ordering(ordering.iter().cloned());
+                }
+            }
+        }
         let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(Arc::clone(&schema)),
+            equivalences,
             Partitioning::UnknownPartitioning(1),
             emission,
             Boundedness::Bounded,
@@ -308,7 +349,7 @@ impl ExecutionPlan for GraphOperatorExec {
             return Err(DataFusionError::Execution("graph query was cancelled".into()));
         }
         if graph_context.deadline().is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err(DataFusionError::Execution("graph query deadline exceeded".into()));
+            return Err(provider_error(GraphProviderError::DeadlineExceeded));
         }
         match &self.node.operator {
             GraphOperator::MutationProgram { .. } => self.execute_mutation(context, graph_context),

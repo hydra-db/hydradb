@@ -10,8 +10,8 @@ use slatedb::object_store::{ObjectStoreExt, PutMode, UpdateVersion};
 // v1 format.
 // Persisted format identifiers stay stable so existing object-store generations
 // remain readable after the product rename.
-const INDEX_MANIFEST_MAGIC: &str = "turbolay-index-current-v1";
-const INDEX_CSC_MAGIC: &[u8] = b"turbolay-index-csc-v1\0";
+const INDEX_MANIFEST_MAGIC: &str = "hydradb-index-current-v1";
+const INDEX_CSC_MAGIC: &[u8] = b"hydradb-index-csc-v1\0";
 const INDEX_PUBLISH_ATTEMPTS: usize = 8;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -128,27 +128,8 @@ impl GraphShard {
             self.canonical_adjacency_at(cell_id, edge_type, base_sequence).await
         })
         .await?;
-        let csc = graphblas_csc_from_adjacency(&adjacency)?;
-        let edge_count = csc.indices.len() as u64;
-        ensure_limit("build_graph_index_edges", edge_count, self.limits.max_artifact_build_edges)?;
-        let checksum = graphblas_csc_checksum(&csc);
-        let payload = encode_graph_index_csc(base_sequence, last_wal_id, checksum, &csc);
-        let generation = sha256_hex(&payload);
-        let manifest = GraphIndexGeneration {
-            cell_id: cell_id.to_string(),
-            edge_type: edge_type.to_string(),
-            base_sequence,
-            last_wal_id,
-            edge_count,
-            checksum,
-            generation,
-        };
-        let published = self.publish_graph_index(&manifest, payload).await?;
-        self.graph_index_generations
-            .lock()
+        self.publish_graph_index_from_adjacency(cell_id, edge_type, base_sequence, last_wal_id, &adjacency)
             .await
-            .insert(MatrixCacheKey::new(cell_id, edge_type, published.base_sequence), published.clone());
-        Ok(published)
     }
 
     /// Build a generation from an already reconciled offline edge stream.
@@ -184,27 +165,8 @@ impl GraphShard {
                 ensure_limit("build_graph_index_edges", distinct_edges, self.limits.max_artifact_build_edges)?;
             }
         }
-        let csc = graphblas_csc_from_adjacency(&adjacency)?;
-        let edge_count = csc.indices.len() as u64;
-        ensure_limit("build_graph_index_edges", edge_count, self.limits.max_artifact_build_edges)?;
-        let checksum = graphblas_csc_checksum(&csc);
-        let payload = encode_graph_index_csc(base_sequence, last_wal_id, checksum, &csc);
-        let generation = sha256_hex(&payload);
-        let manifest = GraphIndexGeneration {
-            cell_id: cell_id.to_string(),
-            edge_type: edge_type.to_string(),
-            base_sequence,
-            last_wal_id,
-            edge_count,
-            checksum,
-            generation,
-        };
-        let published = self.publish_graph_index(&manifest, payload).await?;
-        self.graph_index_generations
-            .lock()
+        self.publish_graph_index_from_adjacency(cell_id, edge_type, base_sequence, last_wal_id, &adjacency)
             .await
-            .insert(MatrixCacheKey::new(cell_id, edge_type, published.base_sequence), published.clone());
-        Ok(published)
     }
 
     /// Incremental variant of [`GraphShard::build_graph_index`]: instead of
@@ -230,10 +192,6 @@ impl GraphShard {
     /// (`generation = sha256(payload)` above), so this build must produce a
     /// byte-identical payload — and therefore an identical generation id — to
     /// a full rebuild taken at the same snapshot.
-    /// `incremental_graph_index_matches_full_rebuild` in `src/tests.rs`
-    /// asserts exactly that, comparing the payload objects on the store
-    /// rather than the published manifests, which publish arbitration would
-    /// launder.
     pub async fn build_graph_index_incremental(
         &self,
         cell_id: &str,
@@ -352,31 +310,13 @@ impl GraphShard {
             }
         }
 
-        // Re-encode exactly as the full build above — same functions, same
-        // order — so an identical adjacency yields an identical payload and
-        // therefore an identical content-addressed generation id.
-        let csc = graphblas_csc_from_adjacency(&adjacency)?;
-        let edge_count = csc.indices.len() as u64;
-        ensure_limit("build_graph_index_edges", edge_count, self.limits.max_artifact_build_edges)?;
-        let checksum = graphblas_csc_checksum(&csc);
-        let payload = encode_graph_index_csc(base_sequence, last_wal_id, checksum, &csc);
-        let generation = sha256_hex(&payload);
-        let manifest = GraphIndexGeneration {
-            cell_id: cell_id.to_string(),
-            edge_type: edge_type.to_string(),
-            base_sequence,
-            last_wal_id,
-            edge_count,
-            checksum,
-            generation,
-        };
-
+        // Encode and publish through the same helper as the full build, so an
+        // identical adjacency yields an identical payload and therefore an
+        // identical content-addressed generation id.
         let delta_edges = overlay.entries().count() as u64;
-        let published = self.publish_graph_index(&manifest, payload).await?;
-        self.graph_index_generations
-            .lock()
-            .await
-            .insert(MatrixCacheKey::new(cell_id, edge_type, published.base_sequence), published.clone());
+        let published = self
+            .publish_graph_index_from_adjacency(cell_id, edge_type, base_sequence, last_wal_id, &adjacency)
+            .await?;
         Ok(Some((published, GraphIndexBuildPath::Incremental { delta_edges })))
     }
 
@@ -401,26 +341,43 @@ impl GraphShard {
             generation.base_sequence,
             &generation.generation,
         );
-        let result = match self.storage.object_store().get(&path).await {
-            Ok(result) => result,
-            Err(slatedb::object_store::Error::NotFound { .. }) => return Ok(None),
-            Err(err) => return Err(err.into()),
+        let load_started = Instant::now();
+        let loaded: Result<Option<_>> = async {
+            let result = match self.storage.object_store().get(&path).await {
+                Ok(result) => result,
+                Err(slatedb::object_store::Error::NotFound { .. }) => return Ok(None),
+                Err(err) => return Err(err.into()),
+            };
+            match result.bytes().await {
+                Ok(value) => Ok(Some(value)),
+                Err(slatedb::object_store::Error::NotFound { .. }) => Ok(None),
+                Err(err) => Err(err.into()),
+            }
+        }
+        .await;
+        self.record_graph_index_profile_stage(crate::shard::GraphIndexProfileStage::GenerationLoad, load_started.elapsed());
+        let Some(value) = loaded? else {
+            return Ok(None);
         };
-        let value = match result.bytes().await {
-            Ok(value) => value,
-            Err(slatedb::object_store::Error::NotFound { .. }) => return Ok(None),
-            Err(err) => return Err(err.into()),
-        };
-        let csc = decode_graph_index_csc(
+        self.record_graph_index_generation_load_bytes(value.len());
+
+        let decode_started = Instant::now();
+        let decoded = decode_graph_index_csc(
             path.as_ref(),
             &value,
             generation.base_sequence,
             generation.last_wal_id,
             generation.checksum,
-        )?;
-        if csc.indices.len() as u64 != generation.edge_count {
-            return corrupt(path.as_ref(), "index edge count does not match manifest");
-        }
+        )
+        .and_then(|csc| {
+            if csc.indices.len() as u64 != generation.edge_count {
+                corrupt(path.as_ref(), "index edge count does not match manifest")
+            } else {
+                Ok(csc)
+            }
+        });
+        self.record_graph_index_profile_stage(crate::shard::GraphIndexProfileStage::GenerationDecode, decode_started.elapsed());
+        let csc = decoded?;
         Ok(Some(csc))
     }
 
@@ -468,6 +425,47 @@ impl GraphShard {
             deleted = deleted.saturating_add(1);
         }
         Ok(deleted)
+    }
+
+    /// Encodes `adjacency` as a CSC generation, publishes it and caches the
+    /// published manifest.
+    ///
+    /// Full, offline and incremental builds all end here, so the same
+    /// adjacency at the same snapshot always produces a byte-identical
+    /// payload and therefore the same content-addressed generation id. The
+    /// edge cap is checked on the encoded edge count; builds that can refuse
+    /// earlier still do so before calling this. Publication arbitration may
+    /// return a newer generation than the one proposed, and that is what is
+    /// cached and returned.
+    async fn publish_graph_index_from_adjacency(
+        &self,
+        cell_id: &str,
+        edge_type: &str,
+        base_sequence: StorageSequence,
+        last_wal_id: u64,
+        adjacency: &crate::sparse_kernel::Adjacency,
+    ) -> Result<GraphIndexGeneration> {
+        let csc = graphblas_csc_from_adjacency(adjacency)?;
+        let edge_count = csc.indices.len() as u64;
+        ensure_limit("build_graph_index_edges", edge_count, self.limits.max_artifact_build_edges)?;
+        let checksum = graphblas_csc_checksum(&csc);
+        let payload = encode_graph_index_csc(base_sequence, last_wal_id, checksum, &csc);
+        let generation = sha256_hex(&payload);
+        let manifest = GraphIndexGeneration {
+            cell_id: cell_id.to_string(),
+            edge_type: edge_type.to_string(),
+            base_sequence,
+            last_wal_id,
+            edge_count,
+            checksum,
+            generation,
+        };
+        let published = self.publish_graph_index(&manifest, payload).await?;
+        self.graph_index_generations
+            .lock()
+            .await
+            .insert(MatrixCacheKey::new(cell_id, edge_type, published.base_sequence), published.clone());
+        Ok(published)
     }
 
     async fn publish_graph_index(&self, proposed: &GraphIndexGeneration, payload: Vec<u8>) -> Result<GraphIndexGeneration> {

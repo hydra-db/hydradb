@@ -177,7 +177,7 @@ def activity_calls(session):
     session.run(query_sql(seeds=(1,), options={"max_depth": 1}))
     session.run(query_sql(graph="no_such_graph"), error="unknown graph")
     session.run(query_sql(seeds=(999,)), error="missing vertex")
-    session.run(query_sql(options={"max_depth": 1000}), error="max_depth")
+    session.run(query_sql(options={"max_vertices": 0}), error="max_vertices")
     # create_graph refuses a nullable key, and the count survives the rollback.
     session.run("CREATE TABLE hydradb_test.usage_nullable (id bigint UNIQUE)")
     session.run("SELECT hydradb.create_graph('usage_nullable', "

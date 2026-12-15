@@ -4,11 +4,13 @@
 //! parameters, cancellation token, deadline, and budgets from the execution
 //! context supplied by DataFusion for each invocation.
 
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{collections::HashMap, sync::Arc};
 
 use datafusion::{
     arrow::{
-        array::{new_null_array, Array, ArrayRef, BooleanArray, ListArray, StringArray, StructArray, UInt64Array, UInt8Array},
+        array::{
+            layout, new_null_array, Array, ArrayData, ArrayRef, BooleanArray, ListArray, StringArray, StructArray, UInt64Array, UInt8Array,
+        },
         buffer::{OffsetBuffer, ScalarBuffer},
         compute::{filter, take},
         datatypes::{DataType, Field, SchemaRef},
@@ -33,6 +35,8 @@ use crate::{
     logical::{Direction, EntityKind, GraphLogicalNode, GraphOperator, RelationshipUniqueness},
 };
 
+pub mod ordered;
+
 /// Default read runtime backed by the query's pinned [`GraphReadView`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProviderGraphOperatorRuntime;
@@ -53,17 +57,54 @@ impl GraphOperatorRuntime for ProviderGraphOperatorRuntime {
         graph_context: Arc<GraphExecutionContext>,
     ) -> Result<SendableRecordBatchStream> {
         graph_context.validate_operator(&node)?;
-        check_query(&graph_context)?;
+        graph_context.check_query()?;
         let output_schema = Arc::new(node.schema.as_arrow().clone());
         match &node.operator {
+            GraphOperator::Unwind { parameter, batch_size } => {
+                let input = one_input(&inputs, partition, task_context)?;
+                let expression = node
+                    .expressions
+                    .first()
+                    .map(|expression| {
+                        datafusion::physical_expr::create_physical_expr(
+                            expression,
+                            node.inputs[0].schema(),
+                            &datafusion::logical_expr::execution_props::ExecutionProps::new(),
+                            &Default::default(),
+                        )
+                    })
+                    .transpose()?;
+                Ok(unwind_stream(
+                    input,
+                    output_schema,
+                    parameter.clone(),
+                    expression,
+                    *batch_size,
+                    graph_context,
+                ))
+            }
+            GraphOperator::OrderedRelationships { .. } => ordered::execute(
+                Arc::clone(&node),
+                &inputs,
+                partition,
+                task_context,
+                output_schema,
+                Arc::clone(&graph_context),
+            ),
             GraphOperator::GraphScan { binding, labels, .. } => {
                 if !inputs.is_empty() {
                     return Err(DataFusionError::Plan("GraphScan cannot have physical inputs".into()));
                 }
                 scan_nodes(binding, labels, output_schema, &graph_context)
             }
+            GraphOperator::GraphRelationshipScan {
+                binding,
+                types,
+                include_properties,
+            } => scan_relationships(binding, types, *include_properties, output_schema, &graph_context),
             GraphOperator::GraphSeek {
                 binding,
+                label,
                 property,
                 value_expression,
                 internal_id,
@@ -74,7 +115,15 @@ impl GraphOperatorRuntime for ProviderGraphOperatorRuntime {
                     .get(*value_expression as usize)
                     .ok_or_else(|| DataFusionError::Plan("GraphSeek references a missing value expression".into()))?;
                 let value = literal_value(expression)?;
-                seek_nodes(binding, property, value, *internal_id, output_schema, &graph_context)
+                seek_nodes(
+                    binding,
+                    label.as_deref(),
+                    property,
+                    value,
+                    *internal_id,
+                    output_schema,
+                    &graph_context,
+                )
             }
             GraphOperator::GraphSeekParameter {
                 binding,
@@ -87,13 +136,33 @@ impl GraphOperatorRuntime for ProviderGraphOperatorRuntime {
                     .parameter(parameter)
                     .cloned()
                     .ok_or_else(|| DataFusionError::Plan(format!("GraphSeek parameter ${parameter} was not supplied")))?;
-                seek_nodes(binding, property, value, *internal_id, output_schema, &graph_context)
+                seek_nodes(binding, None, property, value, *internal_id, output_schema, &graph_context)
+            }
+            GraphOperator::GraphSeekCorrelated {
+                label,
+                property,
+                batch_size,
+            } => {
+                let expression = datafusion::physical_expr::create_physical_expr(
+                    &node.expressions[0],
+                    node.inputs[0].schema(),
+                    &datafusion::logical_expr::execution_props::ExecutionProps::new(),
+                    &Default::default(),
+                )?;
+                let input = one_input(&inputs, partition, task_context)?;
+                let index = IndexDescriptor {
+                    entity: ProviderEntityKind::Node,
+                    token: Arc::from(label.as_deref().unwrap_or_default()),
+                    properties: vec![Arc::from(property.as_str())],
+                    unique: false,
+                };
+                correlated_seek_stream(input, output_schema, expression, index, *batch_size, graph_context)
             }
             GraphOperator::Expand {
                 source,
                 target,
                 relationship,
-                relationship_type,
+                relationship_types,
                 direction,
                 uniqueness,
                 excluded_relationships,
@@ -103,7 +172,7 @@ impl GraphOperatorRuntime for ProviderGraphOperatorRuntime {
                 source,
                 target,
                 relationship,
-                relationship_type,
+                relationship_types,
                 direction,
                 uniqueness,
                 excluded_relationships,
@@ -116,7 +185,7 @@ impl GraphOperatorRuntime for ProviderGraphOperatorRuntime {
                     source,
                     target,
                     relationship,
-                    relationship_type,
+                    relationship_types,
                     *direction,
                     ExpansionDepth::Fixed,
                     PathMode::Endpoints,
@@ -126,6 +195,7 @@ impl GraphOperatorRuntime for ProviderGraphOperatorRuntime {
                     },
                     excluded_relationships,
                     false,
+                    matches!(&node.operator, GraphOperator::Expand { existence_only: true, .. }),
                     Arc::clone(&graph_context),
                 )
             }
@@ -148,7 +218,7 @@ impl GraphOperatorRuntime for ProviderGraphOperatorRuntime {
                     source,
                     target,
                     relationship,
-                    relationship_type,
+                    std::slice::from_ref(relationship_type),
                     *direction,
                     ExpansionDepth::Variable {
                         min_hops: *min_hops,
@@ -161,6 +231,7 @@ impl GraphOperatorRuntime for ProviderGraphOperatorRuntime {
                     },
                     excluded_relationships,
                     true,
+                    false,
                     Arc::clone(&graph_context),
                 )
             }
@@ -168,6 +239,12 @@ impl GraphOperatorRuntime for ProviderGraphOperatorRuntime {
                 let input = one_input(&inputs, partition, task_context)?;
                 hydrate_stream(input, output_schema, binding, properties, Arc::clone(&graph_context))
             }
+            GraphOperator::NodeLabelFilter { binding, labels } => crate::semantic_rows::labels(
+                one_input(&inputs, partition, task_context)?,
+                binding.clone(),
+                labels.clone(),
+                Arc::clone(&graph_context),
+            ),
             GraphOperator::Exists { binding, entity_kind } => {
                 let input = one_input(&inputs, partition, task_context)?;
                 exists_stream(input, output_schema, binding, *entity_kind, Arc::clone(&graph_context))
@@ -194,14 +271,226 @@ fn one_input(inputs: &[Arc<dyn ExecutionPlan>], partition: usize, task_context: 
     inputs[0].execute(partition, task_context)
 }
 
-fn check_query(context: &GraphExecutionContext) -> Result<()> {
-    if context.cancellation().is_cancelled() {
-        return Err(DataFusionError::Execution("graph query was cancelled".into()));
+fn unwind_stream(
+    input: SendableRecordBatchStream,
+    schema: SchemaRef,
+    parameter: Option<String>,
+    expression: Option<Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
+    batch_size: usize,
+    context: Arc<GraphExecutionContext>,
+) -> SendableRecordBatchStream {
+    struct State {
+        input: SendableRecordBatchStream,
+        batch: Option<RecordBatch>,
+        row: usize,
+        offset: usize,
+        evaluated: Option<CypherValue>,
     }
-    if context.deadline().is_some_and(|deadline| Instant::now() >= deadline) {
-        return Err(DataFusionError::Execution("graph query deadline exceeded".into()));
+
+    let batch_size = batch_size.min(usize::try_from(context.budget_limits().max_batch_rows).unwrap_or(usize::MAX));
+    let stream_schema = Arc::clone(&schema);
+    let item_array_overhead = array_allocation_overhead(new_null_array(&hydradb_graph_types::canonical_value_data_type(), 0).as_ref());
+    let stream = stream::try_unfold(
+        State {
+            input,
+            batch: None,
+            row: 0,
+            offset: 0,
+            evaluated: None,
+        },
+        move |mut state| {
+            let schema = Arc::clone(&stream_schema);
+            let context = Arc::clone(&context);
+            let parameter = parameter.clone();
+            let expression = expression.clone();
+            async move {
+                loop {
+                    context.check_query()?;
+                    if state.batch.as_ref().is_none_or(|batch| state.row >= batch.num_rows()) {
+                        state.batch = state.input.try_next().await?;
+                        state.row = 0;
+                        if state.batch.is_none() {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                    let source = state.batch.as_ref().unwrap();
+                    let value = if let Some(name) = parameter.as_deref() {
+                        context
+                            .parameter(name)
+                            .ok_or_else(|| DataFusionError::Plan(format!("UNWIND parameter ${name} was not supplied")))?
+                    } else {
+                        if state.evaluated.is_none() {
+                            let expression = expression
+                                .as_ref()
+                                .ok_or_else(|| DataFusionError::Plan("UNWIND requires an expression".into()))?;
+                            let array = expression.evaluate(&source.slice(state.row, 1))?.into_array(1)?;
+                            let value = if array.data_type() == &hydradb_graph_types::canonical_value_data_type() {
+                                value_from_array(array.as_ref(), 0).map_err(|error| DataFusionError::Execution(error.to_string()))?
+                            } else {
+                                let scalar = datafusion::common::ScalarValue::try_from_array(array.as_ref(), 0)?;
+                                literal_value(&datafusion::logical_expr::lit(scalar))?
+                            };
+                            state.evaluated = Some(value);
+                        }
+                        state.evaluated.as_ref().unwrap()
+                    };
+                    let items = match value {
+                        CypherValue::List(items) => items.as_slice(),
+                        CypherValue::Null | CypherValue::Missing => &[],
+                        value => std::slice::from_ref(value),
+                    };
+                    if state.offset >= items.len() {
+                        state.row += 1;
+                        state.offset = 0;
+                        state.evaluated = None;
+                        continue;
+                    }
+                    let maximum = context.budget_limits().max_batch_bytes;
+                    let (fixed_bytes, copied_row_bytes) = source.columns().iter().try_fold(
+                        (item_array_overhead, std::mem::size_of::<u64>() as u64),
+                        |(fixed, row), column| {
+                            let (overhead, copied) = unwind_input_bytes(column.as_ref(), state.row)?;
+                            Ok::<_, DataFusionError>((fixed.saturating_add(overhead), row.saturating_add(copied)))
+                        },
+                    )?;
+                    let mut estimated_bytes = fixed_bytes;
+                    let mut end = state.offset;
+                    for item in items[state.offset..].iter().take(batch_size) {
+                        let next = estimated_bytes
+                            .saturating_add(copied_row_bytes)
+                            .saturating_add(unwind_item_bytes(item));
+                        if next > maximum {
+                            if end == state.offset {
+                                return Err(provider_error(GraphProviderError::BatchTooLarge {
+                                    resource: "bytes",
+                                    actual: next,
+                                    maximum,
+                                }));
+                            }
+                            break;
+                        }
+                        estimated_bytes = next;
+                        end += 1;
+                    }
+                    let items = &items[state.offset..end];
+                    context
+                        .budget()
+                        .consume_batch(items.len() as u64, estimated_bytes)
+                        .map_err(provider_error)?;
+                    let indices = UInt64Array::from(vec![state.row as u64; items.len()]);
+                    let mut columns = source
+                        .columns()
+                        .iter()
+                        .map(|column| take(column.as_ref(), &indices, None))
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    columns.push(Arc::new(
+                        value_array(items).map_err(|error| DataFusionError::Execution(error.to_string()))?,
+                    ));
+                    let output = RecordBatch::try_new(Arc::clone(&schema), columns)?;
+                    let bytes = output.get_array_memory_size() as u64;
+                    if bytes > maximum {
+                        return Err(provider_error(GraphProviderError::BatchTooLarge {
+                            resource: "bytes",
+                            actual: bytes,
+                            maximum,
+                        }));
+                    }
+                    context.consume_retained_bytes(bytes.saturating_sub(estimated_bytes))?;
+                    state.offset = end;
+                    return Ok(Some((output, state)));
+                }
+            }
+        },
+    );
+    Box::pin(RecordBatchStreamAdapter::new(schema, stream))
+}
+
+fn unwind_input_bytes(column: &dyn Array, row: usize) -> Result<(u64, u64)> {
+    let data = column.to_data().slice(row, 1);
+    // Arrow counts the selected bytes of binary/string arrays (including
+    // canonical value children), even when the source buffers are shared.
+    let copied = selected_bytes(&data)?;
+    Ok((array_allocation_overhead(column), copied.saturating_mul(take_growth_factor(&data))))
+}
+
+// Arrow's slice size includes the entire child array for variable-length lists
+// and maps. Only values between the selected offsets are copied by take.
+fn selected_bytes(data: &ArrayData) -> Result<u64> {
+    let validity = if data.nulls().is_some() { data.len().div_ceil(8) as u64 } else { 0 };
+    let (start, end, offset_width) = match data.data_type() {
+        DataType::List(_) | DataType::Map(_, _) => {
+            let offsets = data.buffer::<i32>(0);
+            (offsets[0] as usize, offsets[data.len()] as usize, 4)
+        }
+        DataType::LargeList(_) => {
+            let offsets = data.buffer::<i64>(0);
+            (offsets[0] as usize, offsets[data.len()] as usize, 8)
+        }
+        DataType::FixedSizeList(_, size) => {
+            let size = *size as usize;
+            (data.offset() * size, (data.offset() + data.len()) * size, 0)
+        }
+        DataType::Struct(_) => {
+            return data
+                .child_data()
+                .iter()
+                .try_fold(validity, |sum, child| Ok(sum.saturating_add(selected_bytes(child)?)));
+        }
+        _ => return Ok(data.get_slice_memory_size()? as u64),
+    };
+    let child = data.child_data()[0].slice(start, end - start);
+    Ok(validity
+        .saturating_add((data.len() as u64 + 1).saturating_mul(offset_width))
+        .saturating_add(selected_bytes(&child)?))
+}
+
+fn take_growth_factor(data: &ArrayData) -> u64 {
+    // Arrow take builds list and map children incrementally, so allow for
+    // geometric growth of their buffers. Ordinary take sizes buffers upfront.
+    match data.data_type() {
+        DataType::List(_) | DataType::LargeList(_) | DataType::Map(_, _) => 2,
+        _ => data.child_data().iter().map(take_growth_factor).max().unwrap_or(1),
     }
-    Ok(())
+}
+
+fn array_allocation_overhead(column: &dyn Array) -> u64 {
+    fn buffer_overhead(data: &ArrayData) -> u64 {
+        let layout = layout(data.data_type());
+        // Arrow mutable buffers round capacity to a 64-byte multiple.
+        let buffers = layout.buffers.len() + usize::from(layout.can_contain_null_mask);
+        let mut bytes = (buffers as u64).saturating_mul(63);
+        // View arrays share their backing buffers with the output. Those
+        // buffers still count toward the emitted batch's memory size.
+        if layout.variadic {
+            for buffer in &data.buffers()[layout.buffers.len()..] {
+                bytes = bytes.saturating_add(buffer.capacity() as u64);
+            }
+        }
+        data.child_data()
+            .iter()
+            .fold(bytes, |total, child| total.saturating_add(buffer_overhead(child)))
+    }
+
+    ((column.get_array_memory_size() - column.get_buffer_memory_size()) as u64).saturating_add(buffer_overhead(&column.to_data()))
+}
+
+fn unwind_item_bytes(value: &CypherValue) -> u64 {
+    // The canonical value has a 1-byte tag, a 16-byte integer, an 8-byte
+    // float, two offsets, and the boolean and validity bitmaps.
+    const ROW_BYTES: u64 = 40;
+    match value {
+        CypherValue::Null | CypherValue::Missing | CypherValue::Boolean(_) | CypherValue::Integer(_) | CypherValue::Float(_) => ROW_BYTES,
+        CypherValue::String(value) => ROW_BYTES.saturating_add(value.len() as u64),
+        // The binary builder grows as it appends encoded values. The heap
+        // estimate covers dynamic content. Allow space for codec headers and
+        // the fixed-width encodings, including those with no heap content.
+        _ => ROW_BYTES.saturating_add(
+            crate::mutation_runtime::estimated_value_heap_bytes(value)
+                .saturating_add(64)
+                .saturating_mul(2),
+        ),
+    }
 }
 
 fn page_request(context: &GraphExecutionContext) -> PageRequest {
@@ -215,28 +504,6 @@ fn page_request(context: &GraphExecutionContext) -> PageRequest {
 }
 
 fn scan_nodes(binding: &str, labels: &[String], schema: SchemaRef, context: &GraphExecutionContext) -> Result<SendableRecordBatchStream> {
-    let view = context.input_read_view();
-    let request = ScanRequest {
-        source: ScanSource::Nodes {
-            labels: labels.iter().map(|label| Arc::<str>::from(label.as_str())).collect(),
-        },
-        projection: PropertyProjection::none(),
-        predicates: Vec::new(),
-        order: Vec::new(),
-        fetch: None,
-    };
-    let page = page_request(context);
-    let provider = stream::once(async move {
-        let prepared = view.prepare_scan(request).await.map_err(provider_error)?;
-        if prepared.acceptance().access_path() != ScanAccessPath::NodeScan {
-            return Err(DataFusionError::Execution(
-                "prepared node scan selected a non-node access path".into(),
-            ));
-        }
-        let stream = prepared.execute(page).map_err(provider_error)?;
-        Ok::<_, DataFusionError>(stream.map(|result| result.map_err(provider_error)).boxed())
-    })
-    .try_flatten();
     let id_index = schema
         .index_of(binding)
         .map_err(|_| DataFusionError::Plan(format!("GraphScan output is missing binding `{binding}`")))?;
@@ -245,20 +512,98 @@ fn scan_nodes(binding: &str, labels: &[String], schema: SchemaRef, context: &Gra
             "GraphScan output must contain one UInt64 node binding".into(),
         ));
     }
+    let source = ScanSource::Nodes {
+        labels: labels.iter().map(|label| Arc::from(label.as_str())).collect(),
+    };
+    Ok(scan_binding(
+        source,
+        PropertyProjection::none(),
+        ScanAccessPath::NodeScan,
+        "node_id",
+        schema,
+        context,
+    ))
+}
+
+fn scan_relationships(
+    binding: &str,
+    types: &[String],
+    include_properties: bool,
+    schema: SchemaRef,
+    context: &GraphExecutionContext,
+) -> Result<SendableRecordBatchStream> {
+    let relationship_type = hydradb_graph_types::canonical_relationship_binding_schema();
+    if schema.fields().len() != 1
+        || schema.field(0).name() != binding
+        || schema.field(0).data_type() != relationship_type.field(0).data_type()
+    {
+        return Err(DataFusionError::Plan(
+            "GraphRelationshipScan output must contain one relationship binding".into(),
+        ));
+    }
+    let source = ScanSource::Relationships {
+        relationship_types: types.iter().map(|name| Arc::from(name.as_str())).collect(),
+        include_structural: true,
+        direction: RelationshipDirection::Outgoing,
+        source_node_id: None,
+        destination_node_id: None,
+    };
+    Ok(scan_binding(
+        source,
+        if include_properties {
+            PropertyProjection::all()
+        } else {
+            PropertyProjection::none()
+        },
+        ScanAccessPath::RelationshipScan,
+        "relationship",
+        schema,
+        context,
+    ))
+}
+
+fn scan_binding(
+    source: ScanSource,
+    projection: PropertyProjection,
+    access_path: ScanAccessPath,
+    provider_column: &'static str,
+    schema: SchemaRef,
+    context: &GraphExecutionContext,
+) -> SendableRecordBatchStream {
+    let view = context.input_read_view();
+    let request = ScanRequest {
+        source,
+        projection,
+        predicates: Vec::new(),
+        order: Vec::new(),
+        fetch: None,
+    };
+    let page = page_request(context);
+    let provider = stream::once(async move {
+        let prepared = view.prepare_scan(request).await.map_err(provider_error)?;
+        if prepared.acceptance().access_path() != access_path {
+            return Err(DataFusionError::Execution(format!(
+                "prepared graph scan did not select {access_path:?}"
+            )));
+        }
+        let stream = prepared.execute(page).map_err(provider_error)?;
+        Ok::<_, DataFusionError>(stream.map(|result| result.map_err(provider_error)).boxed())
+    })
+    .try_flatten();
     let output_schema = Arc::clone(&schema);
     let mapped = provider.map(move |result| {
         let batch = result?;
-        let ids = batch
-            .columns()
-            .first()
-            .ok_or_else(|| DataFusionError::Execution("node scan returned no node_id column".into()))?;
-        RecordBatch::try_new(Arc::clone(&output_schema), vec![Arc::clone(ids)]).map_err(Into::into)
+        let values = batch
+            .column_by_name(provider_column)
+            .ok_or_else(|| DataFusionError::Execution(format!("graph scan returned no {provider_column} column")))?;
+        RecordBatch::try_new(Arc::clone(&output_schema), vec![Arc::clone(values)]).map_err(Into::into)
     });
-    Ok(Box::pin(RecordBatchStreamAdapter::new(schema, mapped)))
+    Box::pin(RecordBatchStreamAdapter::new(schema, mapped))
 }
 
 fn seek_nodes(
     binding: &str,
+    label: Option<&str>,
     property: &str,
     value: CypherValue,
     internal_id: bool,
@@ -329,7 +674,7 @@ fn seek_nodes(
         .seek(SeekSpec {
             index: IndexDescriptor {
                 entity: ProviderEntityKind::Node,
-                token: Arc::from(""),
+                token: Arc::from(label.unwrap_or_default()),
                 properties: vec![Arc::from(property)],
                 unique: false,
             },
@@ -373,6 +718,153 @@ fn seek_nodes(
         }
     });
     Ok(Box::pin(RecordBatchStreamAdapter::new(schema, mapped)))
+}
+
+struct CorrelatedSeekInput {
+    bindings: RecordBatch,
+    matches: futures::stream::BoxStream<'static, Result<RecordBatch>>,
+    pending: Option<(RecordBatch, usize)>,
+}
+
+fn correlated_seek_stream(
+    input: SendableRecordBatchStream,
+    schema: SchemaRef,
+    key_expression: Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+    index: IndexDescriptor,
+    batch_size: usize,
+    context: Arc<GraphExecutionContext>,
+) -> Result<SendableRecordBatchStream> {
+    let batch_size = batch_size.min(usize::try_from(context.budget_limits().max_batch_rows).unwrap_or(usize::MAX));
+    let input = crate::context::bounded_batches(input, batch_size)?;
+    let output_schema = Arc::clone(&schema);
+    let batches = stream::try_unfold((input, None::<CorrelatedSeekInput>), move |(mut input, mut active)| {
+        let key_expression = Arc::clone(&key_expression);
+        let index = index.clone();
+        let schema = Arc::clone(&schema);
+        let context = Arc::clone(&context);
+        async move {
+            loop {
+                context.check_query()?;
+                if let Some(current) = active.as_mut() {
+                    if current.pending.is_none() {
+                        current.pending = current.matches.try_next().await?.map(|batch| (batch, 0));
+                    }
+                    if let Some((matches, offset)) = current.pending.as_mut() {
+                        let rows = correlated_seek_output(&current.bindings, matches, offset, &schema, batch_size, &context)?;
+                        if *offset == matches.num_rows() {
+                            current.pending = None;
+                        }
+                        if rows.num_rows() != 0 {
+                            return Ok(Some((rows, (input, active))));
+                        }
+                        continue;
+                    }
+                }
+                let Some(bindings) = input.try_next().await? else { return Ok(None) };
+                let values = key_expression.evaluate(&bindings)?.into_array(bindings.num_rows())?;
+                let mut keys = Vec::new();
+                for row in 0..bindings.num_rows() {
+                    context.check_query()?;
+                    let value = value_from_array(values.as_ref(), row).map_err(|error| DataFusionError::Execution(error.to_string()))?;
+                    if matches!(value, CypherValue::Null | CypherValue::Missing) {
+                        continue;
+                    }
+                    let bytes = crate::mutation_runtime::estimated_value_heap_bytes(&value)
+                        .saturating_add(std::mem::size_of::<IndexSeekKey>() as u64)
+                        .saturating_add(std::mem::size_of::<CypherValue>() as u64);
+                    context.consume_retained_bytes(bytes)?;
+                    keys.push(IndexSeekKey {
+                        input_ordinal: row as u64,
+                        values: vec![value],
+                    });
+                }
+                let spec = SeekSpec {
+                    index: index.clone(),
+                    keys,
+                    internal_id: false,
+                    page: PageRequest {
+                        order: PageOrder::Stable,
+                        ..page_request(&context)
+                    },
+                };
+                let matches = crate::input_node_lookup::seek_input_nodes(context.input_read_view(), spec);
+                active = Some(CorrelatedSeekInput {
+                    bindings,
+                    matches,
+                    pending: None,
+                });
+            }
+        }
+    });
+    Ok(Box::pin(RecordBatchStreamAdapter::new(output_schema, batches)))
+}
+
+fn correlated_seek_output(
+    input: &RecordBatch,
+    matches: &RecordBatch,
+    offset: &mut usize,
+    schema: &SchemaRef,
+    batch_size: usize,
+    context: &GraphExecutionContext,
+) -> Result<RecordBatch> {
+    let values = |name: &str| -> Result<&UInt64Array> {
+        matches
+            .column_by_name(name)
+            .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| DataFusionError::Execution(format!("seek returned no UInt64 {name} column")))
+    };
+    let ordinals = values("input_ordinal")?;
+    let ids = values("node_id")?;
+    let exists = matches
+        .column_by_name("exists")
+        .and_then(|column| column.as_any().downcast_ref::<BooleanArray>())
+        .ok_or_else(|| DataFusionError::Execution("seek returned no Boolean exists column".into()))?;
+    let maximum = context.budget_limits().max_batch_bytes;
+    let mut copied_bytes = 0_u64;
+    let mut input_rows = Vec::new();
+    let mut node_ids = Vec::new();
+    while *offset < matches.num_rows() && input_rows.len() < batch_size {
+        context.check_query()?;
+        let row = *offset;
+        if !exists.value(row) {
+            *offset += 1;
+            continue;
+        }
+        let ordinal = usize::try_from(ordinals.value(row)).unwrap_or(usize::MAX);
+        if ordinals.is_null(row) || ids.is_null(row) || ordinal >= input.num_rows() {
+            return Err(DataFusionError::Execution(
+                "seek returned an invalid match ordinal or node ID".into(),
+            ));
+        }
+        // The input is replicated for every match. Measure the actual selected
+        // row, since an UNWIND batch can mix short and wide map values.
+        let row_bytes = input.columns().iter().try_fold(16_u64, |bytes, column| {
+            Ok::<_, DataFusionError>(bytes.saturating_add(column.to_data().slice(ordinal, 1).get_slice_memory_size()? as u64))
+        })?;
+        if row_bytes > maximum {
+            return Err(provider_error(GraphProviderError::BatchTooLarge {
+                resource: "bytes",
+                actual: row_bytes,
+                maximum,
+            }));
+        }
+        if copied_bytes.saturating_add(row_bytes) > maximum {
+            break;
+        }
+        copied_bytes += row_bytes;
+        input_rows.push(ordinal as u64);
+        node_ids.push(ids.value(row));
+        *offset += 1;
+    }
+    context.consume_retained_bytes(copied_bytes)?;
+    let indices = UInt64Array::from(input_rows);
+    let mut columns = input
+        .columns()
+        .iter()
+        .map(|column| take(column.as_ref(), &indices, None))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    columns.push(Arc::new(UInt64Array::from(node_ids)));
+    RecordBatch::try_new(Arc::clone(schema), columns).map_err(Into::into)
 }
 
 fn literal_value(expression: &Expr) -> Result<CypherValue> {
@@ -425,13 +917,14 @@ struct ExpansionState {
     source: String,
     target: String,
     relationship: String,
-    relationship_type: String,
+    relationship_types: Vec<Arc<str>>,
     direction: Direction,
     depth: ExpansionDepth,
     path_mode: PathMode,
     uniqueness: ProviderUniqueness,
     excluded_relationships: Vec<String>,
     variable: bool,
+    existence_only: bool,
     output_schema: SchemaRef,
     context: Arc<GraphExecutionContext>,
 }
@@ -443,13 +936,14 @@ fn expansion_stream(
     source: &str,
     target: &str,
     relationship: &str,
-    relationship_type: &str,
+    relationship_types: &[String],
     direction: Direction,
     depth: ExpansionDepth,
     path_mode: PathMode,
     uniqueness: ProviderUniqueness,
     excluded_relationships: &[String],
     variable: bool,
+    existence_only: bool,
     context: Arc<GraphExecutionContext>,
 ) -> Result<SendableRecordBatchStream> {
     let output_schema_for_stream = Arc::clone(&output_schema);
@@ -459,19 +953,20 @@ fn expansion_stream(
         source: source.to_owned(),
         target: target.to_owned(),
         relationship: relationship.to_owned(),
-        relationship_type: relationship_type.to_owned(),
+        relationship_types: relationship_types.iter().map(|name| Arc::from(name.as_str())).collect(),
         direction,
         depth,
         path_mode,
         uniqueness,
         excluded_relationships: excluded_relationships.to_vec(),
         variable,
+        existence_only,
         output_schema,
         context,
     };
     let mapped = stream::try_unfold(state, |mut state| async move {
         loop {
-            check_query(&state.context)?;
+            state.context.check_query()?;
             if let Some((input, provider)) = state.active.as_mut() {
                 match provider.try_next().await.map_err(provider_error)? {
                     Some(batch) => {
@@ -537,7 +1032,7 @@ fn expansion_stream(
             let request = ExpansionRequest {
                 inputs: expansion_inputs,
                 constraints: RelationshipConstraints {
-                    types: vec![Arc::from(state.relationship_type.as_str())],
+                    types: state.relationship_types.clone(),
                     direction: provider_direction(state.direction),
                 },
                 depth: state.depth,
@@ -545,7 +1040,16 @@ fn expansion_stream(
                 uniqueness: state.uniqueness,
                 max_results_per_input: None,
             };
-            let provider = state.context.input_read_view().expand_batch(request).map_err(provider_error)?;
+            let view = state.context.input_read_view();
+            let exact = if state.existence_only {
+                view.expand_exact_neighbors(request.clone()).map_err(provider_error)?
+            } else {
+                None
+            };
+            let provider = match exact {
+                Some(provider) => provider,
+                None => view.expand_batch(request).map_err(provider_error)?,
+            };
             state.active = Some((input, provider));
         }
     });
@@ -841,7 +1345,7 @@ fn hydrate_stream(
         let properties = properties.clone();
         let context = Arc::clone(&context);
         async move {
-            check_query(&context)?;
+            context.check_query()?;
             let Some(batch) = input.try_next().await? else {
                 return Ok(None);
             };
@@ -875,14 +1379,17 @@ async fn hydrate_batch(
             .as_any()
             .downcast_ref::<UInt64Array>()
             .ok_or_else(|| DataFusionError::Plan(format!("GraphHydrate node binding `{binding}` is not UInt64")))?;
-        if let Some(values) = hydrated.get_mut("id") {
+        if let Some(values) = hydrated.get_mut("id").filter(|_| !context.uses_id_properties()) {
             for (row, value) in values.iter_mut().enumerate().take(input.num_rows()) {
                 if !ids.is_null(row) {
                     *value = CypherValue::Integer(i128::from(ids.value(row)));
                 }
             }
         }
-        let fetched_properties = properties.iter().filter(|property| property.as_str() != "id").collect::<Vec<_>>();
+        let fetched_properties = properties
+            .iter()
+            .filter(|property| context.uses_id_properties() || property.as_str() != "id")
+            .collect::<Vec<_>>();
         let entities = (0..input.num_rows())
             .filter(|row| !ids.is_null(*row))
             .map(|row| NodeFetchKey {
@@ -1062,7 +1569,7 @@ fn exists_stream(
         let binding = binding.clone();
         let context = Arc::clone(&context);
         async move {
-            check_query(&context)?;
+            context.check_query()?;
             let Some(batch) = input.try_next().await? else {
                 return Ok(None);
             };

@@ -1,4 +1,4 @@
-//! Every decision the turbolay proxy makes, shared by the Bolt and HTTP
+//! Every decision the HydraDB proxy makes, shared by the Bolt and HTTP
 //! adapters so they cannot route, admit or retry differently.
 //!
 //! - [`Placement`]: who serves a route key. Rendezvous over the snapshot is the
@@ -16,11 +16,13 @@ mod lifecycle;
 mod metrics;
 mod nodes;
 mod placement;
+mod read_policy;
 mod router;
 
+pub use hydradb_proxy_types as types;
 pub use lifecycle::{Lifecycle, LifecycleState};
 pub use metrics::{Metrics, RetryClass, RouteOutcome};
 pub use nodes::{AdmitError, NodeRegistry, Permit};
 pub use placement::{Placement, RendezvousPlacement};
-pub use router::{ReadPolicy, Route, RouteError, RouteWriter, Router, RouterConfig};
-pub use turbolay_proxy_types as types;
+pub use read_policy::ReadPolicy;
+pub use router::{Route, RouteError, RouteWriter, Router, RouterConfig};

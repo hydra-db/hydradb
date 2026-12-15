@@ -182,6 +182,15 @@ def test_queries(session):
         chain_path([2, 3], [2]),
         chain_path([2, 3, 4], [2, 3]),
     ], paths)
+    # Path depth, count and work limits have no hard ceiling; max_search_bytes does.
+    unbounded = {"max_depth": 300, "edge_kinds": ["link"], "max_paths": 1000000, "max_edge_visits": 10000001}
+    wide = by_key(session, "paths_between", {"vertex": [1, 2]}, {"vertex": [3, 4]}, options=unbounded, graph="chain")
+    require(wide["items"] == paths["items"], wide)
+    by_key(session, "paths_between", {"vertex": [1, 2]}, {"vertex": [3, 4]},
+           options={**unbounded, "paths_per_pair": 100001}, graph="chain")
+    by_key(session, "paths_from", {"vertex": [1]}, options={"max_search_bytes": 536870913}, graph="chain", error="max_search_bytes")
+    by_key(session, "paths_from", {"vertex": [1]}, options={"max_candidates": 10}, graph="chain", error="unknown field `max_candidates`")
+    by_key(session, "paths_from", {"vertex": [1]}, options={"max_depth": 10, "max_search_bytes": 64}, graph="chain", error="native_path_relationships")
     reverse = by_key(session, "paths_between", {"vertex": [3]}, {"vertex": [1]}, options={"direction": "incoming"}, graph="chain")
     require(reverse["items"] == [chain_path([3, 2, 1], [2, 1])], reverse)
     unreachable = by_key(session, "paths_between", {"vertex": [1]}, {"vertex": [60]}, options={"max_depth": 20}, graph="chain")
@@ -226,9 +235,13 @@ def test_limits(session):
     for value in ("yes", 1, None):
         session.run(query_sql(options={"strict": value}), error="strict must be true or false")
     session.run(query_sql(options={"max_result_bytes": 1}), error="max_result_bytes")
+    # Only the memory limits have hard ceilings; depth, vertex, edge, work and
+    # seed limits above the old ones are accepted.
+    unbounded = query(session, options={"max_depth": 1025, "max_vertices": 20001, "max_edges": 5001,
+                                        "max_edge_visits": 10000001, "max_sources": 129})
+    require(ids(unbounded) == ids(query(session, options={"max_depth": 1025})) and not unbounded["truncated"], unbounded)
     for options in ({"unknown": 1}, {"direction": "sideways"}, {"max_depth": -1},
-                    {"max_depth": 1025}, {"max_vertices": 0}, {"max_vertices": 20001},
-                    {"max_edges": 5001}, {"max_edge_visits": 10000001},
+                    {"max_depth": 4294967296}, {"max_vertices": 0},
                     {"max_result_bytes": 67108865}, {"max_sources": 0}, {"max_targets": 1},
                     {"max_snapshot_vertices": 1000}, {"max_snapshot_edges": 1000},
                     {"max_snapshot_bytes": "lots"}, [], None):
@@ -449,6 +462,247 @@ def test_refresh_restores_triggers(admin):
     admin.run("COMMIT")
     admin.run("SELECT hydradb.drop_graph('restored')")
     print("refresh_graph restores disabled and dropped triggers; a dropped trigger flags its graph until refresh_graph")
+
+
+def test_replaced_trigger_requires_refresh(admin):
+    create_tables(admin, "hydradb_test.replaced_vertices", "hydradb_test.replaced_edges")
+    admin.run("INSERT INTO hydradb_test.replaced_vertices VALUES (1, 'a'), (2, 'b'), (10, 'c')")
+    admin.run("INSERT INTO hydradb_test.replaced_edges VALUES (1, 1, 2, 'link')")
+    prefix = "pg_hydradb_" + hashlib.md5(b"replaced").hexdigest()
+    admin.run(single_table_graph("replaced", "hydradb_test.replaced_vertices", "hydradb_test.replaced_edges"))
+    admin.run("CREATE FUNCTION hydradb_test.ignore_rows() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$")
+    admin.run("BEGIN")
+    admin.run(f"CREATE OR REPLACE TRIGGER {prefix}_i AFTER INSERT ON hydradb_test.replaced_edges "
+              "FOR EACH STATEMENT EXECUTE FUNCTION hydradb_test.ignore_rows()")
+    admin.run("INSERT INTO hydradb_test.replaced_edges VALUES (40, 1, 10, 'link')")
+    admin.run(f"CREATE OR REPLACE TRIGGER {prefix}_i AFTER INSERT ON hydradb_test.replaced_edges "
+              "REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION hydradb.maintain_rows('replaced')")
+    admin.run(f"ALTER TABLE hydradb_test.replaced_edges ENABLE ALWAYS TRIGGER {prefix}_i")
+    admin.run("SAVEPOINT paused_query")
+    refused = admin.run(query_sql(graph="replaced"), error="cannot be queried until hydradb.refresh_graph('replaced')")
+    require(any(line.startswith("ERROR:  XX000:") for line in refused), refused)
+    admin.run("ROLLBACK TO SAVEPOINT paused_query")
+    admin.run("COMMIT")
+    refused = admin.run(query_sql(graph="replaced"), error="cannot be queried until hydradb.refresh_graph('replaced')")
+    require(any(line.startswith("ERROR:  XX000:") for line in refused), refused)
+    admin.run("SELECT hydradb.refresh_graph('replaced')")
+    require(ids(query(admin, graph="replaced")) == [1, 2, 10], "refresh missed the edge written under the replacement trigger")
+    adjacency_matches_sources(admin, "replaced")
+    admin.run("SELECT hydradb.drop_graph('replaced')")
+    print("replacing and restoring a graph trigger pauses queries until refresh rebuilds the missed writes")
+
+
+def test_trigger_definition_requires_refresh(admin, timing="AFTER", event="DELETE", bypass_ddl=False):
+    create_tables(admin, "hydradb_test.definition_vertices", "hydradb_test.definition_edges")
+    admin.run("INSERT INTO hydradb_test.definition_vertices VALUES (1, 'a'), (2, 'b'), (10, 'c')")
+    admin.run("INSERT INTO hydradb_test.definition_edges VALUES (1, 1, 2, 'link')")
+    admin.run(single_table_graph("definition", "hydradb_test.definition_vertices", "hydradb_test.definition_edges"))
+    require(ids(query(admin, graph="definition")) == [1, 2], "healthy trigger definitions refused queries")
+    prefix = "pg_hydradb_" + hashlib.md5(b"definition").hexdigest()
+    if bypass_ddl:
+        admin.run("ALTER EVENT TRIGGER pg_hydradb_check_altered_sources DISABLE")
+    transition = "REFERENCING OLD TABLE AS old_rows " if timing == "AFTER" else ""
+    admin.run(f"CREATE OR REPLACE TRIGGER {prefix}_i {timing} {event} ON hydradb_test.definition_edges "
+              f"{transition}FOR EACH STATEMENT EXECUTE FUNCTION hydradb.maintain_rows('definition')")
+    admin.run(f"ALTER TABLE hydradb_test.definition_edges ENABLE ALWAYS TRIGGER {prefix}_i")
+    if bypass_ddl:
+        admin.run("ALTER EVENT TRIGGER pg_hydradb_check_altered_sources ENABLE")
+        require(admin.run("SELECT needs_refresh IS NULL FROM hydradb.graphs WHERE name = 'definition'") == ["t"],
+                "definition validation must run without a DDL pause flag")
+    else:
+        require(admin.run("SELECT needs_refresh IS NOT NULL FROM hydradb.graphs WHERE name = 'definition'") == ["t"],
+                "replacing a trigger definition did not pause the graph")
+    for operation in ("reachable_vertices", "reachable_edges"):
+        refused = admin.run(query_sql(graph="definition", operation=operation), error="cannot be queried")
+        require(any(line.startswith("ERROR:  XX000:") for line in refused), refused)
+    if event == "DELETE":
+        admin.run("INSERT INTO hydradb_test.definition_edges VALUES (40, 1, 10, 'link')")
+        require(admin.run("SELECT count(*) FROM hydradb_test.definition_edges") == ["2"], "source insert failed")
+        admin.run(query_sql(graph="definition"), error="cannot be queried")
+    admin.run("SELECT hydradb.refresh_graph('definition')")
+    expected = [1, 2, 10] if event == "DELETE" else [1, 2]
+    require(ids(query(admin, graph="definition")) == expected, "refresh failed to recover the trigger definition")
+    admin.run("INSERT INTO hydradb_test.definition_edges VALUES (41, 2, 10, 'link')")
+    adjacency_matches_sources(admin, "definition")
+    admin.run("SELECT hydradb.drop_graph('definition')")
+    admin.run("DROP TABLE hydradb_test.definition_edges, hydradb_test.definition_vertices")
+    print(f"{timing} {event} (bypass_ddl={bypass_ddl}): changed trigger definition refuses queries; refresh restores mirrored writes")
+
+
+def test_unmanaged_trigger_replacement(admin):
+    create_tables(admin, "hydradb_test.unmanaged_vertices", "hydradb_test.unmanaged_edges")
+    admin.run("INSERT INTO hydradb_test.unmanaged_vertices VALUES (1, 'a'), (2, 'b'), (10, 'c')")
+    admin.run(single_table_graph("unmanaged", "hydradb_test.unmanaged_vertices", "hydradb_test.unmanaged_edges"))
+    admin.run("CREATE FUNCTION hydradb_test.unmanaged_rows() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$")
+    ddl = ("CREATE OR REPLACE TRIGGER user_audit AFTER INSERT ON hydradb_test.unmanaged_edges "
+           "FOR EACH STATEMENT EXECUTE FUNCTION hydradb_test.unmanaged_rows()")
+    for number, isolation in enumerate(("READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"), 1):
+        admin.run(f"BEGIN ISOLATION LEVEL {isolation}")
+        admin.run(ddl)
+        admin.run("ALTER TABLE hydradb_test.unmanaged_edges ENABLE ALWAYS TRIGGER user_audit")
+        clean = admin.run(ddl)
+        require(not any("WARNING" in line for line in clean), clean)
+        require(admin.run("SELECT needs_refresh IS NULL FROM hydradb.graphs WHERE name = 'unmanaged'") == ["t"],
+                f"{isolation}: unrelated replacement paused the graph")
+        admin.run(f"INSERT INTO hydradb_test.unmanaged_edges VALUES ({number}, 1, 2, 'link')")
+        require(ids(query(admin, graph="unmanaged")) == [1, 2], f"{isolation}: normal write was not mirrored")
+        admin.run("COMMIT")
+        adjacency_matches_sources(admin, "unmanaged")
+    admin.run("SELECT hydradb.drop_graph('unmanaged')")
+    admin.run("DROP TABLE hydradb_test.unmanaged_edges, hydradb_test.unmanaged_vertices")
+    admin.run("DROP FUNCTION hydradb_test.unmanaged_rows()")
+    print("unmanaged trigger replacement leaves graph queries and mirrored writes healthy at every isolation level")
+
+
+def test_trigger_replacement_after_refresh(admin, isolation="REPEATABLE READ", blocked=False):
+    create_tables(admin, "hydradb_test.refresh_race_vertices", "hydradb_test.refresh_race_edges")
+    admin.run("INSERT INTO hydradb_test.refresh_race_vertices VALUES (1, 'a'), (2, 'b'), (10, 'c')")
+    admin.run("INSERT INTO hydradb_test.refresh_race_edges VALUES (1, 1, 2, 'link')")
+    admin.run(single_table_graph("refresh_race", "hydradb_test.refresh_race_vertices", "hydradb_test.refresh_race_edges"))
+    admin.run("CREATE FUNCTION hydradb_test.refresh_ignore_rows() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$")
+    prefix = "pg_hydradb_" + hashlib.md5(b"refresh_race").hexdigest()
+    admin.run(f"ALTER TABLE hydradb_test.refresh_race_edges DISABLE TRIGGER {prefix}_i")
+    with Session() as replacer:
+        replacer.run(f"BEGIN ISOLATION LEVEL {isolation}")
+        require(replacer.run("SELECT needs_refresh IS NOT NULL FROM hydradb.graphs WHERE name = 'refresh_race'") == ["t"],
+                "replacement snapshot did not see the paused graph")
+        if blocked:
+            admin.run("BEGIN")
+        admin.run("SELECT hydradb.refresh_graph('refresh_race')")
+        outcome = {}
+
+        def replace():
+            try:
+                replacer.run(f"CREATE OR REPLACE TRIGGER {prefix}_i AFTER INSERT ON hydradb_test.refresh_race_edges "
+                             "FOR EACH STATEMENT EXECUTE FUNCTION hydradb_test.refresh_ignore_rows()", error="40001")
+            except AssertionError as error:
+                outcome["error"] = error
+
+        if blocked:
+            pid = replacer.run("SELECT pg_backend_pid()")[0]
+            blocker = admin.run("SELECT pg_backend_pid()")[0]
+            thread = threading.Thread(target=replace)
+            thread.start()
+            try:
+                deadline = time.monotonic() + 3
+                while admin.run(f"SELECT {blocker} = ANY(pg_blocking_pids({pid}))") != ["t"]:
+                    require(time.monotonic() < deadline, "replacement did not wait for refresh")
+                    time.sleep(0.02)
+            finally:
+                admin.run("COMMIT")
+                thread.join()
+        else:
+            replace()
+        require("error" not in outcome, outcome)
+        replacer.run("ROLLBACK")
+    require(admin.run("SELECT needs_refresh IS NULL FROM hydradb.graphs WHERE name = 'refresh_race'") == ["t"],
+            "refused replacement paused the refreshed graph")
+    require(admin.run(f"SELECT tgenabled FROM pg_trigger WHERE tgrelid = 'hydradb_test.refresh_race_edges'::regclass "
+                      f"AND tgname = '{prefix}_i' AND tgfoid = 'hydradb.maintain_rows()'::regprocedure") == ["A"],
+            "refused replacement changed the refreshed trigger")
+    admin.run("INSERT INTO hydradb_test.refresh_race_edges VALUES (40, 1, 10, 'link')")
+    require(ids(query(admin, graph="refresh_race")) == [1, 2, 10], "refreshed graph missed the new edge")
+    adjacency_matches_sources(admin, "refresh_race")
+    admin.run("SELECT hydradb.drop_graph('refresh_race')")
+    admin.run("DROP TABLE hydradb_test.refresh_race_edges, hydradb_test.refresh_race_vertices")
+    admin.run("DROP FUNCTION hydradb_test.refresh_ignore_rows()")
+    print(f"{isolation} (blocked={blocked}): a paused snapshot cannot replace triggers after concurrent refresh; new edges stay mirrored")
+
+
+def test_registration_over_leftover_triggers(admin):
+    create_tables(admin, "hydradb_test.reinstall_vertices", "hydradb_test.reinstall_edges")
+    admin.run("INSERT INTO hydradb_test.reinstall_vertices VALUES (1, 'a'), (2, 'b')")
+    prefix = "pg_hydradb_" + hashlib.md5(b"reinstall").hexdigest()
+    admin.run(f"CREATE TRIGGER {prefix}_i AFTER INSERT ON hydradb_test.reinstall_edges "
+              "REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION hydradb.maintain_rows('reinstall')")
+    admin.run(f"ALTER TABLE hydradb_test.reinstall_edges ENABLE ALWAYS TRIGGER {prefix}_i")
+    clean = admin.run(single_table_graph("reinstall", "hydradb_test.reinstall_vertices", "hydradb_test.reinstall_edges"))
+    require(not any("WARNING" in line for line in clean), clean)
+    require(admin.run("SELECT needs_refresh IS NULL FROM hydradb.graphs WHERE name = 'reinstall'") == ["t"],
+            "managed reinstallation left the graph paused")
+    admin.run("INSERT INTO hydradb_test.reinstall_edges VALUES (1, 1, 2, 'link')")
+    require(ids(query(admin, graph="reinstall")) == [1, 2], "managed reinstallation stopped mirroring")
+    adjacency_matches_sources(admin, "reinstall")
+    admin.run("SELECT hydradb.drop_graph('reinstall')")
+    print("registration over leftover triggers emits no warning and keeps mirroring")
+
+
+def test_healthy_refresh(admin):
+    create_tables(admin, "hydradb_test.healthy_vertices", "hydradb_test.healthy_edges")
+    admin.run("INSERT INTO hydradb_test.healthy_vertices VALUES (1, 'a'), (2, 'b')")
+    admin.run(single_table_graph("healthy", "hydradb_test.healthy_vertices", "hydradb_test.healthy_edges"))
+    clean = admin.run("SELECT hydradb.refresh_graph('healthy')")
+    require(not any("WARNING" in line for line in clean), clean)
+    require(admin.run("SELECT needs_refresh IS NULL FROM hydradb.graphs WHERE name = 'healthy'") == ["t"],
+            "healthy refresh left the graph paused")
+    admin.run("INSERT INTO hydradb_test.healthy_edges VALUES (1, 1, 2, 'link')")
+    require(ids(query(admin, graph="healthy")) == [1, 2], "healthy refresh stopped mirroring")
+    adjacency_matches_sources(admin, "healthy")
+    admin.run("SELECT hydradb.drop_graph('healthy')")
+    print("healthy refresh emits no warning and keeps mirroring")
+
+
+def test_trigger_replacement_registration_race(admin, isolation="READ COMMITTED", leftover=False):
+    create_tables(admin, "hydradb_test.replace_race_vertices", "hydradb_test.replace_race_edges")
+    admin.run("INSERT INTO hydradb_test.replace_race_vertices VALUES (1, 'a'), (2, 'b'), (10, 'c')")
+    admin.run("INSERT INTO hydradb_test.replace_race_edges VALUES (1, 1, 2, 'link')")
+    admin.run("CREATE FUNCTION hydradb_test.race_ignore_rows() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$")
+    prefix = "pg_hydradb_" + hashlib.md5(b"replace_race").hexdigest()
+    if leftover:
+        admin.run(f"CREATE TRIGGER {prefix}_i AFTER INSERT ON hydradb_test.replace_race_edges "
+                  "REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION hydradb.maintain_rows('replace_race')")
+        admin.run(f"ALTER TABLE hydradb_test.replace_race_edges ENABLE ALWAYS TRIGGER {prefix}_i")
+    with Session() as replacer:
+        pid = replacer.run("SELECT pg_backend_pid()")[0]
+        blocker = admin.run("SELECT pg_backend_pid()")[0]
+        replacer.run(f"BEGIN ISOLATION LEVEL {isolation}")
+        require(replacer.run("SELECT count(*) FROM hydradb.graphs WHERE name = 'replace_race'") == ["0"],
+                "replacement snapshot already sees the registration")
+        admin.run("BEGIN")
+        admin.run(single_table_graph("replace_race", "hydradb_test.replace_race_vertices", "hydradb_test.replace_race_edges"))
+        outcome = {}
+
+        def replace():
+            try:
+                replacer.run(f"CREATE OR REPLACE TRIGGER {prefix}_i AFTER INSERT ON hydradb_test.replace_race_edges "
+                             "FOR EACH STATEMENT EXECUTE FUNCTION hydradb_test.race_ignore_rows()",
+                             error="40001" if isolation != "READ COMMITTED" else None)
+            except AssertionError as error:
+                outcome["error"] = error
+
+        thread = threading.Thread(target=replace)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 3
+            while admin.run(f"SELECT {blocker} = ANY(pg_blocking_pids({pid}))") != ["t"]:
+                require(time.monotonic() < deadline, "replacement did not wait for graph registration")
+                time.sleep(0.02)
+        finally:
+            admin.run("COMMIT")
+            thread.join()
+        require("error" not in outcome, outcome)
+        if isolation != "READ COMMITTED":
+            replacer.run("ROLLBACK")
+            require(admin.run("SELECT needs_refresh IS NULL FROM hydradb.graphs WHERE name = 'replace_race'") == ["t"],
+                    "refused replacement changed graph state")
+            require(admin.run(f"SELECT tgenabled FROM pg_trigger WHERE tgrelid = 'hydradb_test.replace_race_edges'::regclass "
+                              f"AND tgname = '{prefix}_i' AND tgfoid = 'hydradb.maintain_rows()'::regprocedure") == ["A"], "refused replacement changed the trigger")
+            replacer.run(f"CREATE OR REPLACE TRIGGER {prefix}_i AFTER INSERT ON hydradb_test.replace_race_edges "
+                         "FOR EACH STATEMENT EXECUTE FUNCTION hydradb_test.race_ignore_rows()")
+        else:
+            replacer.run("COMMIT")
+        replacer.run("INSERT INTO hydradb_test.replace_race_edges VALUES (40, 1, 10, 'link')")
+        replacer.run(f"CREATE OR REPLACE TRIGGER {prefix}_i AFTER INSERT ON hydradb_test.replace_race_edges "
+                     "REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION hydradb.maintain_rows('replace_race')")
+        replacer.run(f"ALTER TABLE hydradb_test.replace_race_edges ENABLE ALWAYS TRIGGER {prefix}_i")
+    admin.run(query_sql(graph="replace_race"), error="cannot be queried until hydradb.refresh_graph('replace_race')")
+    admin.run("SELECT hydradb.refresh_graph('replace_race')")
+    require(ids(query(admin, graph="replace_race")) == [1, 2, 10], "refresh missed the edge written after concurrent registration")
+    adjacency_matches_sources(admin, "replace_race")
+    admin.run("SELECT hydradb.drop_graph('replace_race')")
+    admin.run("DROP TABLE hydradb_test.replace_race_edges, hydradb_test.replace_race_vertices")
+    admin.run("DROP FUNCTION hydradb_test.race_ignore_rows()")
+    print(f"{isolation} (leftover={leftover}): replacement waiting for registration is safe; restored graph refuses queries and refresh recovers the missed edge")
 
 
 def create_tables(admin, vertices, edges):
@@ -1040,8 +1294,9 @@ def test_declared_columns_fixed(admin):
                   error=f"cannot {verb} column {column} of hydradb_test.fx_edges: it is the {role} of indexed graph fixed")
         require(healthy() == (True, True), f"refused {change} stopped the graph")
     trigger = admin.run("SELECT 'pg_hydradb_' || md5('fixed') || '_i'")[0]
-    admin.run(f'ALTER TRIGGER "{trigger}" ON hydradb_test.fx_edges RENAME TO renamed',
-              error="cannot alter a pg_hydradb trigger on hydradb_test.fx_edges: it keeps the adjacency tables of graph fixed current")
+    refused = admin.run(f'ALTER TRIGGER "{trigger}" ON hydradb_test.fx_edges RENAME TO renamed',
+                        error="cannot alter a pg_hydradb trigger on hydradb_test.fx_edges: it keeps the adjacency tables of graph fixed current")
+    require(any(line.startswith("ERROR:  55006:") for line in refused), refused)
     admin.run("ALTER TABLE hydradb_test.fx_edges RENAME TO fx_links")
     require(healthy() == (True, True), "renaming a source table stopped the graph")
     admin.run("ALTER TABLE hydradb_test.fx_links RENAME TO fx_edges")
@@ -1592,6 +1847,15 @@ def test_multi_table(admin):
     create("bad", vertex_tables, [{**works_at, "source": "company_slug"}], error="has type")
     create("bad", vertex_tables, [{**works_at, "key": "missing"}], error="does not exist")
     create("bad", vertex_tables + vertex_tables[:1], [], error="unique")
+    # No cap below the catalog's smallint table numbering: 65 tables of each kind register and query.
+    many_vertices = [{**vertex_tables[0], "label": f"person{i}"} for i in range(65)]
+    many_edges = [{**edge_tables[1], "label": f"knows{i}", "source_label": f"person{i}", "target_label": f"person{i}"}
+                  for i in range(65)]
+    create("many", many_vertices, many_edges)
+    reached = by_key(admin, "reachable_vertices", {"person64": 1}, options={"max_depth": 5}, graph="many")
+    require(sorted(item["key"] for item in reached["items"]) == [1, 2, 10], f"65-table graph walked wrong: {reached}")
+    admin.run("SELECT hydradb.drop_graph('many')")
+    create("bad", [{**vertex_tables[0], "label": f"p{i}"} for i in range(32768)], [], error="at most 32767")
     require(admin.run("SELECT count(*) FROM hydradb.graphs WHERE name = 'bad'") == ["0"], "failed registration left a graph row")
     create("org", vertex_tables, edge_tables)
     require(admin.run("SELECT to_regprocedure('hydradb.register_graph(text,regclass,regclass)') IS NULL") == ["t"], "register_graph still exists")
@@ -2189,6 +2453,8 @@ def test_dump_restore(admin):
           "a --clean restore and DROP EXTENSION CASCADE pass")
 
 
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--recovery", action="store_true")
@@ -2198,6 +2464,13 @@ def main():
         return
     with Session() as reader, Session() as writer:
         install_checks(writer)
+        import edge_order
+        edge_order.test_edge_caps_follow_label_and_key(writer)
+        edge_order.test_integer_edge_keys_rank_by_value(writer)
+        edge_order.test_text_edge_keys_rank_bytewise(writer)
+        edge_order.test_edge_ranking_respects_the_requested_direction(writer)
+        edge_order.test_edge_cap_reports_truncation_only_when_it_cuts(writer)
+        edge_order.test_capped_edge_identity_is_independent_of_endpoint_order(writer)
         test_queries(reader)
         test_limits(reader)
         test_mutations(reader, writer)
@@ -2208,6 +2481,22 @@ def main():
         test_permissions(writer)
         test_registration_owner(writer)
         test_cached_definitions(writer)
+        test_trigger_replacement_registration_race(writer)
+        test_trigger_replacement_registration_race(writer, "REPEATABLE READ")
+        test_trigger_replacement_registration_race(writer, "REPEATABLE READ", leftover=True)
+        test_trigger_replacement_registration_race(writer, "SERIALIZABLE")
+        test_trigger_replacement_after_refresh(writer)
+        test_trigger_replacement_after_refresh(writer, "SERIALIZABLE")
+        test_trigger_replacement_after_refresh(writer, blocked=True)
+        test_trigger_replacement_after_refresh(writer, "SERIALIZABLE", blocked=True)
+        test_trigger_definition_requires_refresh(writer)
+        test_trigger_definition_requires_refresh(writer, timing="BEFORE", event="INSERT")
+        test_trigger_definition_requires_refresh(writer, bypass_ddl=True)
+        test_trigger_definition_requires_refresh(writer, timing="BEFORE", event="INSERT", bypass_ddl=True)
+        test_unmanaged_trigger_replacement(writer)
+        test_registration_over_leftover_triggers(writer)
+        test_healthy_refresh(writer)
+        test_replaced_trigger_requires_refresh(writer)
         test_refresh_restores_triggers(writer)
         test_registration_race(writer)
         test_cast_sensitive_sources(writer)

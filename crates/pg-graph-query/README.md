@@ -21,6 +21,16 @@ order, target vertex order, then edge ID. `GraphRead::vertices` and
 false: it loads sort keys only on demand, so its `loaded_edges` returns edges by
 edge ID, and the traversals sort a layer by these orders only when a limit cuts
 it. Both-direction adjacency emits a self-loop once.
+
+Edge selection uses `GraphRead::edge_order_key`, whose default requires
+resident endpoint sort keys and preserves the CSR source/target/ID order above.
+A lazy adapter supplies its own key from loaded
+edge data without loading endpoint sort keys: pg_hydradb uses the edge's table
+label and key, as its reference specifies. Both traversal implementations break
+tied ranking keys by internal edge ID. The ordered implementation ranks every
+edge candidate; the lazy implementation ranks only cut layers. Vertex ordering
+is unchanged.
+
 All endpoints exist. Missing lookup IDs return `None`, and missing adjacency
 IDs yield an empty iterator. Reads take `&self` and never change the graph; a
 graph that loads on demand loads only in `load_edges` and `sort_by_order`, which
@@ -52,12 +62,12 @@ filter applies before any expansion.
 
 ## Budgets and interruption
 
-The default depth is 5; its hard ceiling is 255. The vertex and edge defaults
-and hard ceilings are 20,000 and 5,000. The seed list default is 32, with a
-hard ceiling of 128. The adjacency-work default is 1,000,000 visits
-with a hard ceiling of 10,000,000. The result-byte default is 8 MiB with a hard
-ceiling of 64 MiB. Zero edge, work and byte budgets are supported; the vertex
-and input-list budgets must be positive.
+The defaults are depth 5, 20,000 vertices, 5,000 edges, 32 seeds, 1,000,000
+adjacency visits and 8 MiB of result. Only the result-byte budget has a hard
+ceiling, 64 MiB (`MAX_RESULT_BYTES`), because it bounds memory; the others are
+the caller's to raise, and the adapter's own byte budget bounds what a query
+loads. Zero edge, work and byte budgets are supported; the vertex and
+input-list budgets must be positive.
 
 Work counts every examined adjacency entry, even when its type is filtered
 out. Both-direction traversal can examine an edge from each endpoint.
@@ -84,9 +94,9 @@ and `algo.MSpaths` (`src/shard/path_procedure.rs`), lists simple paths over
 structural edges `(kind, source, target)`, breadth first, then expands each
 path into its parallel relationships and selects by length, vertex IDs and
 relationship. Its options are snake_case: `edge_kinds` (empty follows every
-kind), `direction`, `max_depth` (default 16, ceiling 255), `paths_per_pair`
+kind), `direction`, `max_depth` (default 16, no ceiling), `paths_per_pair`
 (default 1; 0 keeps every shortest path), `max_paths`, `unordered_pairs`,
-`balance_parallel_edges` and the work limits. With targets it makes one
+`balance_parallel_edges`, `max_search_bytes` (default 128 MiB, ceiling 512 MiB: everything the search holds at once, from the relationships it scans to the paths it builds, charged by size before it is allocated) and the work limits. With targets it makes one
 breadth-first pass, back from the targets: that pass scans every vertex within
 `max_depth - 1` hops of a target, so it sees every relationship a path can use,
 and the successor lists come from it. Without targets it walks out from the

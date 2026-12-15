@@ -22,6 +22,9 @@ use super::*;
 use crate::query::path_procedure::{NativeDegreeProcedure, NativeDegreeValue};
 use crate::{QueryResultSet, QueryRow, QueryValue};
 
+/// Pair counters consumed before yielding to other queries.
+const NATIVE_DEGREE_COUNTER_BATCH_SIZE: usize = 256;
+
 /// Vertices whose metadata is read concurrently while ranked candidates are
 /// checked for the label.
 const NATIVE_DEGREE_HYDRATION_BATCH_SIZE: usize = 256;
@@ -339,27 +342,39 @@ impl GraphShard {
                 )
             })
             .await?;
+        // One deadline/cancellation guard per bounded batch, not per pair.
+        // Large graphs commonly have millions of count=1 rows. Registering a
+        // timer and a pending-read span for each cached row adds avoidable work.
+        // Keep every row and the same snapshot, admission accounting and order.
         loop {
-            let Some(kv) = read
+            let exhausted = read
                 .budget
                 .read_only_io("native_degree_relationship_counts", async {
-                    Ok::<_, GraphError>(iter.next().await?)
+                    for _ in 0..NATIVE_DEGREE_COUNTER_BATCH_SIZE {
+                        read.budget.check("native_degree_relationship_counts")?;
+                        let Some(kv) = iter.next().await? else {
+                            return Ok(true);
+                        };
+                        self.charge_native_degree_records(scanned_records, 1)?;
+                        let key = String::from_utf8_lossy(&kv.key);
+                        let count = hydradb_graph_slate::counter::decode_counter(&key, &kv.value)?;
+                        if count <= 1 {
+                            continue;
+                        }
+                        let (src, dst) = parse_relationship_count_suffix(&key, &prefix)?;
+                        if edges.contains(src, dst) {
+                            rule.credit(degrees, src, dst, count - 1);
+                        }
+                    }
+                    Ok(false)
                 })
-                .await?
-            else {
+                .await?;
+            if exhausted {
                 break;
-            };
-            self.charge_native_degree_records(scanned_records, 1)?;
-            let key = String::from_utf8_lossy(&kv.key);
-            let count = decode_u64(&key, &kv.value)?;
-            if count <= 1 {
-                continue;
             }
-            let (src, dst) = parse_relationship_count_suffix(&key, &prefix)?;
-            if !edges.contains(src, dst) {
-                continue;
-            }
-            rule.credit(degrees, src, dst, count - 1);
+            // A hot iterator may never suspend. Give other requests and the
+            // cancellation/deadline tasks a chance to run after each batch.
+            tokio::task::yield_now().await;
         }
         self.ensure_native_degree_vertices(degrees.len())
     }

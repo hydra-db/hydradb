@@ -13,12 +13,12 @@ use std::time::{Duration, Instant};
 use deadpool::managed::{self, Metrics, Object, Pool, RecycleError, RecycleResult};
 use hydradb_protocol::bolt::{client_handshake, decode_summary, hello, logon_bearer, MessageReader, MessageWriter, ServerMessage, Summary};
 use hydradb_protocol::boltr::error::BoltError;
+use hydradb_proxy_core::types::NodeId;
 use prometheus::core::{Collector, Desc};
 use prometheus::proto::MetricFamily;
 use prometheus::{IntCounter, IntCounterVec, IntGaugeVec, Opts, Registry};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
-use turbolay_proxy_core::types::NodeId;
 
 /// Pool settings, the same for every node.
 #[derive(Clone, Debug)]
@@ -43,7 +43,7 @@ impl Default for PoolConfig {
             max_idle: Duration::from_secs(10 * 60),
             connect_timeout: Duration::from_secs(3),
             reset_timeout: Duration::from_secs(3),
-            user_agent: format!("turbolay-proxy/{}", env!("CARGO_PKG_VERSION")),
+            user_agent: format!("hydradb-proxy/{}", env!("CARGO_PKG_VERSION")),
         }
     }
 }
@@ -237,8 +237,8 @@ impl BackendPools {
         registry
             .register(Box::new(PoolGauges {
                 pools: Arc::clone(&pools),
-                connections: gauge("turbolay_proxy_pool_connections", "Backend connections, idle and in use."),
-                idle: gauge("turbolay_proxy_pool_idle_connections", "Idle backend connections."),
+                connections: gauge("hydradb_proxy_pool_connections", "Backend connections, idle and in use."),
+                idle: gauge("hydradb_proxy_pool_idle_connections", "Idle backend connections."),
             }))
             .expect("metric registered once");
         Self {
@@ -246,8 +246,8 @@ impl BackendPools {
             config,
             token,
             max_message,
-            opened: counter("turbolay_proxy_backend_connections_opened_total", "Backend connections opened."),
-            closed: counter("turbolay_proxy_backend_connections_closed_total", "Backend connections closed."),
+            opened: counter("hydradb_proxy_backend_connections_opened_total", "Backend connections opened."),
+            closed: counter("hydradb_proxy_backend_connections_closed_total", "Backend connections closed."),
         }
     }
 

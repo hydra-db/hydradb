@@ -80,8 +80,7 @@ impl GraphShard {
     /// scan over `(previous.base_sequence, base_sequence]`, resolved
     /// last-wins per `(src, dst)`. Reads only through the pinned snapshot, so
     /// an incremental and a full build at the same snapshot see the same
-    /// changes — the byte-identical-payload oracle in `src/tests.rs` depends
-    /// on exactly this.
+    /// changes.
     pub(crate) async fn xlog_delta_since(
         &self,
         snapshot: &GraphStorageSnapshot,
@@ -151,13 +150,29 @@ impl GraphShard {
     /// cycle wherever the builder holds the writer.
     pub(crate) async fn gc_topology_changelog_to(&self, generation: &crate::GraphIndexGeneration) -> Result<u64> {
         let cell_id = generation.cell_id.as_str();
-        let edge_type = generation.edge_type.as_str();
         self.ensure_write_authority(cell_id, "gc_topology_changelog")?;
         let _permit = self.acquire_gc_permit("gc_topology_changelog").await?;
-        let _writer = self.writer_lane(cell_id).lock().await;
+
+        self.storage.await_prior_write_durability().await?;
+        self.storage.refresh_writer_fence().await?;
+        // The mark is read and written in one transaction, so a pass can only
+        // raise it. A pass that planned from a read outside the transaction
+        // could commit after a pass for a newer generation and move the mark
+        // back below entries that pass deleted.
+        let deleted = self
+            .transact(cell_id, "gc_topology_changelog", || self.gc_topology_changelog_txn(generation))
+            .await?;
+        Ok(deleted as u64)
+    }
+
+    async fn gc_topology_changelog_txn(&self, generation: &crate::GraphIndexGeneration) -> Result<usize> {
+        let cell_id = generation.cell_id.as_str();
+        let edge_type = generation.edge_type.as_str();
+        let txn = self.storage.begin_scope_txn().await?;
+        self.validate_write_fence_txn(&txn, cell_id, "gc_topology_changelog").await?;
 
         let low_key = keys::xlog_low_water(cell_id, edge_type);
-        let low_water = match self.read_remote(&low_key).await? {
+        let low_water = match read_txn_remote(&txn, &low_key).await? {
             Some(value) => decode_u64(&low_key, &value)?,
             None => {
                 // Nothing to collect — but an absent floor also means the
@@ -169,11 +184,9 @@ impl GraphShard {
                 // epoch onward is conservative — anything older bootstraps
                 // exactly once more — and converges instead of degrading
                 // silently.
-                let repaired = self.current_epoch(cell_id).await?;
-                let mut batch = GraphWriteBatch::new();
-                batch.put(low_key.as_bytes(), encode_u64(repaired));
-                self.write_graph_batch_strict_with_cell_lock(cell_id, "gc_topology_changelog", batch)
-                    .await?;
+                let repaired = txn.seqnum();
+                txn.put(low_key.as_bytes(), encode_u64(repaired))?;
+                commit_txn_strict(txn, self.await_durable_writes).await?;
                 tracing::info!(
                     cell_id,
                     edge_type,
@@ -191,11 +204,14 @@ impl GraphShard {
         }
 
         let prefix = keys::xlog_type_prefix(cell_id, edge_type);
-        let mut iter = self
-            .storage
+        // Bounded above at the published base: the scan is a tracked read,
+        // and a write logs its entries above that base, outside the range, so
+        // only another pass can make this one conflict.
+        let upper = gc_through.saturating_add(1);
+        let mut iter = txn
             .scan_prefix_with_options(
                 prefix.as_bytes(),
-                Some(format!("{low_water:020}").into_bytes()),
+                format!("{low_water:020}").into_bytes()..format!("{upper:020}").into_bytes(),
                 &remote_scan_options(),
             )
             .await?;
@@ -205,9 +221,6 @@ impl GraphShard {
         while let Some(kv) = iter.next().await? {
             let key = String::from_utf8_lossy(&kv.key).into_owned();
             let (sequence, _, _) = parse_xlog_entry_key(&prefix, &key)?;
-            if sequence > gc_through {
-                break;
-            }
             last_sequence = sequence;
             dead_keys.push(key);
             if dead_keys.len() >= XLOG_GC_MAX_DELETES {
@@ -215,6 +228,7 @@ impl GraphShard {
                 break;
             }
         }
+        drop(iter);
 
         // Nothing dead: write nothing, not even a low-water advance. The
         // floor being lower than strictly necessary never breaks coverage,
@@ -227,18 +241,22 @@ impl GraphShard {
         // floor stays *at* that sequence (still retained), not past it; the
         // next pass resumes there. An uncapped pass covered everything
         // through `gc_through`.
-        let next_low = if capped { last_sequence } else { gc_through.saturating_add(1) };
-        let mut batch = GraphWriteBatch::new();
+        let next_low = if capped { last_sequence } else { upper };
         for key in &dead_keys {
-            batch.delete(key.as_bytes());
+            txn.delete(key.as_bytes())?;
         }
         if next_low > low_water {
-            batch.put(low_key.as_bytes(), encode_u64(next_low));
+            txn.put(low_key.as_bytes(), encode_u64(next_low))?;
         }
-        let deleted = dead_keys.len() as u64;
-        self.write_graph_batch_strict_with_cell_lock(cell_id, "gc_topology_changelog", batch)
-            .await?;
-        tracing::debug!(cell_id, edge_type, deleted, next_low, capped, "xlog GC advanced the low-water mark");
-        Ok(deleted)
+        commit_txn_strict(txn, self.await_durable_writes).await?;
+        tracing::debug!(
+            cell_id,
+            edge_type,
+            deleted = dead_keys.len(),
+            next_low,
+            capped,
+            "xlog GC advanced the low-water mark"
+        );
+        Ok(dead_keys.len())
     }
 }

@@ -325,18 +325,26 @@ where
         Some(entry.value.clone())
     }
 
-    pub(crate) fn get_latest_by(
+    pub(crate) fn get_latest_entry_by(
         &mut self,
+        predicate: impl FnMut(&K, &V) -> bool,
+        score: impl FnMut(&K, &V) -> StorageSequence,
+    ) -> Option<(K, V)> {
+        let (key, _) = self.peek_latest_entry_by(predicate, score)?;
+        self.get(&key).map(|value| (key, value))
+    }
+
+    /// Leaves recency untouched; a caller that uses the entry calls `get`.
+    pub(crate) fn peek_latest_entry_by(
+        &self,
         mut predicate: impl FnMut(&K, &V) -> bool,
         mut score: impl FnMut(&K, &V) -> StorageSequence,
-    ) -> Option<V> {
-        let key = self
-            .entries
+    ) -> Option<(K, V)> {
+        self.entries
             .iter()
             .filter(|(key, entry)| predicate(key, &entry.value))
             .max_by_key(|(key, entry)| score(key, &entry.value))
-            .map(|(key, _)| key.clone())?;
-        self.get(&key)
+            .map(|(key, entry)| (key.clone(), entry.value.clone()))
     }
 
     pub(crate) fn insert(&mut self, key: K, value: V, tenant: impl Into<String>, pinned: bool, metrics: &GraphCacheMetrics) -> Option<V> {

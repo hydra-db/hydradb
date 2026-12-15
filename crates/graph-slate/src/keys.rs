@@ -1,5 +1,9 @@
 use super::{RelationshipId, StorageSequence, VertexId};
 
+/// Immutable collection layout written by the offline BYOG importer.
+pub const CYPHER_ID_SEMANTICS: &str = "meta/cypher_id_semantics";
+pub const CYPHER_ID_PROPERTIES_V1: &[u8] = b"properties-v1";
+
 pub fn cell_prefix(cell_id: &str) -> String {
     format!("cell/{cell_id}/")
 }
@@ -43,6 +47,23 @@ pub fn vertex_label_version(cell_id: &str) -> String {
 
 pub fn last_relationship_id(cell_id: &str) -> String {
     format!("cell/{cell_id}/meta/last_relationship_id")
+}
+
+/// Keys that hold a high-water mark, folded by maximum rather than summed:
+/// the relationship-id mark, the label membership version, and each edge
+/// type's dirty mark and adjacency generation.
+pub fn is_high_water_mark(key: &[u8]) -> bool {
+    let Some(rest) = key.strip_prefix(b"cell/") else {
+        return false;
+    };
+    let Some(cell_end) = rest.iter().position(|byte| *byte == b'/') else {
+        return false;
+    };
+    let meta = &rest[cell_end..];
+    meta == b"/meta/last_relationship_id"
+        || meta == b"/meta/vertex_label_version"
+        || meta.starts_with(b"/meta/matrix_dirty/")
+        || meta.starts_with(b"/meta/adjacency_generation/")
 }
 
 pub fn matrix_dirty_prefix(cell_id: &str) -> String {

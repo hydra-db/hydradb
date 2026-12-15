@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        engine: [legacy, experimental]
+        engine: [legacy, experimental, datafusion]
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 120
     env:
@@ -89,7 +89,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/tck-aggregate"
           # Must reject missing/duplicate cases, wrong provenance, stale policy and failures.
           just tck-aggregate "$RUNNER_TEMP/tck-shards" "$RUNNER_TEMP/tck-aggregate"
-      - name: Require both execution jobs to succeed
+      - name: Require every corpus job to succeed
         if: always()
         env:
           CORPUS_RESULT: ${{ needs.corpus.result }}

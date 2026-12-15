@@ -10,10 +10,10 @@ use hydradb_protocol::bolt::{
 use hydradb_protocol::boltr::error::BoltError;
 use hydradb_protocol::boltr::types::{BoltDict, BoltValue};
 use hydradb_protocol::codes;
+use hydradb_proxy_core::types::Protocol;
+use hydradb_proxy_core::Placement;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
-use turbolay_proxy_core::types::Protocol;
-use turbolay_proxy_core::Placement;
 
 use crate::unit::UnitEnd;
 use crate::{Advertise, BoltProxy};
@@ -135,6 +135,14 @@ impl<P: Placement> BoltProxy<P> {
                 (State::Ready, sig::ROUTE) => {
                     self.router.metrics().route_requests.inc();
                     let request = decode_route(frame.body())?;
+                    if let Err(error) = self.resolver.resolve(request.db.as_deref()) {
+                        session
+                            .writer
+                            .send(&crate::resolve::database_failure(error, self.resolver.base_database()))
+                            .await?;
+                        state = State::Failed;
+                        continue;
+                    }
                     let table = BoltDict::from([("rt".to_string(), BoltValue::Dict(self.routing_table(request.db)))]);
                     session.writer.send(&success(table)).await?;
                 }

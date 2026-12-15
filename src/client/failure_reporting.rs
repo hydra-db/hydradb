@@ -30,13 +30,14 @@ fn bounded(value: &str, max: usize) -> String {
 }
 
 impl FailureObservation {
-    pub fn retained_bytes(request: &ClientQueryRequest, node_id: &str) -> usize {
+    pub fn retained_bytes(request: &ClientQueryRequest, node_id: &str, server_version: &str) -> usize {
         let strings = [
             request.query.as_str(),
             &request.query_id,
             &request.target.cell_id,
             request.target.scope.graph_id.as_str(),
             node_id,
+            server_version,
             request.correlation_id.as_deref().unwrap_or(""),
             request.caller_step.as_deref().unwrap_or(""),
         ];
@@ -70,6 +71,7 @@ impl FailureObservation {
         self,
         request: &ClientQueryRequest,
         node_id: &str,
+        server_version: &str,
         stage: QueryFailureStage,
         error: &GraphError,
     ) -> impl FnOnce() -> QueryFailureEvent + Send + 'static {
@@ -85,6 +87,7 @@ impl FailureObservation {
         let consistency = request.consistency;
         let read_epoch = request.read_epoch;
         let node_id = node_id.to_string();
+        let server_version = server_version.to_string();
         let error_class = error.class();
         let failure_reason = error.failure_reason();
         let error_operation = error.limit_operation();
@@ -103,7 +106,7 @@ impl FailureObservation {
                 ),
                 timestamp_unix_ms: now.as_millis().try_into().unwrap_or(u64::MAX),
                 node_id: bounded(&node_id, 256),
-                server_version: env!("CARGO_PKG_VERSION").to_string(),
+                server_version: bounded(&server_version, 128),
                 query_id: bounded(&query_id, 256),
                 protocol: protocol.to_string(),
                 query: bounded(&query, 16 * 1024),

@@ -159,3 +159,35 @@ async fn all_set_and_group_operators_share_numeric_keys_without_erasing_types() 
         QueryValue::Scalar(ScalarValue::Float("1.0".into()))
     );
 }
+
+#[tokio::test]
+async fn empty_input_materializes_fixed_nodes() {
+    let result = run("VALUE n = VALUE { MATCH (m:Hub) RETURN m LIMIT 1 } FOR x IN [] RETURN n, [n], count(*)").await;
+    assert_eq!(table(&result), rows![["#1010", "[#1010]", "0"]]);
+}
+
+#[tokio::test]
+async fn empty_input_materializes_fixed_relationships() {
+    let result = run("VALUE r = VALUE { MATCH (:Hub)-[r:HAS]->() RETURN r LIMIT 1 } FOR x IN [] RETURN r, [r], count(*)").await;
+    assert!(matches!(
+        &result.rows[0].values[0],
+        hydradb_cypher_engine::QueryValue::Relationship(_)
+    ));
+    assert_eq!(
+        result.rows[0].values[1],
+        hydradb_cypher_engine::QueryValue::List(vec![result.rows[0].values[0].clone()])
+    );
+    assert_eq!(result.rows[0].values[2], hydradb_cypher_engine::QueryValue::Count(0));
+}
+
+#[tokio::test]
+async fn scalar_subquery_identity_propagates_errors() {
+    let error = common::compat::refusal("WITH (VALUE { RETURN 1 / 0 AS v LIMIT 1 }).id AS k RETURN k").await;
+    assert!(error.contains("division"), "{error}");
+}
+
+#[tokio::test]
+async fn unchosen_scalar_subquery_identity_stays_lazy() {
+    let result = run("RETURN CASE WHEN true THEN 7 ELSE (VALUE { RETURN 1 / 0 AS v LIMIT 1 }).id END AS k").await;
+    assert_eq!(table(&result), rows![["7"]]);
+}
