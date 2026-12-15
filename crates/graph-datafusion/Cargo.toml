@@ -1,10 +1,10 @@
 [package]
+license = "Elastic-2.0"
 name = "hydradb-graph-datafusion"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 description = "DataFusion graph logical and physical execution extensions"
-license.workspace = true
 publish = false
 
 [dependencies]
@@ -13,5 +13,9 @@ datafusion = { workspace = true }
 futures = { workspace = true }
 hydradb-graph-plan = { path = "../graph-plan" }
 hydradb-graph-provider = { path = "../graph-provider" }
+hydradb-cypher-numeric = { path = "../cypher-numeric" }
 hydradb-graph-types = { path = "../graph-types" }
 sha2 = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

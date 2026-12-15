@@ -594,7 +594,6 @@ pub struct RelationshipImportResult {
     pub structural_edges_already_existed: u64,
 }
 
-#[cfg(feature = "opencypher")]
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RelationshipDeleteBatchResult {
     pub deleted: u64,

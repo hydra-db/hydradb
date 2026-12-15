@@ -9,20 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Public justfile lists only public tests.** Recipes for test suites that
-  are not in this tree moved to `tests.just`, which the public repo does not
-  ship. `just ci` no longer runs empty test targets.
-  ([issue 406](https://github.com/hydra-db/hydradb/issues/406))
-- **Thread stack default.** The image and the Helm chart now set
-  `RUST_MIN_STACK=33554432` (chart value `runtime.rustMinStack`). Without it,
-  a `0.4.x` node can abort with `has overflowed its stack` on a normal write.
-  ([issue 177](https://github.com/hydra-db/hydradb/issues/177))
-- **Local store writes after a restart.** With `CLOUD_PROVIDER=local`, a node
-  that was killed while it held the writer lease, or that took longer to stop
-  than `docker stop` allows, could not write again: every write failed with
-  `PutMode::Update not yet implemented by LocalFileSystem`, also after more
-  restarts. The local store now does conditional updates itself, so the new
-  process takes over the expired lease and writes continue (#318).
 - **Docker quickstart on Linux without sudo.** The README `docker run` now
   runs the node as your own user with one `.hydradb` mount, so it can read the
   `0600` token and you can delete everything it writes. The README also shows
@@ -35,11 +21,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   integer `id` now says that it needs an integer `id` property and shows an
   example. `count(n)` on a bare variable names the variable instead of
   listing literal forms.
-- **Version in logs and usage reports.** `graph-node` logged and reported
-  version `0.1.0` (a crate version). It now uses the release version.
-- **License metadata.** Every workspace crate declares `Elastic-2.0`,
-  `LICENSE` is the plain ELv2 text, and the image label
+- **License metadata.** `LICENSE` is the plain ELv2 text, and the image label
   `org.opencontainers.image.licenses` is `Elastic-2.0`, not `NOASSERTION`.
+
+## [0.6.0] - 2026-12-14
+
+### Added
+
+- Single-statement Bolt transactions for managed Neo4j driver APIs.
+- DataFusion-backed Cypher reads and mutations, with the DataFusion engine in
+  the openCypher conformance matrix.
+- Untyped relationship patterns, element functions, and numeric SET expressions.
+- Concurrent scope writes using SlateDB transactions.
+- Opt-in CORS for the HTTP query API, set with `GRAPH_HTTP_CORS_ORIGINS`.
+
+### Changed
+
+- Official images set `GRAPH_CYPHER_ENGINE=experimental`. Set
+  `GRAPH_CYPHER_ENGINE=legacy` to retain the previous engine selection.
+- The quickstart and examples connect over Bolt with a Neo4j driver. The HTTP
+  query API is unchanged.
+- The proxy binary, image entrypoint and crates are named `hydradb-proxy`. Proxy
+  settings use the `HYDRADB_PROXY_` prefix and proxy metrics the `hydradb_proxy_`
+  prefix. Bolt `tx_metadata` keys use only the `hydradb.` prefix.
+- Index, planner statistics and writer lease formats changed. Stores written by
+  0.5.0 are not compatible; start 0.6.0 on a fresh store and re-import.
+- Bound neighbor paging and shared scan accounting for limited traversals.
+- Keep bounded property-range scans when planner statistics lack a property count.
+- CSC-backed experimental expansion and cursor-based hop paging.
+- Batched indexer change hints and clearer indexer processing metrics.
+- Correct mutation clause barriers, dependent SET assignments, integer
+  aggregation, and signed numeric literals.
+- Preserve Bolt parameter privacy in preparation-failure logs.
+- `cypher-compat.md` documents `IN`, `IS NULL` and `IS NOT NULL` in `WHERE`, and
+  the source restriction on variable-length `MATCH`.
+  ([issue 375](https://github.com/hydra-db/hydradb/issues/375),
+  [issue 109](https://github.com/hydra-db/hydradb/issues/109))
+
+### Fixed
+
+- **Freshness errors are retryable.** The HTTP API returns `503` for freshness
+  errors instead of a client error, so clients can retry.
+  ([issue 122](https://github.com/hydra-db/hydradb/issues/122))
+- **Corruption and sparse-kernel errors are classified.** These now return a
+  server error class instead of a generic client error.
+  ([issue 214](https://github.com/hydra-db/hydradb/issues/214))
+- **UNION with comments.** A comment next to `UNION` no longer changes how the
+  query is split, and `UNION` inside a string or after `$`, `.` or `:` is not
+  treated as a separator.
+  ([issue 372](https://github.com/hydra-db/hydradb/issues/372))
+- **Indexer environment values.** `graph-indexer` trims its environment values
+  and treats an empty value as unset, like `graph-node`.
+  ([issue 263](https://github.com/hydra-db/hydradb/issues/263))
+- **TCK aggregation rejects blocked verdicts.** A blocked layer fails the
+  aggregate unless an earlier layer of the same case already failed.
+  ([issue 408](https://github.com/hydra-db/hydradb/issues/408))
+- **Public justfile lists only public tests.** `just ci` no longer runs empty
+  test targets.
+  ([issue 406](https://github.com/hydra-db/hydradb/issues/406))
+- **Thread stack default.** The image sets `RUST_MIN_STACK=33554432`. Without
+  it, a node could abort with `has overflowed its stack` on a normal write.
+  ([issue 177](https://github.com/hydra-db/hydradb/issues/177))
+- **Local store writes after a restart.** With `CLOUD_PROVIDER=local`, a node
+  that was killed while it held the writer lease, or that took longer to stop
+  than `docker stop` allows, could not write again: every write failed with
+  `PutMode::Update not yet implemented by LocalFileSystem`, also after more
+  restarts. The local store now does conditional updates itself, so the new
+  process takes over the expired lease and writes continue (#318).
 
 ## [0.5.0] - 2026-11-18
 
@@ -177,7 +225,8 @@ the Quint specification models, the Typst/interactive textbook, CI workflows, an
 editor/agent tooling configuration. Full source and the three public-facing docs
 above are included.
 
-[Unreleased]: https://github.com/hydra-db/hydradb/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/hydra-db/hydradb/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/hydra-db/hydradb/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/hydra-db/hydradb/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/hydra-db/hydradb/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/hydra-db/hydradb/compare/v0.2.0...v0.3.0

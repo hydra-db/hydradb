@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use super::gds_procedure::{is_gds_call, parse_gds_procedure, GdsProcedure};
+use super::procedure_lexer::{lex, parse_error as path_parse_error, Token};
 use crate::QueryFailureReason;
 use crate::{GraphError, QueryColumn, QueryFloat, Result, VertexId, VertexPropertyValue};
 
@@ -77,27 +77,6 @@ struct ParsedNativePathCall {
     config: BTreeMap<String, ConfigValue>,
     projections: Vec<NativePathProjection>,
 }
-
-/// Every `CALL algo.*` and `gds.*` call the engine answers natively, outside
-/// both Cypher planners.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum NativeProcedure {
-    Path(Box<NativePathProcedure>),
-    Degree(NativeDegreeProcedure),
-    Gds(GdsProcedure),
-}
-
-impl NativeProcedure {
-    pub(crate) fn procedure_name(&self) -> &'static str {
-        match self {
-            Self::Path(procedure) => procedure.kind.procedure_name(),
-            Self::Degree(_) => NATIVE_DEGREE_PROCEDURE_NAME,
-            Self::Gds(procedure) => procedure.call.procedure_name(),
-        }
-    }
-}
-
-const NATIVE_DEGREE_PROCEDURE_NAME: &str = "algo.degree";
 
 /// `CALL algo.degree({label, relTypes, relDirection, neighborLabel, minDegree, limit})
 /// YIELD node, degree RETURN ...`.
@@ -177,51 +156,10 @@ impl NativeDegreeProcedure {
     }
 }
 
-/// Whether the query is a `CALL algo.*` or a `gds.*` call, which neither
-/// Cypher planner sees.
-pub(crate) fn is_native_path_procedure(query: &str) -> bool {
-    is_algo_procedure(query) || is_gds_call(query)
-}
-
-fn is_algo_procedure(query: &str) -> bool {
+pub(super) fn is_algo_procedure(query: &str) -> bool {
     let query = query.trim_start();
     query.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("CALL"))
         && query[4..].trim_start().to_ascii_lowercase().starts_with("algo.")
-}
-
-/// Parse any natively executed `CALL algo.*` procedure or `gds.*` call.
-/// `None` means the query is not one, and belongs to a Cypher planner.
-pub(crate) fn parse_native_procedure(
-    query: &str,
-    parameters: &BTreeMap<String, VertexPropertyValue>,
-    max_traversal_hops: u8,
-) -> Result<Option<NativeProcedure>> {
-    if is_gds_call(query) {
-        return parse_gds_procedure(query, parameters).map(|procedure| Some(NativeProcedure::Gds(procedure)));
-    }
-    if let Some(degree) = parse_native_degree_procedure(query, parameters)? {
-        return Ok(Some(NativeProcedure::Degree(degree)));
-    }
-    Ok(parse_native_path_procedure(query, parameters, max_traversal_hops)?.map(|procedure| NativeProcedure::Path(Box::new(procedure))))
-}
-
-/// The result columns of a native procedure, known before execution so Bolt
-/// can send them with the RUN response.
-#[cfg(feature = "client-api")]
-pub(crate) fn parse_native_procedure_columns(query: &str) -> Result<Option<Vec<QueryColumn>>> {
-    if is_gds_call(query) {
-        return parse_gds_procedure(query, &BTreeMap::new()).map(|procedure| Some(procedure.columns()));
-    }
-    if let Some(parsed) = parse_native_degree_call(query)? {
-        return Ok(Some(
-            parsed
-                .projections
-                .into_iter()
-                .map(|projection| QueryColumn::new(projection.column))
-                .collect(),
-        ));
-    }
-    parse_native_path_procedure_columns(query)
 }
 
 pub(crate) fn parse_native_path_procedure(
@@ -251,9 +189,9 @@ pub(crate) fn parse_native_path_procedure(
             (source, None, None, None, false)
         }
         NativePathProcedureKind::MultiSource => {
-            let source_selector = required_selector(&config, "source")?;
-            let target_selector = optional_selector(&config, "target", &source_selector)?;
-            let pairwise = config_bool(&config, "pairwise")?.unwrap_or(false);
+            let source_selector = required_selector(&config, "source", parameters)?;
+            let target_selector = optional_selector(&config, "target", &source_selector, parameters)?;
+            let pairwise = config_bool(&config, "pairwise", parameters)?.unwrap_or(false);
             if pairwise && target_selector.is_none() {
                 return path_parse_error("algo.MSpaths pairwise mode requires targetValues");
             }
@@ -294,7 +232,7 @@ pub(crate) fn parse_native_path_procedure(
     let weight_property = config_string(&config, "weightProp", parameters)?;
     let cost_property = config_string(&config, "costProp", parameters)?;
     let max_cost = config_number(&config, "maxCost", parameters)?.map(QueryFloat);
-    let fair_relationship_variants = config_bool(&config, "fairRelationshipVariants")?.unwrap_or(false);
+    let fair_relationship_variants = config_bool(&config, "fairRelationshipVariants", parameters)?.unwrap_or(false);
     if fair_relationship_variants && (kind != NativePathProcedureKind::MultiSource || !pairwise) {
         return path_parse_error("fairRelationshipVariants is only supported by pairwise algo.MSpaths");
     }
@@ -406,7 +344,21 @@ struct ParsedNativeDegreeCall {
     projections: Vec<NativeDegreeProjection>,
 }
 
-fn parse_native_degree_procedure(query: &str, parameters: &BTreeMap<String, VertexPropertyValue>) -> Result<Option<NativeDegreeProcedure>> {
+#[cfg(feature = "client-api")]
+pub(super) fn parse_native_degree_procedure_columns(query: &str) -> Result<Option<Vec<QueryColumn>>> {
+    Ok(parse_native_degree_call(query)?.map(|parsed| {
+        parsed
+            .projections
+            .into_iter()
+            .map(|projection| QueryColumn::new(projection.column))
+            .collect()
+    }))
+}
+
+pub(super) fn parse_native_degree_procedure(
+    query: &str,
+    parameters: &BTreeMap<String, VertexPropertyValue>,
+) -> Result<Option<NativeDegreeProcedure>> {
     let Some(ParsedNativeDegreeCall { config, projections }) = parse_native_degree_call(query)? else {
         return Ok(None);
     };
@@ -526,8 +478,12 @@ fn parse_native_degree_call(query: &str) -> Result<Option<ParsedNativeDegreeCall
     Ok(Some(ParsedNativeDegreeCall { config, projections }))
 }
 
-fn required_selector(config: &BTreeMap<String, ConfigValue>, prefix: &str) -> Result<NativePathNodeSelector> {
-    optional_selector_parts(config, prefix, None)?.ok_or_else(|| GraphError::MissingQueryParameter {
+fn required_selector(
+    config: &BTreeMap<String, ConfigValue>,
+    prefix: &str,
+    parameters: &BTreeMap<String, VertexPropertyValue>,
+) -> Result<NativePathNodeSelector> {
+    optional_selector_parts(config, prefix, None, parameters)?.ok_or_else(|| GraphError::MissingQueryParameter {
         dialect: "OpenCypher",
         name: format!("{prefix}Values"),
     })
@@ -537,14 +493,16 @@ fn optional_selector(
     config: &BTreeMap<String, ConfigValue>,
     prefix: &str,
     defaults: &NativePathNodeSelector,
+    parameters: &BTreeMap<String, VertexPropertyValue>,
 ) -> Result<Option<NativePathNodeSelector>> {
-    optional_selector_parts(config, prefix, Some(defaults))
+    optional_selector_parts(config, prefix, Some(defaults), parameters)
 }
 
 fn optional_selector_parts(
     config: &BTreeMap<String, ConfigValue>,
     prefix: &str,
     defaults: Option<&NativePathNodeSelector>,
+    parameters: &BTreeMap<String, VertexPropertyValue>,
 ) -> Result<Option<NativePathNodeSelector>> {
     let values_key = format!("{prefix}Values");
     let Some(values) = config_string_list(config, &values_key)? else {
@@ -563,13 +521,13 @@ fn optional_selector_parts(
     }
     let label_key = format!("{prefix}Label");
     let property_key = format!("{prefix}Property");
-    let label = config_literal_string(config, &label_key)?
+    let label = config_string(config, &label_key, parameters)?
         .or_else(|| defaults.map(|selector| selector.label.clone()))
         .ok_or_else(|| GraphError::MissingQueryParameter {
             dialect: "OpenCypher",
             name: label_key,
         })?;
-    let property = config_literal_string(config, &property_key)?
+    let property = config_string(config, &property_key, parameters)?
         .or_else(|| defaults.map(|selector| selector.property.clone()))
         .ok_or_else(|| GraphError::MissingQueryParameter {
             dialect: "OpenCypher",
@@ -580,19 +538,23 @@ fn optional_selector_parts(
     Ok(Some(NativePathNodeSelector { label, property, values }))
 }
 
-fn config_literal_string(config: &BTreeMap<String, ConfigValue>, key: &str) -> Result<Option<String>> {
-    match config.get(key) {
-        None | Some(ConfigValue::Null) => Ok(None),
-        Some(ConfigValue::String(value)) => Ok(Some(value.clone())),
-        Some(_) => path_parse_error(format!("{key} must be a string literal")),
-    }
-}
-
-fn config_bool(config: &BTreeMap<String, ConfigValue>, key: &str) -> Result<Option<bool>> {
+fn config_bool(
+    config: &BTreeMap<String, ConfigValue>,
+    key: &str,
+    parameters: &BTreeMap<String, VertexPropertyValue>,
+) -> Result<Option<bool>> {
     match config.get(key) {
         None | Some(ConfigValue::Null) => Ok(None),
         Some(ConfigValue::Identifier(value)) if value.eq_ignore_ascii_case("true") => Ok(Some(true)),
         Some(ConfigValue::Identifier(value)) if value.eq_ignore_ascii_case("false") => Ok(Some(false)),
+        Some(ConfigValue::Parameter(parameter)) => match parameters.get(parameter) {
+            Some(VertexPropertyValue::Bool(value)) => Ok(Some(*value)),
+            Some(_) => path_parse_error(format!("{key} parameter must be a boolean")),
+            None => Err(GraphError::MissingQueryParameter {
+                dialect: "OpenCypher",
+                name: parameter.clone(),
+            }),
+        },
         Some(_) => path_parse_error(format!("{key} must be true or false")),
     }
 }
@@ -745,27 +707,6 @@ fn config_number(
     Ok(Some(value))
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum Token {
-    Identifier(String),
-    /// A name in backticks, never a keyword; a doubled backtick inside is one.
-    QuotedIdentifier(String),
-    Parameter(String),
-    String(String),
-    Integer(i64),
-    Float(f64),
-    LeftParen,
-    RightParen,
-    LeftBrace,
-    RightBrace,
-    LeftBracket,
-    RightBracket,
-    Colon,
-    Comma,
-    Dot,
-    Semicolon,
-}
-
 struct Parser {
     tokens: Vec<Token>,
     offset: usize,
@@ -907,149 +848,4 @@ impl Parser {
             path_parse_error("unexpected tokens after native path procedure")
         }
     }
-}
-
-pub(super) fn lex(query: &str) -> Result<Vec<Token>> {
-    let chars = query.char_indices().collect::<Vec<_>>();
-    let mut tokens = Vec::new();
-    let mut cursor = 0;
-    while cursor < chars.len() {
-        let (byte, ch) = chars[cursor];
-        if ch.is_ascii_whitespace() {
-            cursor += 1;
-            continue;
-        }
-        let punctuation = match ch {
-            '(' => Some(Token::LeftParen),
-            ')' => Some(Token::RightParen),
-            '{' => Some(Token::LeftBrace),
-            '}' => Some(Token::RightBrace),
-            '[' => Some(Token::LeftBracket),
-            ']' => Some(Token::RightBracket),
-            ':' => Some(Token::Colon),
-            ',' => Some(Token::Comma),
-            '.' => Some(Token::Dot),
-            ';' => Some(Token::Semicolon),
-            _ => None,
-        };
-        if let Some(token) = punctuation {
-            tokens.push(token);
-            cursor += 1;
-            continue;
-        }
-        if ch == '\'' || ch == '"' {
-            let quote = ch;
-            let mut value = String::new();
-            cursor += 1;
-            let mut closed = false;
-            while cursor < chars.len() {
-                let (_, current) = chars[cursor];
-                cursor += 1;
-                if current == quote {
-                    closed = true;
-                    break;
-                }
-                if current == '\\' {
-                    let Some((_, escaped)) = chars.get(cursor).copied() else {
-                        return path_parse_error("unterminated string escape");
-                    };
-                    cursor += 1;
-                    value.push(escaped);
-                } else {
-                    value.push(current);
-                }
-            }
-            if !closed {
-                return path_parse_error("unterminated string literal");
-            }
-            tokens.push(Token::String(value));
-            continue;
-        }
-        if ch == '`' {
-            let mut value = String::new();
-            cursor += 1;
-            loop {
-                let Some((_, current)) = chars.get(cursor).copied() else {
-                    return path_parse_error("unterminated quoted name");
-                };
-                cursor += 1;
-                if current != '`' {
-                    value.push(current);
-                } else if chars.get(cursor).is_some_and(|(_, next)| *next == '`') {
-                    cursor += 1;
-                    value.push('`');
-                } else {
-                    break;
-                }
-            }
-            tokens.push(Token::QuotedIdentifier(value));
-            continue;
-        }
-        if ch == '$' {
-            let start = byte + 1;
-            cursor += 1;
-            let end = consume_identifier(query, &chars, &mut cursor, start)?;
-            tokens.push(Token::Parameter(query[start..end].to_string()));
-            continue;
-        }
-        if ch.is_ascii_alphabetic() || ch == '_' {
-            let start = byte;
-            cursor += 1;
-            let end = consume_identifier(query, &chars, &mut cursor, start)?;
-            tokens.push(Token::Identifier(query[start..end].to_string()));
-            continue;
-        }
-        if ch.is_ascii_digit() || ch == '-' {
-            let start = byte;
-            cursor += 1;
-            let mut saw_dot = false;
-            while cursor < chars.len() {
-                let (_, current) = chars[cursor];
-                if current == '.' && !saw_dot {
-                    saw_dot = true;
-                    cursor += 1;
-                } else if current.is_ascii_digit() {
-                    cursor += 1;
-                } else {
-                    break;
-                }
-            }
-            let end = chars.get(cursor).map_or(query.len(), |(byte, _)| *byte);
-            let raw = &query[start..end];
-            if saw_dot {
-                let value = raw.parse::<f64>().map_err(|_| GraphError::QueryParse {
-                    dialect: "OpenCypher",
-                    reason: format!("invalid number {raw}"),
-                })?;
-                tokens.push(Token::Float(value));
-            } else {
-                let value = raw.parse::<i64>().map_err(|_| GraphError::QueryParse {
-                    dialect: "OpenCypher",
-                    reason: format!("invalid integer {raw}"),
-                })?;
-                tokens.push(Token::Integer(value));
-            }
-            continue;
-        }
-        return path_parse_error(format!("unexpected character {ch:?}"));
-    }
-    Ok(tokens)
-}
-
-fn consume_identifier(query: &str, chars: &[(usize, char)], cursor: &mut usize, start: usize) -> Result<usize> {
-    while *cursor < chars.len() && (chars[*cursor].1.is_ascii_alphanumeric() || chars[*cursor].1 == '_') {
-        *cursor += 1;
-    }
-    let end = chars.get(*cursor).map_or(query.len(), |(byte, _)| *byte);
-    if end == start {
-        return path_parse_error("expected identifier");
-    }
-    Ok(end)
-}
-
-fn path_parse_error<T>(reason: impl Into<String>) -> Result<T> {
-    Err(GraphError::QueryParse {
-        dialect: "OpenCypher",
-        reason: reason.into(),
-    })
 }

@@ -3,11 +3,10 @@ use futures::{stream, StreamExt as _, TryStreamExt as _};
 use slatedb::bytes::Bytes;
 use slatedb::config::ReadOptions;
 use slatedb::DbTransaction;
-#[cfg(feature = "datafusion-cypher-engine")]
-use slatedb::IsolationLevel;
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "datafusion-cypher-engine")]
 use std::sync::Arc;
+use tracing::Instrument as _;
 
 pub const RELATIONSHIP_IMPORT_READ_CONCURRENCY: usize = 32;
 pub const OWNED_RELATIONSHIP_HEAD_PREFIX: &str = "__hydradb_owned_rel_set_";
@@ -217,7 +216,7 @@ pub async fn apply_vertex_metadata_update_txn(
     vertex_id: VertexId,
     previous: Option<&VertexMetadata>,
     next: &VertexMetadata,
-    _epoch: StorageSequence,
+    epoch: StorageSequence,
     generations: &mut WriteBackGenerations,
 ) -> Result<(u64, u64)> {
     let mut protected = None;
@@ -246,7 +245,7 @@ pub async fn apply_vertex_metadata_update_txn(
         }
     }
     if redirected.is_empty() {
-        return put_vertex_record_and_indexes_txn(txn, cell_id, vertex_id, stored, next);
+        return put_vertex_record_and_indexes_txn(txn, cell_id, vertex_id, stored, next, epoch);
     }
     let mut record = next.clone();
     for (property, _, _) in &redirected {
@@ -259,7 +258,7 @@ pub async fn apply_vertex_metadata_update_txn(
     let (mut puts, mut deletes) = if previous == Some(&record) {
         (0, 0)
     } else {
-        put_vertex_record_and_indexes_txn(txn, cell_id, vertex_id, stored, &record)?
+        put_vertex_record_and_indexes_txn(txn, cell_id, vertex_id, stored, &record, epoch)?
     };
     let vertex_ref = encode_u64(vertex_id);
     for (property, value, generation) in redirected {
@@ -373,6 +372,7 @@ fn put_vertex_record_and_indexes_txn(
     vertex_id: VertexId,
     previous: &VertexMetadata,
     next: &VertexMetadata,
+    epoch: StorageSequence,
 ) -> Result<(u64, u64)> {
     let vertex_key = keys::vertex(cell_id, vertex_id);
     // The canonical record is the vertex's membership, so clearing its last
@@ -382,7 +382,7 @@ fn put_vertex_record_and_indexes_txn(
     let (mut puts, mut deletes) = (0_u64, 0_u64);
     let vertex_ref = encode_u64(vertex_id);
     if previous.labels != next.labels {
-        bump_vertex_label_version_txn(txn, cell_id)?;
+        bump_vertex_label_version_txn(txn, cell_id, epoch)?;
     }
     for label in previous.labels.difference(&next.labels) {
         txn.delete(keys::vertex_label(cell_id, label, vertex_id).as_bytes())?;
@@ -433,9 +433,10 @@ pub async fn delete_vertex_record_txn(
     cell_id: &str,
     vertex_id: VertexId,
     previous: &VertexMetadata,
+    epoch: StorageSequence,
     generations: &mut WriteBackGenerations,
 ) -> Result<()> {
-    delete_vertex_metadata_indexes_txn(txn, cell_id, vertex_id, previous)?;
+    delete_vertex_metadata_indexes_txn(txn, cell_id, vertex_id, previous, epoch)?;
     let values = write_back_values_txn(txn, cell_id, vertex_id).await?;
     remove_write_back_properties_txn(txn, cell_id, vertex_id, &values, generations).await?;
     txn.delete(keys::vertex(cell_id, vertex_id).as_bytes())?;
@@ -558,32 +559,62 @@ pub async fn ensure_vertex_records_txn(
     Ok(created)
 }
 
+/// Which `(vertex, label)` pairs hold in this transaction's snapshot, read
+/// from the label index rather than from the vertex records.
+///
+/// A label entry exists exactly while the vertex's record exists and carries
+/// that label: every record write diffs the entries
+/// (`put_vertex_record_and_indexes_txn`), every delete removes them
+/// (`delete_vertex_record_txn`), and the offline image writes both. Reading
+/// the entry therefore proves what reading the record would, but the read
+/// conflicts only with writes that change that membership (a delete or a
+/// label change). A concurrent property update rewrites the record and leaves
+/// the entries alone, so it no longer makes the reader retry.
+pub async fn vertices_with_labels_txn(
+    txn: &DbTransaction,
+    cell_id: &str,
+    pairs: Vec<(VertexId, &str)>,
+) -> Result<BTreeSet<(VertexId, String)>> {
+    let mut by_key = BTreeMap::<String, (VertexId, String)>::new();
+    for (vertex, label) in pairs {
+        by_key.insert(keys::vertex_label(cell_id, label, vertex), (vertex, label.to_string()));
+    }
+    let present = read_txn_remote_many(txn, by_key.keys().cloned().collect::<Vec<_>>()).await?;
+    let mut held = BTreeSet::new();
+    for (key, pair) in by_key {
+        if matches!(present.get(&key), Some(Some(_))) {
+            held.insert(pair);
+        }
+    }
+    Ok(held)
+}
+
 /// Decodes a canonical vertex read: `None` when the vertex has no record.
 pub fn decode_vertex_record(key: &str, value: Option<&Bytes>) -> Result<Option<VertexMetadata>> {
     value.map(|value| decode_vertex_metadata(key, value)).transpose()
 }
 
-/// Move the cell's label membership version ([`keys::vertex_label_version`])
-/// to this transaction's start sequence. Every helper that puts or deletes
-/// a label index entry calls it, so no writer can change membership without
-/// it.
+/// Raise the cell's label membership version ([`keys::vertex_label_version`])
+/// to this transaction's commit epoch. Every helper that puts or deletes a
+/// label index entry calls it, so no writer can change membership without it.
 ///
-/// The start sequence needs no read and still strictly increases across
-/// committed label changes of a cell: two transactions that both put this
-/// key conflict unless the second began after the first committed, and so
-/// past its commit sequence. The label writers of a cell already hold its
-/// writer lane, so that conflict adds no aborts. Repeated puts in one
-/// transaction coalesce in its write batch, so a batch commits one version
-/// key however many vertices it relabels; each call still costs a batch
-/// insert, the same as one label entry.
-fn bump_vertex_label_version_txn(txn: &DbTransaction, cell_id: &str) -> Result<()> {
-    txn.put(keys::vertex_label_version(cell_id).as_bytes(), encode_u64(txn.seqnum()).as_slice())?;
-    Ok(())
+/// The version is a high-water mark, raised without conflict tracking: label
+/// writers of one cell run concurrently and must not conflict on it. Commits
+/// land in epoch order, so a snapshot's version is the epoch of the last
+/// label change it holds, and two snapshots with different members differ.
+fn bump_vertex_label_version_txn(txn: &DbTransaction, cell_id: &str, epoch: StorageSequence) -> Result<()> {
+    crate::counter::raise_counter_txn(txn, &keys::vertex_label_version(cell_id), epoch)
 }
 
-pub fn put_vertex_metadata_indexes_txn(txn: &DbTransaction, cell_id: &str, vertex_id: VertexId, metadata: &VertexMetadata) -> Result<()> {
+pub fn put_vertex_metadata_indexes_txn(
+    txn: &DbTransaction,
+    cell_id: &str,
+    vertex_id: VertexId,
+    metadata: &VertexMetadata,
+    epoch: StorageSequence,
+) -> Result<()> {
     if !metadata.labels.is_empty() {
-        bump_vertex_label_version_txn(txn, cell_id)?;
+        bump_vertex_label_version_txn(txn, cell_id, epoch)?;
     }
     for label in &metadata.labels {
         txn.put(
@@ -608,9 +639,10 @@ pub fn delete_vertex_metadata_indexes_txn(
     cell_id: &str,
     vertex_id: VertexId,
     metadata: &VertexMetadata,
+    epoch: StorageSequence,
 ) -> Result<()> {
     if !metadata.labels.is_empty() {
-        bump_vertex_label_version_txn(txn, cell_id)?;
+        bump_vertex_label_version_txn(txn, cell_id, epoch)?;
     }
     for label in &metadata.labels {
         txn.delete(keys::vertex_label(cell_id, label, vertex_id).as_bytes())?;
@@ -680,6 +712,30 @@ pub fn put_edge_metadata_indexes_txn(txn: &DbTransaction, target: EdgeMetadataTa
 /// duplicate invalidates it (see the index hooks below).
 pub const RELATIONSHIP_IDENTITY_PROPERTY: &str = "id";
 
+/// The `rmerge_idx` pointer key for the identity `metadata` carries on these
+/// endpoints, or `None` when it carries no indexable identity. The index
+/// hooks below invalidate exactly this key, and the MERGE path writes it.
+pub fn relationship_merge_pointer_key(
+    cell_id: &str,
+    edge_type: &str,
+    src: VertexId,
+    dst: VertexId,
+    metadata: &EdgeMetadata,
+) -> Option<String> {
+    let value = metadata
+        .properties
+        .get(RELATIONSHIP_IDENTITY_PROPERTY)
+        .filter(|value| value.is_scalar_indexable())?;
+    Some(keys::relationship_merge_index(
+        cell_id,
+        edge_type,
+        RELATIONSHIP_IDENTITY_PROPERTY,
+        &encode_vertex_property_value_key(value),
+        src,
+        dst,
+    ))
+}
+
 pub fn put_relationship_property_indexes_txn(txn: &DbTransaction, record: &RelationshipRecord) -> Result<()> {
     for (property, value) in &record.metadata.properties {
         if !value.is_scalar_indexable() {
@@ -706,23 +762,8 @@ pub fn put_relationship_property_indexes_txn(txn: &DbTransaction, record: &Relat
     // the identity is still unique; the MERGE path's deferred pointer writes
     // run after these hooks and overrule this delete inside its own
     // transaction.
-    if let Some(value) = record
-        .metadata
-        .properties
-        .get(RELATIONSHIP_IDENTITY_PROPERTY)
-        .filter(|value| value.is_scalar_indexable())
-    {
-        txn.delete(
-            keys::relationship_merge_index(
-                &record.cell_id,
-                &record.edge_type,
-                RELATIONSHIP_IDENTITY_PROPERTY,
-                &encode_vertex_property_value_key(value),
-                record.src,
-                record.dst,
-            )
-            .as_bytes(),
-        )?;
+    if let Some(pointer) = relationship_merge_pointer_key(&record.cell_id, &record.edge_type, record.src, record.dst, &record.metadata) {
+        txn.delete(pointer.as_bytes())?;
     }
     Ok(())
 }
@@ -769,18 +810,13 @@ pub fn relationship_import_uncached_read_options() -> ReadOptions {
     remote_read_options_for_expected_items(u64::MAX)
 }
 
-pub fn counter_value(values: &BTreeMap<String, Option<Bytes>>, key: &str, fresh_cell: bool) -> Result<u64> {
-    if fresh_cell {
-        return Ok(0);
-    }
-    match values.get(key) {
-        Some(Some(value)) => decode_u64(key, value),
-        Some(None) => Ok(0),
-        None => Err(GraphError::CorruptValue {
-            key: key.to_string(),
-            reason: "batched counter read did not include the requested key".to_string(),
-        }),
-    }
+/// Options for the relationship scans a write makes: the MERGE identity scan
+/// and the delete survivor check. As for point reads, a write of at most
+/// `MAX_CACHED_REMOTE_ITEMS` items admits the blocks it reads, so the next
+/// write of the same pairs finds them cached; a bulk write reads uncached, so
+/// it cannot sweep the cache. The durability filter is the transaction's.
+pub fn relationship_scan_options(expected_items: usize) -> slatedb::config::ScanOptions {
+    slatedb::config::ScanOptions::default().with_cache_blocks(expected_items as u64 <= crate::codec::MAX_CACHED_REMOTE_ITEMS)
 }
 
 /// The counter's id after `current`. Every relationship id the store assigns
@@ -792,44 +828,6 @@ pub fn next_relationship_id(current: RelationshipId, cell_id: &str) -> Result<Re
         reason: "relationship id overflow".to_string(),
     })?;
     crate::stored_relationship_id(next, || keys::last_relationship_id(cell_id))
-}
-
-pub async fn next_available_relationship_ids_txn(
-    txn: &DbTransaction,
-    cell_id: &str,
-    cursor: &mut RelationshipId,
-    count: usize,
-    operation: &str,
-) -> Result<Vec<RelationshipId>> {
-    let mut available = Vec::with_capacity(count);
-    while available.len() < count {
-        let remaining = count - available.len();
-        let mut candidates = Vec::with_capacity(remaining);
-        for _ in 0..remaining {
-            *cursor = next_relationship_id(*cursor, cell_id).map_err(|error| match error {
-                GraphError::CorruptValue { key, reason } => GraphError::CorruptValue {
-                    key,
-                    reason: format!("{reason} during {operation}"),
-                },
-                other => other,
-            })?;
-            candidates.push(*cursor);
-        }
-        let existing = read_txn_remote_many(
-            txn,
-            candidates
-                .iter()
-                .map(|relationship_id| keys::relationship_id(cell_id, *relationship_id)),
-        )
-        .await?;
-        for relationship_id in candidates {
-            let key = keys::relationship_id(cell_id, relationship_id);
-            if existing.get(&key).and_then(Option::as_ref).is_none() {
-                available.push(relationship_id);
-            }
-        }
-    }
-    Ok(available)
 }
 
 pub async fn live_relationships_for_edge_txn(
@@ -850,9 +848,28 @@ pub async fn live_relationships_for_edge_txn(
     Ok(records)
 }
 
+/// Adds `delta` to the out-degree of `src` and, when the reverse index is
+/// kept, the in-degree of `dst`: a structural edge appearing (`1`) or
+/// going (`-1`). The degrees are merge deltas (see [`crate::counter`]).
+pub fn add_edge_degrees_txn(
+    txn: &DbTransaction,
+    cell_id: &str,
+    edge_type: &str,
+    src: VertexId,
+    dst: VertexId,
+    writes_reverse_index: bool,
+    delta: i64,
+) -> Result<()> {
+    add_counter_txn(txn, &keys::degree_out(cell_id, edge_type, src), delta)?;
+    if writes_reverse_index {
+        add_counter_txn(txn, &keys::degree_in(cell_id, edge_type, dst), delta)?;
+    }
+    Ok(())
+}
+
 pub async fn delete_structural_edge_txn(
     writes_reverse_index: bool,
-    xlog_floor_ensured: &std::sync::RwLock<std::collections::HashSet<String>>,
+    marks: &crate::topology_marks::TopologyMarks,
     txn: &DbTransaction,
     mutation: &EdgeMutation,
     epoch: StorageSequence,
@@ -862,7 +879,7 @@ pub async fn delete_structural_edge_txn(
         return Ok(false);
     }
     mark_topology_change_txn_inner(
-        xlog_floor_ensured,
+        marks,
         txn,
         &mutation.cell_id,
         &mutation.edge_type,
@@ -870,15 +887,15 @@ pub async fn delete_structural_edge_txn(
         &[(mutation.src, mutation.dst, false)],
     )
     .await?;
-    let out_degree_key = keys::degree_out(&mutation.cell_id, &mutation.edge_type, mutation.src);
-    let out_degree = read_counter_txn(txn, &out_degree_key).await?.saturating_sub(1);
-    let in_degree = if writes_reverse_index {
-        let in_degree_key = keys::degree_in(&mutation.cell_id, &mutation.edge_type, mutation.dst);
-        let in_degree = read_counter_txn(txn, &in_degree_key).await?.saturating_sub(1);
-        Some((in_degree_key, in_degree))
-    } else {
-        None
-    };
+    add_edge_degrees_txn(
+        txn,
+        &mutation.cell_id,
+        &mutation.edge_type,
+        mutation.src,
+        mutation.dst,
+        writes_reverse_index,
+        -1,
+    )?;
     let edge_metadata_key = keys::edge_metadata(&mutation.cell_id, &mutation.edge_type, mutation.src, mutation.dst);
     let previous_edge_metadata = match read_txn_remote(txn, &edge_metadata_key).await? {
         Some(value) => decode_edge_metadata(&edge_metadata_key, &value)?,
@@ -903,21 +920,18 @@ pub async fn delete_structural_edge_txn(
     if writes_reverse_index {
         txn.delete(keys::in_edge(&mutation.cell_id, &mutation.edge_type, mutation.dst, mutation.src).as_bytes())?;
     }
-    txn.put(out_degree_key.as_bytes(), encode_u64(out_degree))?;
-    if let Some((in_degree_key, in_degree)) = in_degree {
-        txn.put(in_degree_key.as_bytes(), encode_u64(in_degree))?;
-    }
     Ok(true)
 }
 
 pub async fn mark_topology_change_txn_inner(
-    xlog_floor_ensured: &std::sync::RwLock<std::collections::HashSet<String>>,
+    marks: &crate::topology_marks::TopologyMarks,
     txn: &DbTransaction,
     cell_id: &str,
     edge_type: &str,
     epoch: StorageSequence,
     changes: &[(VertexId, VertexId, bool)],
 ) -> Result<()> {
+    use crate::topology_marks::DirtyMark;
     let span = tracing::info_span!(
         "write.index_update",
         hydradb.cell_id = %cell_id,
@@ -925,30 +939,68 @@ pub async fn mark_topology_change_txn_inner(
         hydradb.commit_epoch = epoch,
         hydradb.xlog_changes = changes.len() as u64,
     );
-    span.in_scope(|| {
-        txn.put(keys::matrix_dirty(cell_id, edge_type).as_bytes(), encode_u64(epoch))?;
-        txn.put(keys::adjacency_generation(cell_id, edge_type).as_bytes(), encode_u64(epoch))
-    })?;
+    // Every structural write of the type stamps both marks, so they are
+    // high-water marks raised without conflict tracking: concurrent writes of
+    // one type must not conflict on them. The dirty mark doubles as the list
+    // of the cell's edge types, which vertex delete scans inside its
+    // transaction, so a type's first mark is a tracked put that a concurrent
+    // delete conflicts with.
+    //
+    // A batch stamps each type once, not once per edge. Once this process
+    // knows the mark exists for this writer epoch, it is raised without being
+    // read: reading it folds one operand per write of the type since the last
+    // memtable flush. See [`crate::topology_marks`].
+    let read_epoch = crate::topology_marks::read_epoch();
+    let dirty_key = keys::matrix_dirty(cell_id, edge_type);
+    let stamp = match marks.dirty(cell_id, edge_type, read_epoch, txn) {
+        DirtyMark::StampedByThisTransaction => false,
+        DirtyMark::Exists => {
+            span.in_scope(|| crate::counter::raise_counter_txn(txn, &dirty_key, epoch))?;
+            true
+        }
+        DirtyMark::Unknown => {
+            let dirty = match read_txn_remote(txn, &dirty_key).instrument(span.clone()).await? {
+                Some(value) => Some(crate::counter::decode_counter(&dirty_key, &value)?),
+                None => None,
+            };
+            // A transaction's epoch is above every sequence its snapshot sees,
+            // so a dirty mark already at `epoch` was stamped by this
+            // transaction: it is this transaction's pending write, which a
+            // rollback discards. Only a mark below `epoch` was committed by
+            // another transaction, so only that one is remembered.
+            if dirty.is_some_and(|mark| mark < epoch) {
+                marks.saw_dirty(cell_id, edge_type, read_epoch);
+            }
+            span.in_scope(|| match dirty {
+                Some(mark) if mark >= epoch => Ok(false),
+                Some(_) => crate::counter::raise_counter_txn(txn, &dirty_key, epoch).map(|()| true),
+                None => txn.put(dirty_key.as_bytes(), encode_u64(epoch)).map(|()| true).map_err(Into::into),
+            })?
+        }
+    };
+    if stamp {
+        marks.stamped_dirty(cell_id, edge_type, txn);
+        span.in_scope(|| crate::counter::raise_counter_txn(txn, &keys::adjacency_generation(cell_id, edge_type), epoch))?;
+    }
     if changes.is_empty() {
         return Ok(());
     }
     // Coverage floor: the first-ever logged change for the pair sets the
-    // low-water mark to its own epoch, so the builder knows coverage
-    // begins here. The in-memory set only caches *confirmed presence* —
-    // a pending put is never cached, so a rolled-back transaction cannot
-    // strand the floor.
-    let floor_token = format!("{cell_id}/{edge_type}");
-    let ensured = xlog_floor_ensured.read().expect("xlog floor cache poisoned").contains(&floor_token);
-    if !ensured {
+    // low-water mark to its own epoch, so the builder knows coverage begins
+    // here. Only a floor another transaction committed is remembered, under
+    // the same rule as the dirty mark: a floor at `epoch` is this
+    // transaction's pending put, and remembering it would let a rolled-back
+    // transaction strand the floor. A committed floor is always below
+    // `epoch`: GC and repair set it at or below sequences already committed.
+    if !marks.xlog_floor_exists(cell_id, edge_type, read_epoch) {
         let low_key = keys::xlog_low_water(cell_id, edge_type);
         match read_txn_remote(txn, &low_key).await? {
-            Some(_) if crate::write_pipeline::current().is_none() => {
-                xlog_floor_ensured.write().expect("xlog floor cache poisoned").insert(floor_token);
+            Some(value) => {
+                if decode_u64(&low_key, &value)? < epoch {
+                    marks.saw_xlog_floor(cell_id, edge_type, read_epoch);
+                }
             }
-            Some(_) => {}
-            None => {
-                txn.put(low_key.as_bytes(), encode_u64(epoch))?;
-            }
+            None => txn.put(low_key.as_bytes(), encode_u64(epoch))?,
         }
     }
     span.in_scope(|| {
@@ -1011,22 +1063,8 @@ pub fn delete_relationship_property_indexes_txn(txn: &DbTransaction, record: &Re
     // live rows ever shared an identity, but a missing pointer only costs the
     // next MERGE one fallback scan, which rewrites it (heal-on-read). A wrong
     // surviving pointer is the outcome this avoids.
-    if let Some(value) = metadata
-        .properties
-        .get(RELATIONSHIP_IDENTITY_PROPERTY)
-        .filter(|value| value.is_scalar_indexable())
-    {
-        txn.delete(
-            keys::relationship_merge_index(
-                &record.cell_id,
-                &record.edge_type,
-                RELATIONSHIP_IDENTITY_PROPERTY,
-                &encode_vertex_property_value_key(value),
-                record.src,
-                record.dst,
-            )
-            .as_bytes(),
-        )?;
+    if let Some(pointer) = relationship_merge_pointer_key(&record.cell_id, &record.edge_type, record.src, record.dst, metadata) {
+        txn.delete(pointer.as_bytes())?;
     }
     Ok(())
 }
@@ -1053,10 +1091,8 @@ pub fn delete_edge_metadata_indexes_txn(txn: &DbTransaction, target: EdgeMetadat
 
 #[cfg(feature = "datafusion-cypher-engine")]
 pub struct DataFusionWriteGuard {
-    _local: LocalWriteGuard,
-    _graph_permit: crate::lifecycle::GraphWritePermit,
-    _write_active_diagnostic: crate::core::memory_diagnostics::MemoryDiagnosticGuard,
-    _write_hold_diagnostic: crate::core::memory_diagnostics::MemoryDiagnosticGuard,
+    /// The session's write-pipeline admission, released when it commits or
+    /// aborts.
     pub pipeline: Option<Arc<crate::write_pipeline::WritePipeline>>,
 }
 
@@ -1173,34 +1209,25 @@ impl SlateGraphStore {
         epoch: StorageSequence,
         changes: &[(VertexId, VertexId, bool)],
     ) -> Result<()> {
-        mark_topology_change_txn_inner(&self.mutation_state().xlog_floor_ensured, txn, cell_id, edge_type, epoch, changes).await
+        mark_topology_change_txn_inner(&self.mutation_state().topology_marks, txn, cell_id, edge_type, epoch, changes).await
     }
 
     /// Start one serializable SlateDB transaction for a provider mutation
-    /// session. The permits and local writer guard outlive the call and are
+    /// session. Its write-pipeline admission outlives the call and is
     /// released only when the session commits or aborts.
-    pub async fn begin_datafusion_transaction(&self, cell_id: &str) -> Result<(DbTransaction, DataFusionWriteGuard)> {
+    pub async fn begin_datafusion_transaction(&self, cell_id: &str) -> Result<(ScopeTxn, DataFusionWriteGuard)> {
         validate_component("cell_id", cell_id)?;
         self.ensure_write_authority(cell_id, "datafusion_cypher_mutation")?;
+        self.mutation_state()
+            .operation_metrics
+            .write_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let pipeline = crate::write_pipeline::begin_datafusion_write_pipeline(self).await?;
-        let (graph_permit, write_active_diagnostic, write_hold_diagnostic) =
-            self.acquire_graph_write_permit("datafusion_cypher_mutation").await?;
-        let local = self
-            .acquire_local_write_guard_no_fence(cell_id, "datafusion_cypher_mutation")
-            .await?;
+        self.await_prior_write_durability().await?;
         self.validate_changing_write().await?;
-        let txn = self.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        let txn = self.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, cell_id, "datafusion_cypher_mutation").await?;
-        Ok((
-            txn,
-            DataFusionWriteGuard {
-                _local: local,
-                _graph_permit: graph_permit,
-                _write_active_diagnostic: write_active_diagnostic,
-                _write_hold_diagnostic: write_hold_diagnostic,
-                pipeline,
-            },
-        ))
+        Ok((txn, DataFusionWriteGuard { pipeline }))
     }
 
     /// Commit a provider-owned transaction at its next SlateDB sequence.
@@ -1208,26 +1235,23 @@ impl SlateGraphStore {
     /// configured SlateDB durability barrier.
     pub async fn commit_datafusion_transaction(
         &self,
-        txn: DbTransaction,
+        txn: ScopeTxn,
         pipeline: Option<Arc<crate::write_pipeline::WritePipeline>>,
     ) -> Result<Option<u64>> {
         if let Some(pipeline) = pipeline {
-            let sequence = txn.seqnum().checked_add(1).ok_or_else(|| GraphError::CorruptValue {
-                key: "storage_sequence".into(),
-                reason: "SlateDB sequence overflow".into(),
-            })?;
-            crate::write_pipeline::commit_datafusion_write_pipeline(self, pipeline, txn, sequence).await
+            crate::write_pipeline::commit_datafusion_write_pipeline(self, pipeline, txn).await
         } else {
             commit_txn_strict_with_sequence(txn, self.mutation_state().await_durable_writes).await
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn apply_datafusion_mutation(
+    pub(crate) async fn apply_datafusion_mutation(
         &self,
-        txn: &DbTransaction,
+        txn: &ScopeTxn,
         cell_id: &str,
         operation: &hydradb_graph_provider::MutationOperation,
+        id_properties: bool,
         next_node_id: &mut Option<VertexId>,
         request: &hydradb_graph_provider::MutationRequest,
         budget: &hydradb_graph_provider::BudgetTracker,
@@ -1239,19 +1263,17 @@ impl SlateGraphStore {
         use hydradb_graph_provider::{MutationCounters, MutationOperation as Op, MutationTarget};
 
         let mut counters = MutationCounters::default();
-        let epoch = txn.seqnum().checked_add(1).ok_or_else(|| GraphError::CorruptValue {
-            key: "storage_sequence".into(),
-            reason: "SlateDB sequence overflow".into(),
-        })?;
+        let epoch = txn.commit_epoch()?;
         match operation {
             Op::CreateNode {
                 identity,
                 labels,
                 properties,
             } => {
-                reject_provider_node_identity_properties(properties)?;
+                validate_provider_node_identity(id_properties, *identity, [properties])?;
                 write_back.refuse(txn, cell_id, properties.keys()).await?;
-                let id = provider_reserve_node_id_txn(txn, cell_id, identity.map(|id| id.0), next_node_id, request, budget).await?;
+                let id = provider_reserve_node_id_txn(txn, cell_id, identity.map(|id| id.0), next_node_id, request, budget, id_properties)
+                    .await?;
                 let metadata = provider_vertex_metadata(labels, properties)?;
                 apply_vertex_metadata_update_txn(txn, cell_id, id, None, &metadata, epoch, &mut WriteBackGenerations::default()).await?;
                 counters.nodes_created = 1;
@@ -1274,7 +1296,7 @@ impl SlateGraphStore {
                         source: source.0,
                         destination: destination.0,
                         relationship_type,
-                        properties,
+                        metadata: provider_edge_metadata(properties)?,
                         epoch,
                     },
                 )
@@ -1289,7 +1311,9 @@ impl SlateGraphStore {
                 ))
             }
             Op::SetProperty { target, key, value } => {
-                reject_provider_node_identity_property(*target, key)?;
+                if !id_properties {
+                    reject_provider_node_identity_property(*target, key)?;
+                }
                 if matches!(target, MutationTarget::Node(_)) {
                     write_back.refuse(txn, cell_id, [key]).await?;
                 }
@@ -1300,7 +1324,9 @@ impl SlateGraphStore {
                 Ok((provider_single_target(budget, *target)?, counters))
             }
             Op::RemoveProperty { target, key } => {
-                reject_provider_node_identity_property(*target, key)?;
+                if !id_properties {
+                    reject_provider_node_identity_property(*target, key)?;
+                }
                 if matches!(target, MutationTarget::Node(_)) {
                     write_back.refuse(txn, cell_id, [key]).await?;
                 }
@@ -1319,13 +1345,11 @@ impl SlateGraphStore {
             }
             Op::DeleteNode { node, detach } => {
                 if *detach {
-                    return Err(GraphError::UnsupportedQuery {
-                        reason: QueryFailureReason::Mutation,
-                        dialect: "Cypher25",
-                        feature: "DETACH DELETE is not supported by the initial SlateDB provider adapter".into(),
-                    });
-                }
-                if provider_delete_isolated_node_txn(txn, cell_id, node.0, request, budget).await? {
+                    let (deleted, relationships) =
+                        provider_detach_delete_node_txn(self, txn, cell_id, node.0, epoch, request, budget).await?;
+                    counters.nodes_deleted = u64::from(deleted);
+                    counters.relationships_deleted = relationships;
+                } else if provider_delete_isolated_node_txn(txn, cell_id, node.0, epoch, request, budget).await? {
                     counters.nodes_deleted = 1;
                 }
                 Ok((provider_empty_targets(budget)?, counters))
@@ -1337,9 +1361,7 @@ impl SlateGraphStore {
                 on_create,
                 on_match,
             } => {
-                reject_provider_node_identity_properties(match_properties)?;
-                reject_provider_node_identity_properties(on_create)?;
-                reject_provider_node_identity_properties(on_match)?;
+                validate_provider_node_identity(id_properties, *identity, [match_properties, on_create, on_match])?;
                 // The match compares record properties, and both branches
                 // write theirs: a write-back property in any of the three
                 // would be matched or written against the record alone.
@@ -1348,6 +1370,9 @@ impl SlateGraphStore {
                     .await?;
                 let existing = match identity {
                     Some(identity) => provider_find_node_identity_txn(txn, cell_id, *identity, labels, match_properties, budget).await?,
+                    None if id_properties => {
+                        provider_find_node_indexed_txn(txn, cell_id, labels, match_properties, request, budget).await?
+                    }
                     None => provider_find_node_txn(txn, cell_id, labels, match_properties, request, budget).await?,
                 };
                 if let Some(targets) = existing {
@@ -1360,7 +1385,9 @@ impl SlateGraphStore {
                     counters.merged = counters.matched;
                     Ok((targets, counters))
                 } else {
-                    let id = provider_reserve_node_id_txn(txn, cell_id, identity.map(|id| id.0), next_node_id, request, budget).await?;
+                    let id =
+                        provider_reserve_node_id_txn(txn, cell_id, identity.map(|id| id.0), next_node_id, request, budget, id_properties)
+                            .await?;
                     let properties = merge_properties(match_properties, on_create);
                     let metadata = provider_vertex_metadata(labels, &properties)?;
                     let targets = provider_single_target(budget, MutationTarget::Node(hydradb_graph_types::NodeId(id)))?;
@@ -1379,7 +1406,8 @@ impl SlateGraphStore {
                 on_create,
                 on_match,
             } => {
-                if let Some(record) = provider_find_relationship_txn(
+                if let Some(targets) = provider_find_relationship_txn(
+                    self,
                     txn,
                     cell_id,
                     ProviderRelationshipMatch {
@@ -1387,19 +1415,21 @@ impl SlateGraphStore {
                         destination: destination.0,
                         relationship_type,
                         properties: match_properties,
+                        all_matches: id_properties,
+                        epoch,
                     },
                     request,
                     budget,
                 )
                 .await?
                 {
-                    let target = MutationTarget::Relationship(hydradb_graph_types::RelationshipId(record.relationship_id));
-                    let targets = provider_single_target(budget, target)?;
-                    for (key, value) in on_match {
-                        provider_set_property_txn(self, txn, cell_id, target, key, value, epoch).await?;
+                    for target in targets.iter() {
+                        for (key, value) in on_match {
+                            provider_set_property_txn(self, txn, cell_id, *target, key, value, epoch).await?;
+                        }
                     }
-                    counters.matched = 1;
-                    counters.merged = 1;
+                    counters.matched = u64::try_from(targets.len()).unwrap_or(u64::MAX);
+                    counters.merged = counters.matched;
                     Ok((targets, counters))
                 } else {
                     let properties = merge_properties(match_properties, on_create);
@@ -1412,7 +1442,7 @@ impl SlateGraphStore {
                             source: source.0,
                             destination: destination.0,
                             relationship_type,
-                            properties: &properties,
+                            metadata: provider_edge_metadata(&properties)?,
                             epoch,
                         },
                     )
@@ -1443,8 +1473,19 @@ fn reject_provider_node_identity_property(target: hydradb_graph_provider::Mutati
 }
 
 #[cfg(feature = "datafusion-cypher-engine")]
-fn reject_provider_node_identity_properties(properties: &hydradb_graph_provider::MutationProperties) -> Result<()> {
-    if properties.contains_key("id") {
+fn validate_provider_node_identity<'a>(
+    id_properties: bool,
+    identity: Option<hydradb_graph_types::NodeId>,
+    properties: impl IntoIterator<Item = &'a hydradb_graph_provider::MutationProperties>,
+) -> Result<()> {
+    if id_properties && identity.is_some() {
+        return Err(GraphError::UnsupportedQuery {
+            reason: QueryFailureReason::Mutation,
+            dialect: "Cypher25",
+            feature: "BYOG node identities are allocated by the store".into(),
+        });
+    }
+    if !id_properties && properties.into_iter().any(|properties| properties.contains_key("id")) {
         return Err(GraphError::UnsupportedQuery {
             reason: QueryFailureReason::Mutation,
             dialect: "Cypher25",
@@ -1462,10 +1503,11 @@ async fn provider_reserve_node_id_txn(
     next_node_id: &mut Option<VertexId>,
     request: &hydradb_graph_provider::MutationRequest,
     budget: &hydradb_graph_provider::BudgetTracker,
+    id_properties: bool,
 ) -> Result<VertexId> {
     let next = match *next_node_id {
         Some(id) => id,
-        None => provider_next_node_id_txn(txn, cell_id, request, budget).await?,
+        None => provider_next_node_id_txn(txn, cell_id, request, budget, id_properties).await?,
     };
     let id = identity.unwrap_or(next);
     if identity.is_some() {
@@ -1518,11 +1560,22 @@ fn merge_properties(
 }
 
 #[cfg(feature = "datafusion-cypher-engine")]
+fn provider_edge_metadata(properties: &hydradb_graph_provider::MutationProperties) -> Result<EdgeMetadata> {
+    let mut metadata = EdgeMetadata::default();
+    for (key, value) in properties {
+        if !matches!(value, hydradb_graph_types::CypherValue::Null) {
+            metadata.properties.insert(key.clone(), provider_property(value)?);
+        }
+    }
+    Ok(metadata)
+}
+
+#[cfg(feature = "datafusion-cypher-engine")]
 struct ProviderRelationshipCreate<'a> {
     source: VertexId,
     destination: VertexId,
     relationship_type: &'a str,
-    properties: &'a hydradb_graph_provider::MutationProperties,
+    metadata: EdgeMetadata,
     epoch: StorageSequence,
 }
 
@@ -1537,16 +1590,10 @@ async fn provider_create_relationship_txn(
         source,
         destination,
         relationship_type,
-        properties,
+        metadata,
         epoch,
     } = create;
     validate_component("edge_type", relationship_type)?;
-    let mut metadata = EdgeMetadata::default();
-    for (key, value) in properties {
-        if !matches!(value, hydradb_graph_types::CypherValue::Null) {
-            metadata.properties.insert(key.clone(), provider_property(value)?);
-        }
-    }
     validate_edge_metadata(&metadata)?;
     for id in [source, destination] {
         let key = keys::vertex(cell_id, id);
@@ -1559,7 +1606,11 @@ async fn provider_create_relationship_txn(
         }
     }
     let current = txn.seqnum();
-    let relationship_id = next_relationship_id(read_counter_txn(txn, &keys::last_relationship_id(cell_id)).await?, cell_id)?;
+    let [relationship_id] = shard
+        .allocate_relationship_ids(txn, cell_id, 1, "CREATE")
+        .await?
+        .try_into()
+        .expect("one id was requested");
     let structural_insert = edge_epoch_at_txn(txn, cell_id, relationship_type, source, destination, current)
         .await?
         .is_none();
@@ -1574,11 +1625,16 @@ async fn provider_create_relationship_txn(
         shard
             .mark_topology_change_txn(txn, cell_id, relationship_type, epoch, &[(source, destination, true)])
             .await?;
-        let out_key = keys::degree_out(cell_id, relationship_type, source);
-        txn.put(out_key.as_bytes(), encode_u64(read_counter_txn(txn, &out_key).await? + 1))?;
+        add_edge_degrees_txn(
+            txn,
+            cell_id,
+            relationship_type,
+            source,
+            destination,
+            shard.writes_reverse_index(),
+            1,
+        )?;
         if shard.writes_reverse_index() {
-            let in_key = keys::degree_in(cell_id, relationship_type, destination);
-            txn.put(in_key.as_bytes(), encode_u64(read_counter_txn(txn, &in_key).await? + 1))?;
             txn.put(keys::in_edge(cell_id, relationship_type, destination, source).as_bytes(), &encoded)?;
         }
         txn.put(keys::out_edge(cell_id, relationship_type, source, destination).as_bytes(), &encoded)?;
@@ -1588,7 +1644,6 @@ async fn provider_create_relationship_txn(
         // generation, but it does not change the adjacency xlog.
         shard.mark_topology_change_txn(txn, cell_id, relationship_type, epoch, &[]).await?;
     }
-    txn.put(keys::last_relationship_id(cell_id).as_bytes(), encode_u64(relationship_id))?;
     let record = RelationshipRecord {
         cell_id: cell_id.to_owned(),
         edge_type: relationship_type.to_owned(),
@@ -1603,8 +1658,7 @@ async fn provider_create_relationship_txn(
         keys::relationship_id(cell_id, relationship_id).as_bytes(),
         relationship_key.as_bytes(),
     )?;
-    let count_key = keys::relationship_count(cell_id, relationship_type, source, destination);
-    txn.put(count_key.as_bytes(), encode_u64(read_counter_txn(txn, &count_key).await? + 1))?;
+    add_counter_txn(txn, &keys::relationship_count(cell_id, relationship_type, source, destination), 1)?;
     put_relationship_property_indexes_txn(txn, &record)?;
     Ok(record)
 }
@@ -1615,9 +1669,17 @@ async fn provider_next_node_id_txn(
     cell_id: &str,
     request: &hydradb_graph_provider::MutationRequest,
     budget: &hydradb_graph_provider::BudgetTracker,
+    id_properties: bool,
 ) -> Result<VertexId> {
-    let prefix = format!("cell/{cell_id}/vertex/");
-    let mut iter = txn.scan_prefix(prefix.as_bytes(), ..).await?;
+    let prefix = keys::vertex_prefix(cell_id);
+    let mut iter = if id_properties {
+        // Vertex keys zero-pad the ID, so the newest layout can use the
+        // first visible key in descending order to find the maximum.
+        let options = remote_scan_options().with_order(slatedb::IterationOrder::Descending);
+        txn.scan_prefix_with_options(prefix.as_bytes(), .., &options).await?
+    } else {
+        txn.scan_prefix(prefix.as_bytes(), ..).await?
+    };
     let mut maximum = 0_u64;
     while let Some(kv) = iter.next().await? {
         check_datafusion_scan_work(request, budget)?;
@@ -1630,6 +1692,9 @@ async fn provider_next_node_id_txn(
                 reason: "invalid node identifier in vertex key".into(),
             })?;
         maximum = maximum.max(id);
+        if id_properties {
+            break;
+        }
     }
     maximum.checked_add(1).ok_or_else(|| GraphError::CorruptValue {
         key: prefix,
@@ -1753,11 +1818,12 @@ async fn provider_delete_relationship_txn(
     txn.delete(id_key.as_bytes())?;
     delete_relationship_property_indexes_txn(txn, &record, &record.metadata)?;
     let count_key = keys::relationship_count(cell_id, &record.edge_type, record.src, record.dst);
-    let count = read_counter_txn(txn, &count_key).await?.saturating_sub(1);
-    if count == 0 {
-        txn.delete(count_key.as_bytes())?;
+    // The pair's last relationship takes its count with it; the structure,
+    // not the counter, says when that is.
+    if other_live {
+        add_counter_txn(txn, &count_key, -1)?;
     } else {
-        txn.put(count_key.as_bytes(), encode_u64(count))?;
+        txn.delete(count_key.as_bytes())?;
     }
     if !other_live {
         let mutation = EdgeMutation {
@@ -1769,7 +1835,7 @@ async fn provider_delete_relationship_txn(
         };
         delete_structural_edge_txn(
             shard.writes_reverse_index(),
-            &shard.mutation_state().xlog_floor_ensured,
+            &shard.mutation_state().topology_marks,
             txn,
             &mutation,
             epoch,
@@ -1780,10 +1846,198 @@ async fn provider_delete_relationship_txn(
 }
 
 #[cfg(feature = "datafusion-cypher-engine")]
+async fn provider_detach_delete_node_txn(
+    shard: &SlateGraphStore,
+    txn: &DbTransaction,
+    cell_id: &str,
+    id: VertexId,
+    epoch: StorageSequence,
+    request: &hydradb_graph_provider::MutationRequest,
+    budget: &hydradb_graph_provider::BudgetTracker,
+) -> Result<(bool, u64)> {
+    let key = keys::vertex(cell_id, id);
+    let Some(metadata) = decode_vertex_record(&key, read_txn_remote(txn, &key).await?.as_ref())? else {
+        return Ok((false, 0));
+    };
+    let reverse = shard.writes_reverse_index();
+    let edges = provider_incident_edges_txn(txn, cell_id, id, reverse, request, budget).await?;
+    let mut deleted = 0_u64;
+    for ((edge_type, src, dst), has_segment) in edges {
+        check_datafusion_scan_work(request, budget)?;
+        let mutation = EdgeMutation {
+            cell_id: cell_id.to_owned(),
+            edge_type,
+            src,
+            dst,
+            idempotency_key: String::new(),
+        };
+        let prefix = keys::relationship_edge_prefix(cell_id, &mutation.edge_type, src, dst);
+        let mut relationships = txn.scan_prefix(prefix.as_bytes(), ..).await?;
+        let mut relationship_count = 0_u64;
+        while let Some(entry) = relationships.next().await? {
+            check_datafusion_scan_work(request, budget)?;
+            budget
+                .consume_retained(1, entry.key.len().saturating_add(entry.value.len()) as u64)
+                .map_err(GraphError::DataFusionProvider)?;
+            let record = decode_relationship_record(&String::from_utf8_lossy(&entry.key), &entry.value)?;
+            relationship_count += delete_prepared_relationships_for_structural_edge_txn(txn, &mutation, std::slice::from_ref(&record))?;
+        }
+        drop(relationships);
+        let canonical = delete_structural_edge_txn(reverse, &shard.mutation_state().topology_marks, txn, &mutation, epoch).await?;
+        if has_segment {
+            let edge_type = &mutation.edge_type;
+            txn.put(
+                keys::out_segment_tombstone(cell_id, edge_type, src, dst).as_bytes(),
+                encode_u64(epoch),
+            )?;
+            if !canonical {
+                shard
+                    .mark_topology_change_txn(txn, cell_id, edge_type, epoch, &[(src, dst, false)])
+                    .await?;
+                add_edge_degrees_txn(txn, cell_id, edge_type, src, dst, false, -1)?;
+                let key = keys::edge_metadata(cell_id, edge_type, src, dst);
+                if let Some(value) = read_txn_remote(txn, &key).await? {
+                    let previous = decode_edge_metadata(&key, &value)?;
+                    apply_edge_metadata_update_txn(
+                        txn,
+                        EdgeMetadataTarget {
+                            cell_id,
+                            edge_type,
+                            src,
+                            dst,
+                        },
+                        &previous,
+                        &EdgeMetadata::default(),
+                        epoch,
+                    )?;
+                }
+            }
+        }
+        deleted = deleted.saturating_add(relationship_count.max(u64::from(canonical || has_segment)));
+    }
+    delete_vertex_record_txn(txn, cell_id, id, &metadata, epoch, &mut WriteBackGenerations::default()).await?;
+    Ok((true, deleted))
+}
+
+#[cfg(feature = "datafusion-cypher-engine")]
+type ProviderIncidentEdges = BTreeMap<(String, VertexId, VertexId), bool>;
+
+#[cfg(feature = "datafusion-cypher-engine")]
+async fn provider_incident_edges_txn(
+    txn: &DbTransaction,
+    cell_id: &str,
+    id: VertexId,
+    reverse: bool,
+    request: &hydradb_graph_provider::MutationRequest,
+    budget: &hydradb_graph_provider::BudgetTracker,
+) -> Result<ProviderIncidentEdges> {
+    let options = remote_scan_options().with_cache_blocks(true);
+    let mut edges = ProviderIncidentEdges::new();
+    let segment_prefix = keys::out_segment_cell_prefix(cell_id);
+    check_datafusion_scan_work(request, budget)?;
+    let mut segments = txn.scan_prefix_with_options(segment_prefix.as_bytes(), .., &options).await?;
+    let first_segment = segments.next().await?;
+    if reverse && first_segment.is_none() {
+        // Canonical topology writers and the BYOG importer record every edge
+        // type under this prefix. The transactional scan also tracks new types.
+        let type_prefix = keys::matrix_dirty_prefix(cell_id);
+        let mut types = txn.scan_prefix_with_options(type_prefix.as_bytes(), .., &options).await?;
+        while let Some(entry) = types.next().await? {
+            check_datafusion_scan_work(request, budget)?;
+            let key = String::from_utf8_lossy(&entry.key);
+            let edge_type = key.strip_prefix(&type_prefix).ok_or_else(|| GraphError::CorruptValue {
+                key: key.to_string(),
+                reason: "expected an edge type key".into(),
+            })?;
+            validate_component("edge_type", edge_type)?;
+            for prefix in [keys::out_prefix(cell_id, edge_type, id), keys::in_prefix(cell_id, edge_type, id)] {
+                check_datafusion_scan_work(request, budget)?;
+                let mut adjacency = txn.scan_prefix_with_options(prefix.as_bytes(), .., &options).await?;
+                while let Some(entry) = adjacency.next().await? {
+                    check_datafusion_scan_work(request, budget)?;
+                    let record = decode_edge_record(&String::from_utf8_lossy(&entry.key), &entry.value)?;
+                    retain_provider_incident_edge(&mut edges, record.edge_type, record.src, record.dst, false, budget)?;
+                }
+            }
+        }
+        return Ok(edges);
+    }
+
+    // Forward-index-only and segment-backed stores can lack reverse adjacency.
+    let mut outs = txn
+        .scan_prefix_with_options(keys::out_edge_cell_prefix(cell_id).as_bytes(), .., &options)
+        .await?;
+    while let Some(entry) = outs.next().await? {
+        check_datafusion_scan_work(request, budget)?;
+        let record = decode_edge_record(&String::from_utf8_lossy(&entry.key), &entry.value)?;
+        if record.src == id || record.dst == id {
+            retain_provider_incident_edge(&mut edges, record.edge_type, record.src, record.dst, false, budget)?;
+        }
+    }
+    let mut relationships = txn
+        .scan_prefix_with_options(keys::relationship_cell_prefix(cell_id).as_bytes(), .., &options)
+        .await?;
+    while let Some(entry) = relationships.next().await? {
+        check_datafusion_scan_work(request, budget)?;
+        let record = decode_relationship_record(&String::from_utf8_lossy(&entry.key), &entry.value)?;
+        if record.src == id || record.dst == id {
+            retain_provider_incident_edge(&mut edges, record.edge_type, record.src, record.dst, false, budget)?;
+        }
+    }
+    let mut current = first_segment;
+    while let Some(entry) = current {
+        check_datafusion_scan_work(request, budget)?;
+        budget
+            .consume_retained_bytes(entry.value.len() as u64)
+            .map_err(GraphError::DataFusionProvider)?;
+        let segment = decode_out_edge_segment(&String::from_utf8_lossy(&entry.key), &entry.value)?;
+        if segment.storage_sequence <= txn.seqnum() {
+            for dst in segment.destinations {
+                check_datafusion_scan_work(request, budget)?;
+                if segment.src != id && dst != id {
+                    continue;
+                }
+                let key = keys::out_segment_tombstone(cell_id, &segment.edge_type, segment.src, dst);
+                let tombstone = read_txn_remote(txn, &key)
+                    .await?
+                    .map(|value| decode_u64(&key, &value))
+                    .transpose()?;
+                if segment_edge_visible(segment.storage_sequence, tombstone) {
+                    retain_provider_incident_edge(&mut edges, segment.edge_type.clone(), segment.src, dst, true, budget)?;
+                }
+            }
+        }
+        current = segments.next().await?;
+    }
+    Ok(edges)
+}
+
+#[cfg(feature = "datafusion-cypher-engine")]
+fn retain_provider_incident_edge(
+    edges: &mut ProviderIncidentEdges,
+    edge_type: String,
+    src: VertexId,
+    dst: VertexId,
+    segment: bool,
+    budget: &hydradb_graph_provider::BudgetTracker,
+) -> Result<()> {
+    let bytes = 96_u64.saturating_add(edge_type.len() as u64);
+    match edges.entry((edge_type, src, dst)) {
+        std::collections::btree_map::Entry::Occupied(mut entry) => *entry.get_mut() |= segment,
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            budget.consume_retained(1, bytes).map_err(GraphError::DataFusionProvider)?;
+            entry.insert(segment);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "datafusion-cypher-engine")]
 async fn provider_delete_isolated_node_txn(
     txn: &DbTransaction,
     cell_id: &str,
     id: VertexId,
+    epoch: StorageSequence,
     request: &hydradb_graph_provider::MutationRequest,
     budget: &hydradb_graph_provider::BudgetTracker,
 ) -> Result<bool> {
@@ -1834,7 +2088,7 @@ async fn provider_delete_isolated_node_txn(
             });
         }
     }
-    delete_vertex_record_txn(txn, cell_id, id, &metadata, &mut WriteBackGenerations::default()).await?;
+    delete_vertex_record_txn(txn, cell_id, id, &metadata, epoch, &mut WriteBackGenerations::default()).await?;
     Ok(true)
 }
 
@@ -1933,6 +2187,61 @@ async fn provider_find_node_txn(
 }
 
 #[cfg(feature = "datafusion-cypher-engine")]
+async fn provider_find_node_indexed_txn(
+    txn: &DbTransaction,
+    cell_id: &str,
+    labels: &[String],
+    properties: &hydradb_graph_provider::MutationProperties,
+    request: &hydradb_graph_provider::MutationRequest,
+    budget: &hydradb_graph_provider::BudgetTracker,
+) -> Result<Option<Arc<Vec<hydradb_graph_provider::MutationTarget>>>> {
+    use hydradb_graph_provider::MutationTarget;
+    use hydradb_graph_types::CypherValue;
+
+    let indexed = properties.iter().find(|(_, value)| match value {
+        CypherValue::Integer(value) => i64::try_from(*value).is_ok() || u64::try_from(*value).is_ok(),
+        CypherValue::Float(_) | CypherValue::String(_) | CypherValue::Boolean(_) => true,
+        _ => false,
+    });
+    let prefixes = if let Some((property, value)) = indexed {
+        crate::provider::semantic_seek_encodings(value)
+            .map_err(GraphError::DataFusionProvider)?
+            .into_iter()
+            .map(|encoded| keys::vertex_property_index_prefix(cell_id, property, &encoded))
+            .collect::<Vec<_>>()
+    } else if let Some(label) = labels.first() {
+        vec![keys::vertex_label_prefix(cell_id, label)]
+    } else {
+        return provider_find_node_txn(txn, cell_id, labels, properties, request, budget).await;
+    };
+    let mut candidates = BTreeSet::new();
+    for prefix in prefixes {
+        let mut index = txn.scan_prefix(prefix.as_bytes(), ..).await?;
+        while let Some(entry) = index.next().await? {
+            check_datafusion_scan_work(request, budget)?;
+            let id = decode_u64(&String::from_utf8_lossy(&entry.key), &entry.value)?;
+            budget.consume_retained_bytes(32).map_err(GraphError::DataFusionProvider)?;
+            candidates.insert(id);
+        }
+    }
+    let mut targets = Vec::new();
+    for id in candidates {
+        check_datafusion_scan_work(request, budget)?;
+        let key = keys::vertex(cell_id, id);
+        let Some(metadata) = decode_vertex_record(&key, read_txn_remote(txn, &key).await?.as_ref())? else {
+            continue;
+        };
+        if labels.iter().all(|label| metadata.labels.contains(label)) && provider_properties_match(&metadata.properties, properties) {
+            budget
+                .consume_retained(u64::from(!targets.is_empty()), provider_target_storage_bytes(1))
+                .map_err(GraphError::DataFusionProvider)?;
+            targets.push(MutationTarget::Node(hydradb_graph_types::NodeId(id)));
+        }
+    }
+    Ok((!targets.is_empty()).then(|| Arc::new(targets)))
+}
+
+#[cfg(feature = "datafusion-cypher-engine")]
 fn provider_target_storage_bytes(target_count: usize) -> u64 {
     u64::try_from(target_count)
         .unwrap_or(u64::MAX)
@@ -1974,24 +2283,34 @@ struct ProviderRelationshipMatch<'a> {
     destination: VertexId,
     relationship_type: &'a str,
     properties: &'a hydradb_graph_provider::MutationProperties,
+    all_matches: bool,
+    epoch: StorageSequence,
 }
 
 #[cfg(feature = "datafusion-cypher-engine")]
 async fn provider_find_relationship_txn(
+    shard: &SlateGraphStore,
     txn: &DbTransaction,
     cell_id: &str,
     relationship: ProviderRelationshipMatch<'_>,
     request: &hydradb_graph_provider::MutationRequest,
     budget: &hydradb_graph_provider::BudgetTracker,
-) -> Result<Option<RelationshipRecord>> {
+) -> Result<Option<Arc<Vec<hydradb_graph_provider::MutationTarget>>>> {
+    use hydradb_graph_provider::MutationTarget;
     let ProviderRelationshipMatch {
         source,
         destination,
         relationship_type,
         properties,
+        all_matches,
+        epoch,
     } = relationship;
-    let mut iter = txn.scan_prefix(keys::relationship_cell_prefix(cell_id).as_bytes(), ..).await?;
+    let prefix = keys::relationship_edge_prefix(cell_id, relationship_type, source, destination);
+    let mut iter = txn.scan_prefix(prefix.as_bytes(), ..).await?;
+    let mut targets = Vec::new();
+    let mut saw_record = false;
     while let Some(kv) = iter.next().await? {
+        saw_record = true;
         check_datafusion_scan_work(request, budget)?;
         let key = String::from_utf8_lossy(&kv.key).into_owned();
         let record = decode_relationship_record(&key, &kv.value)?;
@@ -2000,10 +2319,73 @@ async fn provider_find_relationship_txn(
             && record.edge_type == relationship_type
             && provider_properties_match(&record.metadata.properties, properties)
         {
-            return Ok(Some(record));
+            let target = MutationTarget::Relationship(hydradb_graph_types::RelationshipId(record.relationship_id));
+            if !all_matches {
+                return provider_single_target(budget, target).map(Some);
+            }
+            budget
+                .consume_retained(u64::from(!targets.is_empty()), provider_target_storage_bytes(1))
+                .map_err(GraphError::DataFusionProvider)?;
+            targets.push(target);
         }
     }
-    Ok(None)
+    // A bare adjacency represents one relationship until the first identified
+    // record is written. Preserve its stored properties when materializing the
+    // record that subsequent mutation clauses will address.
+    if all_matches
+        && !saw_record
+        && edge_epoch_at_txn(txn, cell_id, relationship_type, source, destination, txn.seqnum())
+            .await?
+            .is_some()
+    {
+        check_datafusion_scan_work(request, budget)?;
+        let key = keys::edge_metadata(cell_id, relationship_type, source, destination);
+        let metadata = match read_txn_remote(txn, &key).await? {
+            Some(bytes) => {
+                budget
+                    .consume_retained_bytes(bytes.len() as u64)
+                    .map_err(GraphError::DataFusionProvider)?;
+                decode_edge_metadata(&key, &bytes)?
+            }
+            None => EdgeMetadata::default(),
+        };
+        let matches = provider_properties_match(&metadata.properties, properties);
+        // Move the metadata and its property indexes to the identified record
+        // in the same transaction as the SET (or any subsequent CREATE).
+        apply_edge_metadata_update_txn(
+            txn,
+            EdgeMetadataTarget {
+                cell_id,
+                edge_type: relationship_type,
+                src: source,
+                dst: destination,
+            },
+            &metadata,
+            &EdgeMetadata::default(),
+            epoch,
+        )?;
+        let record = provider_create_relationship_txn(
+            shard,
+            txn,
+            cell_id,
+            ProviderRelationshipCreate {
+                source,
+                destination,
+                relationship_type,
+                metadata,
+                epoch,
+            },
+        )
+        .await?;
+        if matches {
+            return provider_single_target(
+                budget,
+                MutationTarget::Relationship(hydradb_graph_types::RelationshipId(record.relationship_id)),
+            )
+            .map(Some);
+        }
+    }
+    Ok((!targets.is_empty()).then(|| Arc::new(targets)))
 }
 
 #[cfg(feature = "datafusion-cypher-engine")]

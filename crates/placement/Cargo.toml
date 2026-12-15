@@ -1,10 +1,10 @@
 [package]
+license = "Elastic-2.0"
 name = "hydradb-placement"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 description = "Rendezvous placement and node liveness for HydraDB cell writers"
-license.workspace = true
 publish = false
 
 # Still no dependency on `hydradb`: placement must not know about
@@ -22,7 +22,7 @@ publish = false
 # the same type on both sides of the crate boundary.
 #
 # Everything that touches the object store sits behind `store`, on by default
-# for the kernel. The turbolay proxy turns it off: it needs the hash and the
+# for the kernel. The HydraDB proxy turns it off: it needs the hash and the
 # node address list and nothing else, and must not link slatedb.
 [dependencies]
 chrono = { workspace = true, optional = true }

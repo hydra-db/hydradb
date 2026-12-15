@@ -30,6 +30,8 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // `--cfg dst` turns on the SlateDB simulation scenario (`just test-write-simulation`).
+    println!("cargo::rustc-check-cfg=cfg(dst)");
     println!("cargo:rerun-if-env-changed=GRAPHBLAS_LIB_DIR");
     println!("cargo:rerun-if-env-changed=LAGRAPH_LIB_DIR");
 

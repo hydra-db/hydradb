@@ -34,7 +34,8 @@ pub struct BuildInfo {
     pub dirty: bool,
     /// Build time, RFC 3339 UTC.
     pub built_at: &'static str,
-    /// `CARGO_PKG_VERSION` of this crate, which is the workspace version.
+    /// `CARGO_PKG_VERSION` of this crate, which inherits the workspace's
+    /// release version, so it matches the root `hydradb` crate and the tag.
     pub package_version: &'static str,
     /// The compiler that built it, e.g. `1.91.0`.
     pub rustc: &'static str,
@@ -58,11 +59,11 @@ pub const BUILD_INFO: BuildInfo = BuildInfo {
 const UNKNOWN: &str = "unknown";
 
 impl BuildInfo {
-    /// `0.5.0+a1b2c3d4e5f6`, or `0.5.0+a1b2c3d4e5f6.dirty`.
+    /// `0.1.0+a1b2c3d4e5f6`, or `0.1.0+a1b2c3d4e5f6.dirty`.
     ///
     /// Semver build metadata, so the string stays a legal version and anything
     /// that parses versions keeps working. It degrades to the bare package
-    /// version when the sha is unknown rather than emitting `0.5.0+unknown`:
+    /// version when the sha is unknown rather than emitting `0.1.0+unknown`:
     /// the second form reads like a commit named "unknown" and would become a
     /// distinct series in every log and metric query.
     pub fn version_string(&self) -> String {

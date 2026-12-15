@@ -1,10 +1,10 @@
 [package]
-name = "turbolay-proxy-core"
+license = "Elastic-2.0"
+name = "hydradb-proxy-core"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
-description = "The turbolay proxy's decisions: placement, routing, the owner cache, admission and metrics. No protocol or pingora types"
-license.workspace = true
+description = "The HydraDB proxy's decisions: placement, routing, the owner cache, admission and metrics. No protocol or pingora types"
 publish = false
 
 # Both adapters call into this crate for every decision, so it must not know
@@ -18,7 +18,7 @@ prometheus = { workspace = true }
 smallvec = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
-turbolay-proxy-types = { path = "../types" }
+hydradb-proxy-types = { path = "../types" }
 
 [dev-dependencies]
 hydradb-scope = { path = "../../scope" }

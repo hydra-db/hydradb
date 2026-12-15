@@ -1,0 +1,790 @@
+{
+  "cases": [
+    {
+      "name": "gds_generation_refusal",
+      "query": "CALL gds.graph.project('g', '*', 'CHAIN')",
+      "phases": [
+        "oversized_tail"
+      ],
+      "neo4j": {
+        "default": {
+          "error_class": "Neo.ClientError.Procedure.ProcedureNotFound",
+          "message_contains": "There is no procedure with the name"
+        }
+      },
+      "hydradb": {
+        "Legacy": {
+          "default": {
+            "error_class": "query",
+            "message_contains": "index_behind"
+          }
+        },
+        "Experimental": {
+          "default": {
+            "error_class": "query",
+            "message_contains": "index_behind"
+          }
+        },
+        "DataFusion": {
+          "default": {
+            "error_class": "query",
+            "message_contains": "the DataFusion route accepts one typed query statement"
+          }
+        }
+      }
+    },
+    {
+      "name": "native_path",
+      "query": "CALL algo.MSpaths({sourceLabel: 'Entity', sourceProperty: 'name', sourceValues: ['café'], targetLabel: 'Target', targetProperty: 'name', targetValues: ['end'], pairwise: true, relTypes: ['CHAIN'], relDirection: 'outgoing', maxLen: 2, pathCount: 1, resultLimit: 10}) YIELD path RETURN path",
+      "neo4j": {
+        "default": {
+          "error_class": "Neo.ClientError.Procedure.ProcedureNotFound",
+          "message_contains": "There is no procedure with the name"
+        }
+      },
+      "hydradb": {
+        "Legacy": {
+          "default": {
+            "rows": [
+              [
+                {
+                  "vertices": [
+                    1,
+                    2,
+                    3
+                  ]
+                }
+              ]
+            ]
+          }
+        },
+        "Experimental": {
+          "default": {
+            "rows": [
+              [
+                {
+                  "vertices": [
+                    1,
+                    2,
+                    3
+                  ]
+                }
+              ]
+            ]
+          }
+        },
+        "DataFusion": {
+          "default": {
+            "error_class": "query",
+            "message_contains": "the DataFusion route accepts one typed query statement"
+          }
+        }
+      }
+    },
+    {
+      "name": "endpoints",
+      "query": "MATCH ({id: 1})-[:CHAIN*1..2]->(v) RETURN v.id AS id ORDER BY id",
+      "neo4j": {
+        "default": {
+          "rows": [
+            [
+              2
+            ],
+            [
+              3
+            ]
+          ]
+        }
+      },
+      "hydradb": {
+        "Legacy": {
+          "default": {
+            "rows": [
+              [
+                2
+              ],
+              [
+                3
+              ]
+            ]
+          }
+        },
+        "Experimental": {
+          "default": {
+            "rows": [
+              [
+                2
+              ],
+              [
+                3
+              ]
+            ]
+          }
+        },
+        "DataFusion": {
+          "default": {
+            "error_class": "query",
+            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+          }
+        }
+      }
+    },
+    {
+      "name": "count",
+      "query": "MATCH ({id: 1})-[:CHAIN*1..2]->(v) RETURN count(*) AS total",
+      "neo4j": {
+        "default": {
+          "rows": [
+            [
+              2
+            ]
+          ]
+        }
+      },
+      "hydradb": {
+        "Legacy": {
+          "default": {
+            "rows": [
+              [
+                2
+              ]
+            ]
+          }
+        },
+        "Experimental": {
+          "default": {
+            "rows": [
+              [
+                2
+              ]
+            ]
+          }
+        },
+        "DataFusion": {
+          "default": {
+            "error_class": "query",
+            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+          }
+        }
+      }
+    },
+    {
+      "name": "exact_two",
+      "query": "MATCH ({id: 1})-[:CHAIN*2..2]->(v) RETURN v.id AS id ORDER BY id",
+      "neo4j": {
+        "default": {
+          "rows": [
+            [
+              3
+            ]
+          ]
+        }
+      },
+      "hydradb": {
+        "Legacy": {
+          "default": {
+            "rows": [
+              [
+                3
+              ]
+            ]
+          }
+        },
+        "Experimental": {
+          "default": {
+            "rows": [
+              [
+                3
+              ]
+            ]
+          }
+        },
+        "DataFusion": {
+          "default": {
+            "error_class": "query",
+            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+          }
+        }
+      }
+    },
+    {
+      "name": "zero_hops",
+      "query": "MATCH ({id: 1})-[:CHAIN*0..0]->(v) RETURN v.id AS id",
+      "neo4j": {
+        "default": {
+          "rows": [
+            [
+              1
+            ]
+          ]
+        }
+      },
+      "hydradb": {
+        "Legacy": {
+          "default": {
+            "rows": []
+          },
+          "reindexed": {
+            "rows": [
+              [
+                1
+              ]
+            ]
+          },
+          "small_tail": {
+            "rows": [
+              [
+                1
+              ]
+            ]
+          }
+        },
+        "Experimental": {
+          "default": {
+            "rows": [
+              [
+                1
+              ]
+            ]
+          }
+        },
+        "DataFusion": {
+          "default": {
+            "error_class": "query",
+            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+          }
+        }
+      }
+    },
+    {
+      "name": "other_type",
+      "query": "MATCH ({id: 1})-[:OTHER*1..2]->(v) RETURN v.id AS id",
+      "neo4j": {
+        "default": {
+          "rows": [
+            [
+              11
+            ]
+          ]
+        }
+      },
+      "hydradb": {
+        "Legacy": {
+          "default": {
+            "rows": [
+              [
+                11
+              ]
+            ]
+          }
+        },
+        "Experimental": {
+          "default": {
+            "rows": [
+              [
+                11
+              ]
+            ]
+          }
+        },
+        "DataFusion": {
+          "default": {
+            "error_class": "query",
+            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+          }
+        }
+      }
+    },
+    {
+      "name": "null_anchor",
+      "query": "MATCH ({id: null})-[:CHAIN*1..2]->(v) RETURN v.id AS id",
+      "neo4j": {
+        "default": {
+          "rows": []
+        }
+      },
+      "hydradb": {
+        "Legacy": {
+          "default": {
+            "error_class": "query",
+            "message_contains": "OpenCypher query is not supported yet: property values support integer, float, boolean and string li"
+          }
+        },
+        "Experimental": {
+          "default": {
+            "rows": []
+          }
+        },
+        "DataFusion": {
+          "default": {
+            "error_class": "query",
+            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+          }
+        }
+      }
+    },
+    {
+      "name": "missing_property",
+      "query": "MATCH ({id: 1})-[:CHAIN*1..2]->(v) RETURN v.missing AS missing",
+      "neo4j": {
+        "default": {
+          "rows": [
+            [
+              null
+            ],
+            [
+              null
+            ]
+          ]
+        }
+      },
+      "hydradb": {
+        "Legacy": {
+          "default": {
+            "rows": [
+              [
+                null
+              ],
+              [
+                null
+              ]
+            ]
+          }
+        },
+        "Experimental": {
+          "default": {
+            "rows": [
+              [
+                null
+              ],
+              [
+                null
+              ]
+            ]
+          }
+        },
+        "DataFusion": {
+          "default": {
+            "error_class": "query",
+            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+          }
+        }
+      }
+    },
+    {
+      "name": "unicode_type",
+      "query": "MATCH ({id: 20})-[:`ÉTÉ`*1..2]->(v) RETURN v.id AS id",
+      "neo4j": {
+        "default": {
+          "rows": [
+            [
+              21
+            ]
+          ]
+        }
+      },
+      "hydradb": {
+        "Legacy": {
+          "default": {
+            "error_class": "corruption",
+            "message_contains": "invalid edge_type key component: ÉTÉ"
+          }
+        },
+        "Experimental": {
+          "default": {
+            "rows": []
+          }
+        },
+        "DataFusion": {
+          "default": {
+            "error_class": "query",
+            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+          }
+        }
+      }
+    },
+    {
+      "name": "unicode_property",
+      "query": "MATCH (a {id: 1, name: 'café'})-[:CHAIN*1..2]->(v) RETURN v.id AS id ORDER BY id",
+      "neo4j": {
+        "default": {
+          "rows": [
+            [
+              2
+            ],
+            [
+              3
+            ]
+          ]
+        }
+      },
+      "hydradb": {
+        "Legacy": {
+          "default": {
+            "rows": [
+              [
+                2
+              ],
+              [
+                3
+              ]
+            ]
+          }
+        },
+        "Experimental": {
+          "default": {
+            "rows": [
+              [
+                2
+              ],
+              [
+                3
+              ]
+            ]
+          }
+        },
+        "DataFusion": {
+          "default": {
+            "error_class": "query",
+            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+          }
+        }
+      }
+    },
+    {
+      "name": "integer_boundary",
+      "query": "MATCH ({id: 9223372036854775807})-[:CHAIN*1..2]->(v) RETURN v.id AS id",
+      "neo4j": {
+        "default": {
+          "rows": []
+        }
+      },
+      "hydradb": {
+        "Legacy": {
+          "default": {
+            "rows": []
+          }
+        },
+        "Experimental": {
+          "default": {
+            "rows": []
+          }
+        },
+        "DataFusion": {
+          "default": {
+            "error_class": "query",
+            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+          }
+        }
+      }
+    },
+    {
+      "name": "integer_overflow",
+      "query": "MATCH ({id: 9223372036854775808})-[:CHAIN*1..2]->(v) RETURN v.id AS id",
+      "neo4j": {
+        "default": {
+          "error_class": "Neo.ClientError.Statement.SyntaxError",
+          "message_contains": "integer is too large (line 1, column 13 (offset: 12))"
+        }
+      },
+      "hydradb": {
+        "Legacy": {
+          "default": {
+            "rows": []
+          }
+        },
+        "Experimental": {
+          "default": {
+            "rows": []
+          }
+        },
+        "DataFusion": {
+          "default": {
+            "error_class": "query",
+            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+          }
+        }
+      }
+    },
+    {
+      "name": "negative_id",
+      "query": "MATCH ({id: -1})-[:CHAIN*1..2]->(v) RETURN v.id AS id",
+      "neo4j": {
+        "default": {
+          "rows": []
+        }
+      },
+      "hydradb": {
+        "Legacy": {
+          "default": {
+            "error_class": "query",
+            "message_contains": "OpenCypher query is not supported yet: node id property must be an integer"
+          }
+        },
+        "Experimental": {
+          "default": {
+            "rows": []
+          }
+        },
+        "DataFusion": {
+          "default": {
+            "error_class": "query",
+            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+          }
+        }
+      }
+    },
+    {
+      "name": "cycle",
+      "query": "MATCH ({id: 30})-[:CYCLE*1..2]->(v) RETURN v.id AS id ORDER BY id",
+      "neo4j": {
+        "default": {
+          "rows": [
+            [
+              30
+            ],
+            [
+              31
+            ]
+          ]
+        }
+      },
+      "hydradb": {
+        "Legacy": {
+          "default": {
+            "rows": [
+              [
+                30
+              ],
+              [
+                31
+              ]
+            ]
+          }
+        },
+        "Experimental": {
+          "default": {
+            "rows": [
+              [
+                30
+              ],
+              [
+                31
+              ]
+            ]
+          }
+        },
+        "DataFusion": {
+          "default": {
+            "error_class": "query",
+            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+          }
+        }
+      }
+    },
+    {
+      "name": "parallel_count",
+      "query": "MATCH ({id: 40})-[:PARALLEL*1..1]->(v) RETURN count(*) AS total",
+      "neo4j": {
+        "default": {
+          "rows": [
+            [
+              2
+            ]
+          ]
+        }
+      },
+      "hydradb": {
+        "Legacy": {
+          "default": {
+            "rows": [
+              [
+                1
+              ]
+            ]
+          }
+        },
+        "Experimental": {
+          "default": {
+            "rows": [
+              [
+                2
+              ]
+            ]
+          }
+        },
+        "DataFusion": {
+          "default": {
+            "error_class": "query",
+            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+          }
+        }
+      }
+    },
+    {
+      "name": "scan_budget",
+      "query": "MATCH ({id: 10})-[:CHAIN*1..2]->(v) RETURN count(*) AS total",
+      "neo4j": {
+        "default": {
+          "rows": [
+            [
+              0
+            ]
+          ]
+        },
+        "oversized_tail": {
+          "rows": [
+            [
+              2999
+            ]
+          ]
+        },
+        "reindexed": {
+          "rows": [
+            [
+              2999
+            ]
+          ]
+        }
+      },
+      "hydradb": {
+        "Legacy": {
+          "default": {
+            "rows": [
+              [
+                0
+              ]
+            ]
+          },
+          "oversized_tail": {
+            "error_class": "admission",
+            "message_contains": "graph_storage_frontier_edges rejected by admission control: actual 2999 exceeds limit 2000"
+          },
+          "reindexed": {
+            "error_class": "admission",
+            "message_contains": "cypher_graph_kernel_count_edge_visits rejected by admission control: actual 2999 exceeds limit 2000"
+          }
+        },
+        "Experimental": {
+          "default": {
+            "rows": [
+              [
+                0
+              ]
+            ]
+          },
+          "oversized_tail": {
+            "error_class": "admission",
+            "message_contains": "query_out_neighbors_storage_records rejected by admission control: actual 2001 exceeds limit 2000"
+          },
+          "reindexed": {
+            "error_class": "admission",
+            "message_contains": "experimental_cypher_expand_scanned_edges rejected by admission control: actual 2999 exceeds limit 2000"
+          }
+        },
+        "DataFusion": {
+          "default": {
+            "error_class": "query",
+            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+          }
+        }
+      }
+    },
+    {
+      "name": "degree",
+      "query": "CALL algo.degree({label: 'Entity', relTypes: ['CHAIN'], relDirection: 'outgoing'}) YIELD node, degree RETURN node.id AS id, degree",
+      "neo4j": {
+        "default": {
+          "error_class": "Neo.ClientError.Procedure.ProcedureNotFound",
+          "message_contains": "There is no procedure with the name `algo.degree` registered for this database instance. Please ensu"
+        }
+      },
+      "hydradb": {
+        "Legacy": {
+          "default": {
+            "rows": [
+              [
+                1,
+                1
+              ]
+            ]
+          },
+          "oversized_tail": {
+            "error_class": "admission",
+            "message_contains": "native_degree_scan_edges rejected by admission control: actual 2001 exceeds limit 2000"
+          }
+        },
+        "Experimental": {
+          "default": {
+            "rows": [
+              [
+                1,
+                1
+              ]
+            ]
+          },
+          "oversized_tail": {
+            "error_class": "admission",
+            "message_contains": "native_degree_scan_edges rejected by admission control: actual 2001 exceeds limit 2000"
+          }
+        },
+        "DataFusion": {
+          "default": {
+            "error_class": "query",
+            "message_contains": "Cypher25 parse error: unsupported Cypher form: the DataFusion route accepts one typed query statemen"
+          }
+        }
+      }
+    },
+    {
+      "name": "degree_equivalent",
+      "query": "MATCH (n:Entity)-[r:CHAIN]->() RETURN n.id AS id, count(r) AS degree ORDER BY id",
+      "neo4j": {
+        "default": {
+          "rows": [
+            [
+              1,
+              1
+            ]
+          ]
+        }
+      },
+      "hydradb": {
+        "Legacy": {
+          "default": {
+            "rows": [
+              [
+                1,
+                1
+              ]
+            ]
+          }
+        },
+        "Experimental": {
+          "default": {
+            "rows": [
+              [
+                1,
+                1
+              ]
+            ]
+          }
+        },
+        "DataFusion": {
+          "default": {
+            "rows": [
+              [
+                1,
+                1
+              ]
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "oracle": {
+    "image": "neo4j:5@sha256:577eb43120e8688e62e753e962c47d30044ecaa95147ee5386c29f226b878008",
+    "version": "5.26.33"
+  }
+}

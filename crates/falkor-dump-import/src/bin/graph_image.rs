@@ -57,7 +57,6 @@ const SORT_BUDGET_BYTES: usize = 2 * 1024 * 1024 * 1024;
 const FINALIZE_BATCH_SIZE: usize = 8_192;
 /// The indexer's statistics limits, read the way it reads them, with its
 /// defaults (`PlannerStatisticsBuildLimits::default()`).
-const STATISTICS_MAX_ENTRIES_VAR: &str = "GRAPH_PLANNER_STATISTICS_MAX_ENTRIES";
 const STATISTICS_EXACT_CAP_VAR: &str = "GRAPH_PLANNER_STATISTICS_EXACT_CAP";
 /// The write path an image mirrors: the cypher engine whose `UNWIND`
 /// lowering reaches `UpsertVertices` and `CreateEdges`. Under DataFusion the
@@ -295,7 +294,6 @@ fn statistics_limits(values: &BTreeMap<String, String>) -> Result<PlannerStatist
         Ok(parsed)
     };
     Ok(PlannerStatisticsBuildLimits {
-        max_entries: positive(STATISTICS_MAX_ENTRIES_VAR, defaults.max_entries)?,
         exact_entries: positive(STATISTICS_EXACT_CAP_VAR, defaults.exact_entries)?,
         deadline: None,
         ..defaults
@@ -1061,7 +1059,6 @@ struct Receipt {
 
 #[derive(Debug, Serialize)]
 struct StatisticsLimits {
-    max_entries: u64,
     exact_entries: u64,
 }
 
@@ -1222,7 +1219,6 @@ async fn build(
             .map(|(edge_type, generation)| (edge_type.clone(), generation.into()))
             .collect(),
         statistics_limits: StatisticsLimits {
-            max_entries: statistics.max_entries,
             exact_entries: statistics.exact_entries,
         },
         planner_statistics_published: finalized.planner_statistics_published,

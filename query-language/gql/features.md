@@ -91,7 +91,7 @@ Minimum conformance (§24.2) is everything in Clauses 6 to 23 that no Conformanc
 | `20.7 NULLIF` | `NULLIF` | ✅ | ✅ | ✅ | — |  |
 | `20.7 COALESCE` | `COALESCE` | ✅ | ✅ | ✅ | — |  |
 | `20.9 COUNT(*)` | `COUNT(*)` | ✅ | ✅ | ✅ | ✅ |  |
-| `20.9` | `COUNT` `SUM` `AVG` `MIN` `MAX` | ✅ | ✅ | ✅ | ➖ | Deviation: `SUM` over no values is `0`, not null; and without `GROUP BY`, items that do not aggregate group the result, as in Cypher. |
+| `20.9` | `COUNT` `SUM` `AVG` `MIN` `MAX` | ✅ | ✅ | ✅ | ➖ | Deviation: `SUM` over no values is `0`, not null; final integer totals outside INT64 become FLOAT; integer SUM/AVG retain widened exact intermediates. Without `GROUP BY`, items that do not aggregate group the result, as in Cypher. |
 | `20.9 DISTINCT` | `DISTINCT` and `ALL` in aggregates | ✅ | ✅ | ✅ | — |  |
 | `20.11` | Property references | ✅ | ✅ | ✅ | ✅ |  |
 | `20.12` | Binding variable references | ✅ | ✅ | ✅ | ✅ |  |
@@ -437,7 +437,7 @@ Annex D, Table D.1, plus the IDs Corrigendum 1 introduces, marked "(Cor 1)".
 
 Every Syntax Rule that restricts what a query may say, and every rule that raises a condition, in Clauses 6 to 23, for mandatory and optional features alike; as Corrigendum 1 amends them, in our own words. A running row's Diagnostics cell comes from its rules here. The ledger is `query-language/gql/tests/engine/gql_features/rules.rs`.
 
-481 rules: 272 pinned by a test, 59 extensions (non-conforming language also accepted), 12 deviations, 84 not applicable here, 9 gaps, and 45 pending for features that do not run yet.
+481 rules: 270 pinned by a test, 59 extensions (non-conforming language also accepted), 13 deviations, 84 not applicable here, 10 gaps, and 45 pending for features that do not run yet.
 
 | Rule | Row | What it requires | How it is held |
 |---|---|---|---|
@@ -762,7 +762,7 @@ Every Syntax Rule that restricts what a query may say, and every rule that raise
 | §20.9 SR 4 | `20.9` | aggregates do not nest | test `an_aggregate_appears_only_where_it_can_aggregate` |
 | §20.9 SR 7 | `20.9 COUNT(*)` | `COUNT(*)` appears only in an aggregating item | test `an_aggregate_appears_only_where_it_can_aggregate` |
 | §20.9 SR 8 | `20.9` | SUM and AVG take numbers | Extension (IE005): the engine types values as it evaluates them, so a statically wrong operand raises `22G03` at execution instead of `42000` at preparation |
-| §20.9 GR 3 (numbers) | `20.9` | an intermediate result out of range raises `22003` | test `an_integer_sum_must_fit_64_bits` |
+| §20.9 GR 3 (numbers) | `20.9` | an intermediate result out of range raises `22003` | Gap: query-level coverage of widened numeric intermediate exhaustion is missing |
 | §20.9 GR 3 (strings) | `20.9` | an intermediate string out of range raises `22001` | Not applicable: IL013: character strings have no maximum length, so nothing is truncated |
 | §20.9 GR 3 (lists, Cor 1) | `GF10` | an intermediate list out of range raises `2202F` | Not applicable: IL015: lists are bounded only by memory, so no list result is out of range |
 | §20.9 SR 8 e) | `GF10` | STDDEV_POP and STDDEV_SAMP take numbers | Extension (IE005): the engine types values as it evaluates them, so a statically wrong operand raises `22G03` at execution instead of `42000` at preparation |
@@ -774,7 +774,7 @@ Every Syntax Rule that restricts what a query may say, and every rule that raise
 | §14.11 GR 3 b) (plain items) | `20.9` | without GROUP BY, items that do not aggregate do not group the result | Deviation: the engine groups by them, as Cypher does |
 | §20.9 GR 7 (no values) | `20.9` | SUM over no values is null | Deviation: the engine answers `0`, as Neo4j does |
 | §20.9 GR 3 a) iii) | `20.9` | MAX and MIN compare by §19.3, so values that cannot be compared raise `22G04` | Deviation: the extreme in the engine's order of types (US007), as ORDER BY sorts them |
-| §20.9 GR 7 (SUM) | `20.9` | a SUM out of range raises `22003` | test `an_integer_sum_must_fit_64_bits` |
+| §20.9 GR 7 (SUM) | `20.9` | a SUM out of range raises `22003` | Deviation: a final integer SUM outside INT64 becomes FLOAT rather than raising 22003 (N7) |
 | §20.9 GR 7 (COLLECT_LIST, Cor 1) | `GF10` | a COLLECT_LIST out of range raises `2202F` | Not applicable: IL015: lists are bounded only by memory, so no list result is out of range |
 | §20.9 (DISTINCT) | `20.9 DISTINCT` | DISTINCT in an aggregate | Not applicable: its other aggregate rules are listed for 20.9 |
 | §20.10 (Format) | `G100` | ELEMENT_ID takes an element variable reference, not an expression | test `element_id_names_an_element` |

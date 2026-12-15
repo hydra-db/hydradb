@@ -262,6 +262,42 @@ pub struct PropertyProjection {
     pub include_labels: bool,
 }
 
+/// A scalar property interval whose complete contents are present in a
+/// relationship property index. Both endpoints must have the same scalar
+/// domain; this excludes native properties that have no scalar index entries.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OrderedRelationshipScanRequest {
+    pub relationship_type: Arc<str>,
+    pub property: Arc<str>,
+    pub descending: bool,
+    pub lower: CypherValue,
+    pub upper: CypherValue,
+    pub lower_inclusive: bool,
+    pub upper_inclusive: bool,
+}
+
+impl OrderedRelationshipScanRequest {
+    pub fn validate(&self) -> Result<()> {
+        let domain = |value: &CypherValue| match value {
+            CypherValue::Boolean(_) => Some(0),
+            CypherValue::Integer(_) => Some(1),
+            CypherValue::Float(value) if value.is_finite() => Some(1),
+            CypherValue::String(_) => Some(2),
+            _ => None,
+        };
+        if self.relationship_type.is_empty()
+            || self.property.is_empty()
+            || domain(&self.lower).is_none()
+            || domain(&self.lower) != domain(&self.upper)
+        {
+            return Err(GraphProviderError::InvalidRequest(
+                "ordered relationship scan requires a bounded scalar interval".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl PropertyProjection {
     pub fn none() -> Self {
         Self {
@@ -312,6 +348,7 @@ pub enum ScanSource {
     },
     Relationships {
         relationship_types: Vec<Arc<str>>,
+        include_structural: bool,
         direction: RelationshipDirection,
         source_node_id: Option<NodeId>,
         destination_node_id: Option<NodeId>,
@@ -461,11 +498,13 @@ impl<T: GraphReadView + ?Sized> PreparedGraphScan for LegacyPreparedScan<'_, T> 
             }),
             ScanSource::Relationships {
                 relationship_types,
+                include_structural,
                 direction,
                 source_node_id,
                 destination_node_id,
             } => self.view.scan_relationships(RelationshipScanSpec {
                 relationship_types: relationship_types.clone(),
+                include_structural: *include_structural,
                 direction: *direction,
                 source_node_id: *source_node_id,
                 destination_node_id: *destination_node_id,
@@ -498,6 +537,8 @@ pub enum RelationshipDirection {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RelationshipScanSpec {
     pub relationship_types: Vec<Arc<str>>,
+    /// Include adjacency-only relationships alongside identified records.
+    pub include_structural: bool,
     pub direction: RelationshipDirection,
     pub source_node_id: Option<NodeId>,
     pub destination_node_id: Option<NodeId>,
@@ -679,9 +720,25 @@ pub trait GraphReadView: Send + Sync {
 
     fn scan_relationships(&self, spec: RelationshipScanSpec) -> Result<GraphBatchStream>;
 
+    /// Relationships in semantic property order, then source and destination
+    /// in the same direction. Parallel relationship IDs may be unordered.
+    /// The stream is lazy and uses the view's pinned snapshot and budgets.
+    fn scan_relationships_ordered(&self, _request: OrderedRelationshipScanRequest) -> Result<GraphBatchStream> {
+        Err(GraphProviderError::UnsupportedCapability {
+            capability: "ordered relationship property scan",
+        })
+    }
+
     fn seek(&self, spec: SeekSpec) -> Result<GraphBatchStream>;
 
     fn expand_batch(&self, request: ExpansionRequest) -> Result<GraphBatchStream>;
+
+    /// Return one match per connected endpoint pair, without relationship
+    /// identities. Every emitted pair must exist in this pinned snapshot.
+    /// `None` means the ordinary relationship expansion must be used instead.
+    fn expand_exact_neighbors(&self, _request: ExpansionRequest) -> Result<Option<GraphBatchStream>> {
+        Ok(None)
+    }
 
     fn fetch_nodes(&self, request: NodeFetchRequest) -> Result<GraphBatchStream>;
 

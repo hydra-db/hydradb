@@ -1,10 +1,10 @@
 [package]
+license = "Elastic-2.0"
 name = "hydradb-graph-plan"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 description = "Semantic graph IR and KV physical plans for HydraDB"
-license.workspace = true
 publish = false
 
 [dependencies]

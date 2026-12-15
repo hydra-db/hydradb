@@ -1,10 +1,10 @@
 [package]
-name = "turbolay-proxy-topology"
+license = "Elastic-2.0"
+name = "hydradb-proxy-topology"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
-description = "Who the turbolay proxy routes to: backend membership and the proxy replica set, published as one snapshot"
-license.workspace = true
+description = "Who the HydraDB proxy routes to: backend membership and the proxy replica set, published as one snapshot"
 publish = false
 
 # Knows nothing of routing or protocols. It publishes a `RouteSnapshot` on a
@@ -15,7 +15,7 @@ async-trait = { workspace = true }
 hydradb-placement = { path = "../../placement", default-features = false }
 tokio = { workspace = true, features = ["fs"] }
 tracing = { workspace = true }
-turbolay-proxy-types = { path = "../types" }
+hydradb-proxy-types = { path = "../types" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

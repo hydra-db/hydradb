@@ -1,15 +1,15 @@
 [package]
+license = "Elastic-2.0"
 name = "hydradb-cypher-df"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 description = "Cypher binding and DataFusion execution over the graph IR"
-license.workspace = true
 publish = false
 
 [dependencies]
 async-trait = { workspace = true }
-datafusion = { workspace = true }
+datafusion = { workspace = true, features = ["math_expressions"] }
 futures = { workspace = true }
 hydradb-cypher-ast = { path = "../cypher-ast" }
 hydradb-cypher-parser-antlr = { path = "../cypher-parser-antlr" }

@@ -100,7 +100,7 @@ impl std::fmt::Debug for CommitToken {
 
 pub type MutationProperties = BTreeMap<String, CypherValue>;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum MutationTarget {
     Node(NodeId),
     Relationship(RelationshipId),

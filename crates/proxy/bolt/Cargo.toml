@@ -1,10 +1,10 @@
 [package]
-name = "turbolay-proxy-bolt"
+license = "Elastic-2.0"
+name = "hydradb-proxy-bolt"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
-description = "The turbolay proxy's Bolt adapter: terminates client sessions, answers ROUTE, pools backend connections and relays units of work"
-license.workspace = true
+description = "The HydraDB proxy's Bolt adapter: terminates client sessions, answers ROUTE, pools backend connections and relays units of work"
 publish = false
 
 # No pingora types. The session runs over any `AsyncRead + AsyncWrite`, so tests
@@ -18,8 +18,8 @@ prometheus = { workspace = true }
 subtle = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "net"] }
 tracing = { workspace = true }
-turbolay-proxy-core = { path = "../core" }
-turbolay-proxy-types = { path = "../types" }
+hydradb-proxy-core = { path = "../core" }
+hydradb-proxy-types = { path = "../types" }
 
 [dev-dependencies]
 arc-swap = { workspace = true }

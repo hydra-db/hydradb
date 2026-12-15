@@ -38,7 +38,7 @@ fn fixture() -> MemoryStorage {
 fn ids(rows: &[QueryRow]) -> Vec<u64> {
     rows.iter()
         .map(|row| match row.values.as_slice() {
-            [QueryValue::VertexId(id)] => *id,
+            [QueryValue::Identity(id)] => *id,
             other => panic!("unexpected row {other:?}"),
         })
         .collect()

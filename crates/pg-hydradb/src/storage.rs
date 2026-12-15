@@ -254,11 +254,13 @@ pub fn open_graph<C>(name: &str, options: &Options<C>) -> Result<Box<AdjacencyGr
         .ok_or_else(|| refused("unknown_graph", "unknown graph"))?
         .0;
     let declaration: Declaration = serde_json::from_value(declaration).map_err(source_error)?;
-    if declaration.vertex_tables.is_empty() || declaration.vertex_tables.len() > u16::MAX as usize {
-        return Err(source_error("graph must have between one and 65535 vertex tables"));
+    // Labels are stored as smallint, so create_graph allows at most i16::MAX
+    // tables of each kind.
+    if declaration.vertex_tables.is_empty() || declaration.vertex_tables.len() > i16::MAX as usize {
+        return Err(source_error("graph must have between one and 32767 vertex tables"));
     }
-    if declaration.edge_tables.len() > u16::MAX as usize {
-        return Err(source_error("graph has more than 65535 edge tables"));
+    if declaration.edge_tables.len() > i16::MAX as usize {
+        return Err(source_error("graph has more than 32767 edge tables"));
     }
 
     // Every column the graph reads, by relation.
@@ -385,9 +387,17 @@ pub fn open_graph<C>(name: &str, options: &Options<C>) -> Result<Box<AdjacencyGr
                 'oid', c.oid::bigint,
                 'allowed', has_table_privilege(c.oid, 'SELECT') AND has_schema_privilege(c.relnamespace, 'USAGE'),
                 'unfit', hydradb.source_unfit(c.oid),
-                'triggers', CASE WHEN (SELECT count(*) FROM pg_trigger t WHERE t.tgrelid = c.oid
-                        AND t.tgname IN (SELECT 'pg_hydradb_' || md5(g.name) || suffix
-                            FROM unnest(ARRAY['_i', '_d', '_r', '_t']) suffix)
+                'triggers', CASE WHEN (SELECT count(*) FROM pg_trigger t
+                        JOIN (VALUES ('_i', 4, NULL, 'new_rows'), ('_d', 8, 'old_rows', NULL),
+                                     ('_r', 16, 'old_rows', 'new_rows'), ('_t', 32, NULL, NULL))
+                            expected(suffix, event, old_table, new_table)
+                            ON t.tgname = 'pg_hydradb_' || md5(g.name) || expected.suffix
+                        WHERE t.tgrelid = c.oid AND t.tgtype = expected.event
+                        AND t.tgoldtable::text IS NOT DISTINCT FROM expected.old_table
+                        AND t.tgnewtable::text IS NOT DISTINCT FROM expected.new_table
+                        AND t.tgattr = ''::int2vector AND t.tgqual IS NULL
+                        AND NOT t.tgisinternal AND t.tgconstraint = 0
+                        AND NOT t.tgdeferrable AND NOT t.tginitdeferred
                         AND t.tgenabled = 'A'
                         AND t.tgfoid IN ('hydradb.maintain_rows()'::regprocedure)
                         AND t.tgnargs = 1 AND t.tgargs = convert_to(g.name, 'UTF8') || decode('00', 'hex')) <> 4

@@ -5,6 +5,7 @@ import copy
 import importlib.util
 import json
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -39,7 +40,7 @@ class LedgerValidationTests(unittest.TestCase):
         self.temporary.cleanup()
 
     def test_current_ledger_passes(self) -> None:
-        self.assertEqual(ledger_script.validate(), (43, 484))
+        self.assertEqual(ledger_script.validate(), (43, 515))
 
     def test_missing_byog_record_fails(self) -> None:
         payload = json.loads(self.ledger.read_text(encoding="utf-8"))
@@ -78,21 +79,37 @@ class AggregateGateTests(unittest.TestCase):
         self.output = self.root / "output"
         self.policy = self.root / "divergences.json"
         self.capabilities = self.root / "capabilities.json"
-        self.case_id = "opencypher-tck@revision:feature.feature:1:1:-:-"
+        lock = aggregate_script.load(aggregate_script.CORPUS_LOCK)
+        self.revision = lock["commit"]
+        self.case_id = f"opencypher-tck@{self.revision}:feature.feature:1:1:-:-"
+        self.advisory_case_id = f"opencypher-tck@{self.revision}:feature.feature:2:1:-:-"
         self.inventory = {
+            "schema_version": 1,
             "engine": "legacy",
-            "corpus_revision": "revision",
-            "corpus_sha256": "sha256:digest",
-            "feature_files": 220,
-            "scenario_definitions": 1615,
-            "expected_scenario_definitions": 1615,
-            "expanded_cases": 1,
-            "selected_cases": 1,
-            "case_ids": [self.case_id],
-            "execution_ids": [f"{self.case_id}#0"],
+            "corpus_revision": self.revision,
+            "corpus_sha256": lock["corpus_sha256"],
+            "feature_files": lock["feature_files"],
+            "scenario_definitions": lock["scenario_definitions"],
+            "expected_scenario_definitions": lock["scenario_definitions"],
+            "expanded_cases": 2,
+            "selected_cases": 2,
+            "case_ids": [self.case_id, self.advisory_case_id],
+            "execution_ids": [f"{self.case_id}#0", f"{self.advisory_case_id}#0"],
         }
         self.policy.write_text(json.dumps({"schema_version": 1, "divergences": []}), encoding="utf-8")
         self.capabilities.write_text(json.dumps({"schema_version": 1, "unsupported": []}), encoding="utf-8")
+        self.write_baseline({})
+
+    def write_baseline(self, setup_failures: dict[str, str]) -> None:
+        (self.root / "datafusion-baseline.json").write_text(
+            json.dumps({
+                "corpus_revision": self.revision,
+                "source": "synthetic report",
+                "passing_cases": [self.case_id],
+                "setup_failures": setup_failures,
+            }),
+            encoding="utf-8",
+        )
 
     def tearDown(self) -> None:
         self.temporary.cleanup()
@@ -100,20 +117,23 @@ class AggregateGateTests(unittest.TestCase):
     def records(self, engine: str) -> list[dict]:
         return [
             {
-                "case_id": self.case_id,
+                "case_id": case_id,
                 "engine": engine,
                 "step": 0,
                 "layer": layer,
                 "verdict": "pass",
-                "evidence": {},
+                "evidence": {"observation": {"engine": engine, "execution_path": "DataFusion Cypher read"}}
+                if engine == "datafusion"
+                else {},
             }
+            for case_id in self.inventory["case_ids"]
             for layer in sorted(aggregate_script.EXPECTED_LAYERS)
         ]
 
     def write_fixture(self, mutate=None) -> None:
         for engine in sorted(aggregate_script.EXPECTED_ENGINES):
             directory = self.shards / engine
-            directory.mkdir(parents=True)
+            directory.mkdir(parents=True, exist_ok=True)
             inventory = copy.deepcopy(self.inventory)
             inventory["engine"] = engine
             records = self.records(engine)
@@ -121,15 +141,92 @@ class AggregateGateTests(unittest.TestCase):
                 mutate(engine, inventory, records)
             (directory / "inventory.json").write_text(json.dumps(inventory), encoding="utf-8")
             (directory / "report.json").write_text(
-                json.dumps({"corpus_revision": "revision", "records": records}), encoding="utf-8"
+                json.dumps({
+                    "schema_version": 1,
+                    "corpus_revision": self.revision,
+                    "repository_revision": "fixture-repository-revision",
+                    "records": records,
+                }),
+                encoding="utf-8",
             )
 
     def aggregate(self) -> list[str]:
-        return aggregate_script.aggregate(self.shards, self.output, self.policy, self.capabilities)
+        return aggregate_script.aggregate(
+            self.shards, self.output, self.policy, self.capabilities, repository_revision="fixture-repository-revision"
+        )
 
     def test_baseline_fixture_passes(self) -> None:
         self.write_fixture()
         self.assertEqual(self.aggregate(), [])
+
+    def test_datafusion_report_and_repository_revision_are_required(self) -> None:
+        self.write_fixture()
+        report = self.shards / "datafusion" / "report.json"
+        payload = json.loads(report.read_text(encoding="utf-8"))
+        payload["repository_revision"] = "stale"
+        report.write_text(json.dumps(payload), encoding="utf-8")
+        self.assertTrue(any("repository revision differs" in error for error in self.aggregate()))
+        report.unlink()
+        self.assertTrue(any("missing report for inventory" in error and "datafusion" in error for error in self.aggregate()))
+
+    def test_datafusion_baseline_pass_regressions_gate_new_differences_stay_visible(self) -> None:
+        def mutate_case(case_id):
+            def mutate(engine, inventory, records):
+                if engine == "datafusion":
+                    next(record for record in records if record["case_id"] == case_id and record["layer"] == "execution")["verdict"] = "fail"
+
+            return mutate
+
+        self.write_fixture(mutate_case(self.advisory_case_id))
+        self.assertEqual(self.aggregate(), [])
+        payload = json.loads((self.output / "aggregate.json").read_text(encoding="utf-8"))
+        self.assertEqual(payload["verdicts_by_engine"]["datafusion"]["fail"], 1)
+
+        self.write_fixture(mutate_case(self.case_id))
+        self.assertTrue(any("DataFusion baseline pass regressed" in error for error in self.aggregate()))
+
+    def test_datafusion_setup_failure_requires_exact_case_and_evidence(self) -> None:
+        reason = 'Setup("recorded product gap")'
+        self.write_baseline({self.advisory_case_id: reason})
+
+        def block_case(adapter_failure):
+            def mutate(engine, inventory, records):
+                for record in records:
+                    if engine == "datafusion" and record["case_id"] == self.advisory_case_id:
+                        record.update(verdict="blocked", evidence={"adapter_failure": adapter_failure})
+
+            return mutate
+
+        self.write_fixture(block_case(reason))
+        self.assertEqual(self.aggregate(), [])
+        self.write_fixture()
+        self.assertEqual(self.aggregate(), [])
+        for failure in ['Setup("different error")', "Timeout", None]:
+            with self.subTest(failure=failure):
+                self.write_fixture(block_case(failure))
+                self.assertTrue(any("adapter failure" in error or "unexplained blocked" in error for error in self.aggregate()))
+
+    def test_datafusion_cannot_report_a_legacy_query_observation(self) -> None:
+        def mutate(engine, inventory, records):
+            if engine == "datafusion":
+                records[0]["evidence"]["observation"]["execution_path"] = "legacy libcypher parser and shard executor"
+
+        self.write_fixture(mutate)
+        self.assertTrue(any("does not use the DataFusion route" in error for error in self.aggregate()))
+
+    def test_datafusion_unsupported_requires_capability_evidence(self) -> None:
+        def unsupported_case(reason):
+            def mutate(engine, inventory, records):
+                for record in records:
+                    if engine == "datafusion" and record["case_id"] == self.advisory_case_id:
+                        record.update(verdict="unsupported", evidence={"adapter_failure": reason})
+
+            return mutate
+
+        self.write_fixture(unsupported_case('Unsupported("procedure fixture")'))
+        self.assertEqual(self.aggregate(), [])
+        self.write_fixture(unsupported_case('Infrastructure("adapter failed")'))
+        self.assertTrue(any("unsupported verdict without capability evidence" in error for error in self.aggregate()))
 
     def test_missing_report_record_fails(self) -> None:
         self.write_fixture(lambda engine, inventory, records: records.pop() if engine == "legacy" else None)
@@ -191,9 +288,9 @@ class AggregateGateTests(unittest.TestCase):
         self.assertTrue(any("unexpected blocked verdict" in error for error in self.aggregate()))
 
     def allow_divergence(self, layer: str, records: list[dict]) -> None:
-        failing = [record for record in records if record["layer"] == layer]
+        failing = [record for record in records if record["layer"] == layer and record["case_id"] == self.case_id]
         entry = {
-            "corpus_revision": "revision",
+            "corpus_revision": self.revision,
             "case_id": self.case_id,
             "engine": "legacy",
             "layer": layer,
@@ -210,6 +307,8 @@ class AggregateGateTests(unittest.TestCase):
             if engine != "legacy":
                 return
             for record in records:
+                if record["case_id"] != self.case_id:
+                    continue
                 if record["layer"] == failed_layer:
                     record["verdict"] = "fail"
                     record["evidence"] = {"mismatch": failed_layer}
@@ -258,6 +357,45 @@ class AggregateGateTests(unittest.TestCase):
         )
         self.assertTrue(any("cleanup failure" in error for error in self.aggregate()))
 
+    def unsupported_fixture(self, observed_reason: str, actual_reason: str) -> None:
+        self.capabilities.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "unsupported": [{
+                    "corpus_revision": self.revision,
+                    "case_id": self.case_id,
+                    "capability": "composite parameters",
+                    "observed_reason": observed_reason,
+                    "reason": "fixture",
+                    "owner": "fixture",
+                    "reference": "fixture",
+                    "review_by": "2999-01-01",
+                    "engines": sorted(aggregate_script.POLICY_ENGINES),
+                }],
+            }),
+            encoding="utf-8",
+        )
+
+        def mutate(engine, inventory, records):
+            for record in records:
+                if engine in aggregate_script.POLICY_ENGINES and record["case_id"] == self.case_id:
+                    record["verdict"] = "unsupported"
+                    record["evidence"]["adapter_failure"] = actual_reason
+
+        self.write_fixture(mutate)
+
+    def test_capability_reason_must_match_the_adapter_failure_exactly(self) -> None:
+        recorded = 'Unsupported("parameter $expr uses a composite value unsupported by the production shard context")'
+        self.unsupported_fixture(recorded, recorded)
+        self.assertEqual(self.aggregate(), [])
+
+    def test_drifted_adapter_failure_text_fails_the_gate(self) -> None:
+        self.unsupported_fixture(
+            'Unsupported("parameter $expr uses a composite value unsupported by the production shard context")',
+            'Unsupported("parameter $expr is a map value unsupported by the production shard context")',
+        )
+        self.assertTrue(any("unsupported capability changed" in error for error in self.aggregate()))
+
     def test_skipped_verdict_fails(self) -> None:
         self.write_fixture(
             lambda engine, inventory, records: records[0].update(verdict="skipped") if engine == "legacy" else None
@@ -272,6 +410,23 @@ class RunnerSafetyTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.temporary.cleanup()
+
+    def test_every_engine_builds_the_conformance_target_features(self) -> None:
+        self.assertEqual(aggregate_script.EXPECTED_ENGINES, set(runner_script.ENGINE_FEATURES))
+        for engine, features in runner_script.ENGINE_FEATURES.items():
+            self.assertIn("experimental-cypher-engine", features.split(","), engine)
+        self.assertIn("datafusion-cypher-engine", runner_script.ENGINE_FEATURES["datafusion"].split(","))
+        self.assertNotIn("datafusion", aggregate_script.POLICY_ENGINES)
+
+    def test_every_engine_report_reaches_the_required_aggregate(self) -> None:
+        workflow = (SCRIPT_DIR.parents[2] / ".github" / "workflows" / "opencypher-tck.yml").read_text(encoding="utf-8")
+        matrix = re.search(r"^\s*engine:\s*\[([^]]+)\]", workflow, re.MULTILINE)
+        self.assertIsNotNone(matrix)
+        self.assertEqual({engine.strip() for engine in matrix.group(1).split(",")}, aggregate_script.EXPECTED_ENGINES)
+        self.assertIn("name: opencypher-tck-${{ matrix.engine }}", workflow)
+        self.assertIn("pattern: opencypher-tck-*", workflow)
+        self.assertIn("needs: corpus", workflow)
+        self.assertNotIn("continue-on-error", workflow)
 
     def test_report_path_inside_repository_is_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "outside the repository"):
@@ -292,6 +447,13 @@ class RunnerSafetyTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(crash_reason, "exit 23")
         self.assertEqual(runner_script.process_failure_kind(crash_reason), "process_exit")
+
+    def test_missing_shard_report_blocks_every_execution_step(self) -> None:
+        records = runner_script.blocked_case("case", "datafusion", [0, 1], "process completed without a report")
+        self.assertEqual({(record["step"], record["layer"]) for record in records}, {
+            (step, layer) for step in (0, 1) for layer in aggregate_script.EXPECTED_LAYERS
+        })
+        self.assertTrue(all(record["evidence"]["adapter_failure"] == "missing_report" for record in records))
 
     def test_unrelated_report_file_is_preserved(self) -> None:
         report = Path(tempfile.mkdtemp(dir="/var/tmp"))

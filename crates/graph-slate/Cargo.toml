@@ -1,21 +1,20 @@
 [package]
+license = "Elastic-2.0"
 name = "hydradb-graph-slate"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 description = "SlateDB graph persistence and provider implementation"
-license.workspace = true
 publish = false
 
 [features]
 default = []
-opencypher = []
+opencypher = ["dep:hydradb-graph-types"]
 experimental-cypher-engine = ["opencypher"]
 datafusion-cypher-engine = ["opencypher", "dep:arrow-array", "dep:arrow-buffer", "dep:arrow-schema", "dep:hydradb-graph-provider", "dep:hydradb-graph-types"]
 json-properties = ["dep:serde_json"]
 query-transport = ["opencypher", "dep:serde", "json-properties", "hydradb-scope/serde"]
 client-api = ["query-transport"]
-test-support = []
 
 [dependencies]
 async-trait = { workspace = true }
@@ -44,6 +43,7 @@ hydradb-graph-types = { path = "../graph-types", optional = true }
 
 [dev-dependencies]
 bytes = { workspace = true }
+proptest = { workspace = true }
 ulid = { workspace = true }
 slatedb-common = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["test-util"] }

@@ -2,7 +2,7 @@
 name = "hydradb-pg-graph-query"
 version = "0.1.0"
 edition = "2021"
-license.workspace = true
+license = "Elastic-2.0"
 publish = false
 
 [dependencies]
@@ -11,4 +11,5 @@ hydradb-pg-graph-csr = { path = "../pg-graph-csr" }
 serde = { workspace = true }
 
 [dev-dependencies]
+proptest = "1.12.0"
 serde_json = { workspace = true }

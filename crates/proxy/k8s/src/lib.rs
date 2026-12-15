@@ -10,11 +10,11 @@
 use std::collections::BTreeMap;
 
 use futures::StreamExt;
+use hydradb_proxy_topology::ProxySetSource;
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::runtime::watcher::{self, Event};
 use kube::{Api, Client};
 use tokio::sync::watch;
-use turbolay_proxy_topology::ProxySetSource;
 
 /// Watches EndpointSlices labelled `kubernetes.io/service-name=<service>`.
 pub struct EndpointSliceProxySet {

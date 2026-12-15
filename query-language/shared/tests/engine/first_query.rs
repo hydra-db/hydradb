@@ -104,7 +104,12 @@ async fn costs_choose_the_rarest_label_and_preserve_the_full_label_predicate() {
     assert_eq!(
         engine.execute_prepared(&prepared).await.unwrap().rows,
         vec![QueryRow {
-            values: vec![QueryValue::VertexId(1)]
+            values: vec![QueryValue::Node(Box::new(
+                VertexRecord::new(1)
+                    .with_label("Hot")
+                    .with_label("Rare")
+                    .with_property("kind", ScalarValue::String("selected".into()))
+            ))]
         }]
     );
 }
@@ -220,7 +225,9 @@ async fn native_values_survive_scalar_not_equal_filters() {
     assert_eq!(
         engine.execute_prepared(&prepared).await.expect("execute native inequality").rows,
         vec![QueryRow {
-            values: vec![QueryValue::VertexId(1)]
+            values: vec![QueryValue::Node(Box::new(
+                VertexRecord::new(1).with_property("value", ScalarValue::Date(20388))
+            ))]
         }]
     );
 }
@@ -243,20 +250,20 @@ async fn membership_in_a_stored_list_property_filters_each_row() {
     for (query, expected) in [
         (
             "MATCH (n:Person) WHERE 'engineer' IN n.tags RETURN n.id AS id",
-            vec![vec![QueryValue::VertexId(1)]],
+            vec![vec![QueryValue::Identity(1)]],
         ),
         (
             "MATCH (n:Person) WHERE 'designer' IN n.tags RETURN n.id AS id",
-            vec![vec![QueryValue::VertexId(2)]],
+            vec![vec![QueryValue::Identity(2)]],
         ),
         // Empty is false and missing is unknown, so neither negation matches dan.
         (
             "MATCH (n:Person) WHERE NOT 'engineer' IN n.tags RETURN n.id AS id ORDER BY id",
-            vec![vec![QueryValue::VertexId(2)], vec![QueryValue::VertexId(3)]],
+            vec![vec![QueryValue::Identity(2)], vec![QueryValue::Identity(3)]],
         ),
         (
             "MATCH (n:Person) WITH n, n.tags AS tags WHERE 'database' IN tags RETURN n.id AS id",
-            vec![vec![QueryValue::VertexId(1)]],
+            vec![vec![QueryValue::Identity(1)]],
         ),
     ] {
         let prepared = engine
@@ -377,7 +384,7 @@ async fn list_element_access_reads_one_element() {
             ParameterMap::new()
         )
         .await,
-        vec![vec![QueryValue::VertexId(1)]]
+        vec![vec![QueryValue::Identity(1)]]
     );
 
     for query in [
@@ -436,10 +443,10 @@ async fn prepares_explains_and_executes_the_same_multi_seek() {
             columns: vec![QueryColumn { name: "e".to_string() }],
             rows: vec![
                 QueryRow {
-                    values: vec![QueryValue::VertexId(1)]
+                    values: vec![QueryValue::Node(Box::new(entity(1, "Entity", "a")))]
                 },
                 QueryRow {
-                    values: vec![QueryValue::VertexId(2)]
+                    values: vec![QueryValue::Node(Box::new(entity(2, "Entity", "b")))]
                 },
             ],
         }
@@ -481,7 +488,11 @@ async fn property_seek_and_residual_use_cypher_numeric_equality() {
     assert_eq!(
         result.rows,
         vec![QueryRow {
-            values: vec![QueryValue::VertexId(1)]
+            values: vec![QueryValue::Node(Box::new(
+                VertexRecord::new(1)
+                    .with_label("Entity")
+                    .with_property("rank", ScalarValue::Float("1.0".into()))
+            ))]
         }]
     );
 }
@@ -504,7 +515,7 @@ async fn filter_uses_cypher_three_valued_or() {
     assert_eq!(
         result.rows,
         vec![QueryRow {
-            values: vec![QueryValue::VertexId(2)]
+            values: vec![QueryValue::Node(Box::new(entity(2, "Entity", "b")))]
         }]
     );
 }
@@ -551,10 +562,10 @@ async fn unlabeled_match_executes_all_vertex_scan() {
         result.rows,
         vec![
             QueryRow {
-                values: vec![QueryValue::VertexId(1)]
+                values: vec![QueryValue::Node(Box::new(entity(1, "Entity", "a")))]
             },
             QueryRow {
-                values: vec![QueryValue::VertexId(2)]
+                values: vec![QueryValue::Node(Box::new(entity(2, "Entity", "b")))]
             },
         ]
     );
@@ -626,13 +637,13 @@ async fn outgoing_expand_runs_from_seek_and_canonicalizes_backend_results() {
         result.rows,
         vec![
             QueryRow {
-                values: vec![QueryValue::VertexId(2)]
+                values: vec![QueryValue::Node(Box::new(entity(2, "Person", "b")))]
             },
             QueryRow {
-                values: vec![QueryValue::VertexId(2)]
+                values: vec![QueryValue::Node(Box::new(entity(2, "Person", "b")))]
             },
             QueryRow {
-                values: vec![QueryValue::VertexId(3)]
+                values: vec![QueryValue::Node(Box::new(entity(3, "Person", "c")))]
             },
         ]
     );
@@ -670,7 +681,7 @@ async fn incoming_expand_binds_the_relationship_identity() {
     assert_eq!(
         result.rows,
         vec![QueryRow {
-            values: vec![QueryValue::RelationshipId(30)]
+            values: vec![QueryValue::Relationship(Box::new(RelationshipRecord::new(30, 2, 1, "KNOWS")))]
         }]
     );
     assert_eq!(storage.expand_requests.lock().unwrap()[0].direction, ExpandDirection::Incoming);
@@ -709,7 +720,7 @@ async fn relationship_property_filter_uses_index_seek_and_remains_residual() {
     assert_eq!(
         result.rows,
         vec![QueryRow {
-            values: vec![QueryValue::VertexId(3)]
+            values: vec![QueryValue::Node(Box::new(entity(3, "Person", "c")))]
         }]
     );
 }
@@ -816,10 +827,10 @@ async fn limit_bounds_leaf_hydration_and_expand_output_materialization() {
         vertices.rows,
         vec![
             QueryRow {
-                values: vec![QueryValue::VertexId(1)]
+                values: vec![QueryValue::Node(Box::new(entity(1, "Entity", "a")))]
             },
             QueryRow {
-                values: vec![QueryValue::VertexId(2)]
+                values: vec![QueryValue::Node(Box::new(entity(2, "Entity", "b")))]
             },
         ]
     );
@@ -844,7 +855,7 @@ async fn limit_bounds_leaf_hydration_and_expand_output_materialization() {
     assert_eq!(
         expanded.rows,
         vec![QueryRow {
-            values: vec![QueryValue::VertexId(10)]
+            values: vec![QueryValue::Node(Box::new(entity(10, "Person", "x")))]
         }]
     );
 }
@@ -975,7 +986,7 @@ async fn legacy_id_inline_properties_and_scalar_predicates_execute_natively() {
     assert_eq!(
         result.rows,
         vec![QueryRow {
-            values: vec![QueryValue::VertexId(2), QueryValue::Scalar(ScalarValue::String("alice".into())),],
+            values: vec![QueryValue::Identity(2), QueryValue::Scalar(ScalarValue::String("alice".into())),],
         }]
     );
     assert_eq!(hydration_requests.lock().unwrap()[0], vec![2]);
@@ -1014,7 +1025,7 @@ async fn inline_relationship_and_target_properties_are_preserved() {
     assert_eq!(
         result.rows,
         vec![QueryRow {
-            values: vec![QueryValue::VertexId(2), QueryValue::Scalar(ScalarValue::Integer(7)),],
+            values: vec![QueryValue::Identity(2), QueryValue::Scalar(ScalarValue::Integer(7)),],
         }]
     );
 }
@@ -1046,7 +1057,7 @@ async fn fixed_multi_hop_paths_execute_as_chained_expansions() {
     assert_eq!(
         result.rows,
         vec![QueryRow {
-            values: vec![QueryValue::VertexId(3)],
+            values: vec![QueryValue::Identity(3)],
         }]
     );
 }
@@ -1080,7 +1091,7 @@ async fn multiple_match_comma_joins_and_optional_match_preserve_bindings() {
     assert_eq!(
         sequential.rows,
         vec![QueryRow {
-            values: vec![QueryValue::VertexId(2)],
+            values: vec![QueryValue::Identity(2)],
         }]
     );
 
@@ -1105,7 +1116,7 @@ async fn multiple_match_comma_joins_and_optional_match_preserve_bindings() {
     assert_eq!(
         optional.rows,
         vec![QueryRow {
-            values: vec![QueryValue::VertexId(1), QueryValue::Null],
+            values: vec![QueryValue::Identity(1), QueryValue::Null],
         }]
     );
 }
@@ -1202,13 +1213,13 @@ async fn bounded_and_exact_variable_length_paths_execute_natively() {
         bounded.rows,
         vec![
             QueryRow {
-                values: vec![QueryValue::VertexId(1)],
+                values: vec![QueryValue::Identity(1)],
             },
             QueryRow {
-                values: vec![QueryValue::VertexId(2)],
+                values: vec![QueryValue::Identity(2)],
             },
             QueryRow {
-                values: vec![QueryValue::VertexId(3)],
+                values: vec![QueryValue::Identity(3)],
             },
         ]
     );
@@ -1224,7 +1235,7 @@ async fn bounded_and_exact_variable_length_paths_execute_natively() {
     assert_eq!(
         exact.rows,
         vec![QueryRow {
-            values: vec![QueryValue::VertexId(3)],
+            values: vec![QueryValue::Identity(3)],
         }]
     );
 }
@@ -1262,7 +1273,7 @@ async fn with_narrows_the_scope_to_what_it_projects() {
     assert_eq!(
         narrowed.rows,
         vec![QueryRow {
-            values: vec![QueryValue::VertexId(1)],
+            values: vec![QueryValue::Identity(1)],
         }]
     );
 
@@ -1394,10 +1405,10 @@ async fn union_and_union_all_compose_compatible_result_arms() {
         union.rows,
         vec![
             QueryRow {
-                values: vec![QueryValue::VertexId(1)],
+                values: vec![QueryValue::Identity(1)],
             },
             QueryRow {
-                values: vec![QueryValue::VertexId(2)],
+                values: vec![QueryValue::Identity(2)],
             },
         ]
     );
@@ -1414,10 +1425,10 @@ async fn union_and_union_all_compose_compatible_result_arms() {
         union_all.rows,
         vec![
             QueryRow {
-                values: vec![QueryValue::VertexId(1)],
+                values: vec![QueryValue::Identity(1)],
             },
             QueryRow {
-                values: vec![QueryValue::VertexId(1)],
+                values: vec![QueryValue::Identity(1)],
             },
         ]
     );

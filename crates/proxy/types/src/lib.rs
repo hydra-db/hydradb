@@ -1,4 +1,4 @@
-//! Plain data the turbolay proxy routes with, and the retry policy.
+//! Plain data the HydraDB proxy routes with, and the retry policy.
 //!
 //! Nothing here does I/O, reads a clock or holds a lock. [`classify`] is a pure
 //! function compiled into the binary: every replica answers a retry question

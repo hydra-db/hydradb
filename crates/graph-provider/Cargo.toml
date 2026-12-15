@@ -1,10 +1,10 @@
 [package]
+license = "Elastic-2.0"
 name = "hydradb-graph-provider"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 description = "Backend-neutral graph catalog, read, and mutation provider contracts"
-license.workspace = true
 publish = false
 
 [dependencies]

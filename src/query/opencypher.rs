@@ -14,7 +14,14 @@ use crate::{
 };
 
 mod ast_kind;
+mod projection_columns;
 use ast_kind::AstKind;
+mod unicode_identifiers;
+use projection_columns::ProjectionColumns;
+use unicode_identifiers::{is_identifier_continue, is_identifier_start, LegacyParserSource};
+pub(crate) mod set_expression;
+mod string_literals;
+use string_literals::StringLiterals;
 
 type AstNode = sys::cypher_astnode_t;
 
@@ -25,23 +32,17 @@ const MAX_TOP_LEVEL_UNION_ARMS: usize = 256;
 const UPDATE_IF_NEWER_MARKER: &str = "__hydradb_update_if_newer_by";
 #[cfg(feature = "client-api")]
 const CREATE_ONLY_MARKER_PREFIX: &str = "__hydradb_create_only_";
-#[cfg(feature = "client-api")]
-const LEGACY_UPDATE_IF_NEWER_MARKER: &str = "__turbolay_update_if_newer_by";
-#[cfg(feature = "client-api")]
-const LEGACY_CREATE_ONLY_MARKER_PREFIX: &str = "__turbolay_create_only_";
 
 #[cfg(feature = "client-api")]
 const UPDATE_IF_NOT_OLDER_MARKER: &str = "__hydradb_update_if_not_older_by";
-#[cfg(feature = "client-api")]
-const LEGACY_UPDATE_IF_NOT_OLDER_MARKER: &str = "__turbolay_update_if_not_older_by";
 
 /// The update guard a SET marker names: `Some(false)` lands a row only when
 /// its guard value is newer, `Some(true)` also when it is equal.
 #[cfg(feature = "client-api")]
 fn update_guard_marker(property: &str) -> Option<bool> {
     match property {
-        UPDATE_IF_NEWER_MARKER | LEGACY_UPDATE_IF_NEWER_MARKER => Some(false),
-        UPDATE_IF_NOT_OLDER_MARKER | LEGACY_UPDATE_IF_NOT_OLDER_MARKER => Some(true),
+        UPDATE_IF_NEWER_MARKER => Some(false),
+        UPDATE_IF_NOT_OLDER_MARKER => Some(true),
         _ => None,
     }
 }
@@ -57,9 +58,7 @@ fn set_update_guard(policy: &mut QueryBatchMergePolicy, field: String, lands_on_
 
 #[cfg(feature = "client-api")]
 fn create_only_marker_property(property: &str) -> Option<&str> {
-    property
-        .strip_prefix(CREATE_ONLY_MARKER_PREFIX)
-        .or_else(|| property.strip_prefix(LEGACY_CREATE_ONLY_MARKER_PREFIX))
+    property.strip_prefix(CREATE_ONLY_MARKER_PREFIX)
 }
 
 thread_local! {
@@ -86,6 +85,7 @@ pub struct ParsedMutationQuery {
     pub patterns: Vec<RowPattern>,
     pub predicate: Option<RowPredicate>,
     pub actions: Vec<RowMutationAction>,
+    pub action_clauses: Vec<std::ops::Range<usize>>,
     /// Row ceiling from a `WITH ... LIMIT n` barrier between the match and the
     /// mutation. `None` means every matched row is mutated.
     ///
@@ -308,7 +308,7 @@ pub enum RowProjection {
     CountAll,
     Aggregate {
         function: RowAggregateFunction,
-        expression: RowExpression,
+        argument: RowAggregateArgument,
     },
     /// A constant column, e.g. `'SOURCE' AS src_type` or `NULL AS created_at`.
     /// `None` is NULL, which `QueryValue::Null` already carries on the way out.
@@ -323,6 +323,31 @@ pub enum RowAggregateFunction {
     Sum,
     Avg,
     Collect,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RowBindingKind {
+    Node,
+    Relationship,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RowAggregateArgument {
+    Expression(RowExpression),
+    Binding { binding: String, kind: RowBindingKind },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RowBindingNullability {
+    Required,
+    Optional,
+}
+
+/// The declared entity type and row-presence guarantee needed to lower a binding once.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AggregateBindingScope {
+    kind: RowBindingKind,
+    nullability: RowBindingNullability,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -354,6 +379,11 @@ pub enum RowMutationAction {
         binding: String,
         property: String,
         value: VertexPropertyValue,
+    },
+    SetPropertyExpression {
+        binding: String,
+        property: String,
+        expression: set_expression::SetExpression,
     },
     SetLabels {
         binding: String,
@@ -653,7 +683,7 @@ pub(crate) fn classify_opencypher_query_access(query: &str) -> Result<OpenCypher
 }
 
 fn classify_with_libcypher(query: &str) -> Result<OpenCypherQueryAccess> {
-    if super::path_procedure::is_native_path_procedure(query) {
+    if super::native_procedure::is_native_path_procedure(query) {
         return Ok(if super::gds_procedure::is_gds_catalog_write(query) {
             OpenCypherQueryAccess::Write
         } else {
@@ -684,7 +714,6 @@ unsafe extern "C" {
 }
 
 struct ParsedCypherEntry {
-    query: String,
     parsed: ParsedCypher,
     /// Computed once, next to the parse it describes. Recomputing a shape hash
     /// on every span would be a second scan of the query text on the hot path
@@ -739,14 +768,14 @@ fn split_top_level_union(query: &str) -> Result<Option<TopLevelUnion<'_>>> {
     let mut separators = Vec::new();
     let mut delimiters = Vec::new();
     let mut index = 0;
-    // Last byte of the previous token. Comments and whitespace are not tokens,
-    // so `n./* c */union` still sees the `.` before `union`.
+    // Last character of the previous token. Comments and whitespace are not
+    // tokens, so `n./* c */union` still sees the `.` before `union`.
     let mut previous_token = None;
 
     while index < bytes.len() {
         match bytes[index] {
             b'\'' | b'"' | b'`' => {
-                previous_token = Some(bytes[index]);
+                previous_token = Some(char::from(bytes[index]));
                 index = skip_quoted_cypher_token(bytes, index);
             }
             b'/' if bytes.get(index + 1) == Some(&b'/') => {
@@ -756,12 +785,12 @@ fn split_top_level_union(query: &str) -> Result<Option<TopLevelUnion<'_>>> {
                 index = skip_block_comment(bytes, index + 2);
             }
             b'(' | b'[' | b'{' => {
-                previous_token = Some(bytes[index]);
+                previous_token = Some(char::from(bytes[index]));
                 delimiters.push(bytes[index]);
                 index += 1;
             }
             b')' | b']' | b'}' => {
-                previous_token = Some(bytes[index]);
+                previous_token = Some(char::from(bytes[index]));
                 if delimiters
                     .last()
                     .is_some_and(|open| matches!((*open, bytes[index]), (b'(', b')') | (b'[', b']') | (b'{', b'}')))
@@ -770,15 +799,15 @@ fn split_top_level_union(query: &str) -> Result<Option<TopLevelUnion<'_>>> {
                 }
                 index += 1;
             }
-            current if delimiters.is_empty() && is_cypher_identifier_start(current) => {
-                let end = scan_cypher_identifier(bytes, index);
-                let is_separator = query[index..end].eq_ignore_ascii_case("UNION") && is_union_separator_token(bytes, previous_token, end);
-                previous_token = Some(bytes[end - 1]);
+            _ if delimiters.is_empty() && query[index..].chars().next().is_some_and(is_identifier_start) => {
+                let end = scan_cypher_identifier(query, index);
+                let is_separator = query[index..end].eq_ignore_ascii_case("UNION") && is_union_separator_token(query, previous_token, end);
+                previous_token = query[..end].chars().next_back();
                 if is_separator {
                     let mut separator_end = end;
-                    let next = skip_cypher_trivia(bytes, end);
-                    let union_all = if bytes.get(next).is_some_and(|value| is_cypher_identifier_start(*value)) {
-                        let next_end = scan_cypher_identifier(bytes, next);
+                    let next = skip_cypher_trivia(query, end);
+                    let union_all = if query[next..].chars().next().is_some_and(is_identifier_start) {
+                        let next_end = scan_cypher_identifier(query, next);
                         if query[next..next_end].eq_ignore_ascii_case("ALL") {
                             separator_end = next_end;
                             true
@@ -800,11 +829,12 @@ fn split_top_level_union(query: &str) -> Result<Option<TopLevelUnion<'_>>> {
                     index = end;
                 }
             }
-            current => {
-                if !current.is_ascii_whitespace() {
+            _ => {
+                let current = query[index..].chars().next().expect("source character at a UTF-8 boundary");
+                if !current.is_whitespace() {
                     previous_token = Some(current);
                 }
-                index += 1;
+                index += current.len_utf8();
             }
         }
     }
@@ -838,31 +868,25 @@ fn split_top_level_union(query: &str) -> Result<Option<TopLevelUnion<'_>>> {
     Ok(Some(TopLevelUnion { arms, union_all }))
 }
 
-fn is_union_separator_token(bytes: &[u8], previous_token: Option<u8>, end: usize) -> bool {
-    let next = bytes.get(skip_cypher_trivia(bytes, end)).copied();
-    !previous_token.is_some_and(|value| matches!(value, b'$' | b'.' | b':')) && next != Some(b'.')
+fn is_union_separator_token(query: &str, previous_token: Option<char>, end: usize) -> bool {
+    let next = query[skip_cypher_trivia(query, end)..].chars().next();
+    !previous_token.is_some_and(|value| matches!(value, '$' | '.' | ':')) && next != Some('.')
 }
 
-fn is_cypher_identifier_start(value: u8) -> bool {
-    value.is_ascii_alphabetic() || value == b'_'
-}
-
-fn is_cypher_identifier_continue(value: u8) -> bool {
-    is_cypher_identifier_start(value) || value.is_ascii_digit()
-}
-
-fn scan_cypher_identifier(bytes: &[u8], mut index: usize) -> usize {
-    while bytes.get(index).is_some_and(|value| is_cypher_identifier_continue(*value)) {
-        index += 1;
-    }
-    index
+fn scan_cypher_identifier(query: &str, start: usize) -> usize {
+    start
+        + query[start..]
+            .chars()
+            .take_while(|value| is_identifier_continue(*value))
+            .map(char::len_utf8)
+            .sum::<usize>()
 }
 
 fn skip_quoted_cypher_token(bytes: &[u8], start: usize) -> usize {
     let quote = bytes[start];
     let mut index = start + 1;
     while index < bytes.len() {
-        if bytes[index] == b'\\' {
+        if bytes[index] == b'\\' && quote != b'`' {
             index = (index + 2).min(bytes.len());
             continue;
         }
@@ -879,7 +903,7 @@ fn skip_quoted_cypher_token(bytes: &[u8], start: usize) -> usize {
 }
 
 fn skip_line_comment(bytes: &[u8], mut index: usize) -> usize {
-    while bytes.get(index).is_some_and(|value| *value != b'\n') {
+    while bytes.get(index).is_some_and(|value| !matches!(value, b'\r' | b'\n')) {
         index += 1;
     }
     index
@@ -895,10 +919,11 @@ fn skip_block_comment(bytes: &[u8], mut index: usize) -> usize {
     bytes.len()
 }
 
-fn skip_cypher_trivia(bytes: &[u8], mut index: usize) -> usize {
+fn skip_cypher_trivia(query: &str, mut index: usize) -> usize {
+    let bytes = query.as_bytes();
     loop {
-        while bytes.get(index).is_some_and(|value| value.is_ascii_whitespace()) {
-            index += 1;
+        while let Some(value) = query[index..].chars().next().filter(|value| value.is_whitespace()) {
+            index += value.len_utf8();
         }
         if bytes.get(index) == Some(&b'/') && bytes.get(index + 1) == Some(&b'/') {
             index = skip_line_comment(bytes, index + 2);
@@ -923,7 +948,7 @@ fn with_parsed_cypher<T>(query: &str, operation: impl FnOnce(&ParsedCypher) -> R
     let _entered = span.enter();
     PARSED_CYPHER_THREAD_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some(index) = cache.entries.iter().position(|entry| entry.query == query) {
+        if let Some(index) = cache.entries.iter().position(|entry| entry.parsed.source.original() == query) {
             let entry = cache
                 .entries
                 .remove(index)
@@ -946,7 +971,6 @@ fn with_parsed_cypher<T>(query: &str, operation: impl FnOnce(&ParsedCypher) -> R
                 }
             };
             cache.entries.push_front(ParsedCypherEntry {
-                query: query.to_string(),
                 parsed,
                 fingerprint: query_shape_fingerprint(query),
             });
@@ -1047,7 +1071,7 @@ pub(crate) fn opencypher_query_fingerprint(query: &str) -> String {
         }
     }
     PARSED_CYPHER_THREAD_CACHE.with(|cache| {
-        if let Some(entry) = cache.borrow().entries.iter().find(|entry| entry.query == query) {
+        if let Some(entry) = cache.borrow().entries.iter().find(|entry| entry.parsed.source.original() == query) {
             return entry.fingerprint.clone();
         }
         query_shape_fingerprint(query)
@@ -1218,6 +1242,14 @@ fn push_elided_literal(shape: &mut String) {
 
 struct ParsedCypher {
     result: *mut sys::cypher_parse_result_t,
+    source: LegacyParserSource<'static>,
+    strings: StringLiterals,
+}
+
+/// Binds parameters and source-decoded literals from the same cached parse.
+struct LoweringContext<'a> {
+    values: &'a BTreeMap<String, VertexPropertyValue>,
+    strings: &'a StringLiterals,
 }
 
 impl ParsedCypher {
@@ -1276,10 +1308,11 @@ impl ParsedCypher {
     // (200 terms is fine); without it a deep chain aborts the process rather
     // than returning an error.
     fn parse(query: &str) -> Result<Self> {
-        let c_query = CString::new(query).map_err(|_| parse_error("query contains an embedded NUL byte"))?;
+        let query = LegacyParserSource::new(query).into_owned();
+        let c_query = CString::new(query.as_str()).map_err(|_| parse_error("query contains an embedded NUL byte"))?;
 
         unsafe {
-            let stream = fmemopen(c_query.as_ptr() as *mut std::os::raw::c_void, query.len(), c"r".as_ptr());
+            let stream = fmemopen(c_query.as_ptr() as *mut std::os::raw::c_void, query.as_str().len(), c"r".as_ptr());
             if stream.is_null() {
                 return Err(parse_error("could not open an in-memory stream for the query"));
             }
@@ -1303,9 +1336,40 @@ impl ParsedCypher {
                 return Err(parse_error("libcypher-parser returned a null parse result"));
             }
 
-            let parsed = Self { result };
+            let mut parsed = Self {
+                result,
+                source: query,
+                strings: StringLiterals::default(),
+            };
             parsed.ensure_no_parse_errors()?;
+            parsed.ensure_no_statement_options()?;
+            parsed.strings = StringLiterals::parse(result, parsed.source.as_str())?;
             Ok(parsed)
+        }
+    }
+
+    // libcypher-parser accepts `EXPLAIN`, `PROFILE` and `CYPHER ...` as
+    // statement options and hands the body back unchanged. This engine has no
+    // plan to answer EXPLAIN with and no profiler, and every consumer reads
+    // only the body, so a statement carrying an option would run as if the
+    // option were absent: `EXPLAIN MATCH ... DETACH DELETE` would delete.
+    // Refusing here, at the one place every libcypher parse passes through,
+    // stops it before classification, lowering or any storage access. The
+    // Cypher 25 engine answers `EXPLAIN` on a read with its plan, without
+    // executing it; `classify_opencypher_query_access` reaches that engine
+    // through its Cypher 25 fallback, which this refusal falls into.
+    fn ensure_no_statement_options(&self) -> Result<()> {
+        unsafe {
+            for index in 0..sys::cypher_parse_result_ndirectives(self.result) {
+                let directive = sys::cypher_parse_result_get_directive(self.result, index);
+                if is_instance(directive, AstKind::Statement) && sys::cypher_ast_statement_noptions(directive) > 0 {
+                    return unsupported(
+                        QueryFailureReason::Other,
+                        "EXPLAIN, PROFILE and CYPHER statement options are not supported; send the statement without them",
+                    );
+                }
+            }
+            Ok(())
         }
     }
 
@@ -1429,11 +1493,11 @@ impl ParsedCypher {
             let alias = identifier_name(checked_node(sys::cypher_ast_unwind_get_alias(unwind))?)?;
             let second = checked_node(sys::cypher_ast_query_get_clause(query, 1))?;
 
-            if let Some(kind) = unwind_source_cleanup_template(query, &alias)? {
+            if let Some(kind) = unwind_source_cleanup_template(query, &alias, &self.strings, &self.source)? {
                 return Ok(Some(ParsedUnwindBatch { parameter, kind }));
             }
 
-            if let Some(kind) = unwind_isolated_vertex_delete_template(query, &alias)? {
+            if let Some(kind) = unwind_isolated_vertex_delete_template(query, &alias, &self.strings, &self.source)? {
                 return Ok(Some(ParsedUnwindBatch { parameter, kind }));
             }
 
@@ -1713,6 +1777,9 @@ impl ParsedCypher {
                     "UNWIND batch read second projection must be destination.id",
                 );
             }
+            let mut columns = ProjectionColumns::new(&self.source, 2);
+            let source_column = columns.push(source_projection)?.clone();
+            let destination_column = columns.push(destination_projection)?.clone();
             Ok(Some(ParsedUnwindBatch {
                 parameter,
                 kind: ParsedUnwindBatchKind::OutNeighbors {
@@ -1720,14 +1787,8 @@ impl ParsedCypher {
                     source_field: edge.source_field.clone(),
                     source_labels: edge.source_labels,
                     destination_labels: edge.destination_labels,
-                    source_column: QueryColumn::new(projection_column_name(
-                        source_projection,
-                        format!("{}.{}", alias, edge.source_field),
-                    )?),
-                    destination_column: QueryColumn::new(projection_column_name(
-                        destination_projection,
-                        format!("{destination_binding}.id"),
-                    )?),
+                    source_column,
+                    destination_column,
                 },
             }))
         }
@@ -1747,7 +1808,14 @@ impl ParsedCypher {
             ensure_instance(statement, AstKind::Statement, "statement")?;
             let body = checked_node(sys::cypher_ast_statement_get_body(statement))?;
             ensure_instance(body, AstKind::Query, "query")?;
-            self.lower_row_query_body(body, parameters, lists)
+            self.lower_row_query_body(
+                body,
+                &LoweringContext {
+                    values: parameters,
+                    strings: &self.strings,
+                },
+                lists,
+            )
         }
     }
 
@@ -1769,14 +1837,21 @@ impl ParsedCypher {
             ensure_instance(statement, AstKind::Statement, "statement")?;
             let body = checked_node(sys::cypher_ast_statement_get_body(statement))?;
             ensure_instance(body, AstKind::Query, "query")?;
-            self.lower_mutation_query_body(body, parameters, lists)
+            self.lower_mutation_query_body(
+                body,
+                &LoweringContext {
+                    values: parameters,
+                    strings: &self.strings,
+                },
+                lists,
+            )
         }
     }
 
     fn lower_row_query_body(
         &self,
         query: *const AstNode,
-        parameters: &BTreeMap<String, VertexPropertyValue>,
+        parameters: &LoweringContext<'_>,
         lists: &ListParameters,
     ) -> Result<ParsedRowQuery> {
         unsafe {
@@ -1794,9 +1869,9 @@ impl ParsedCypher {
                 clauses.push(clause);
             }
             if has_union {
-                lower_row_union_query_clauses(&clauses, parameters, lists)
+                lower_row_union_query_clauses(&clauses, &self.source, parameters, lists)
             } else {
-                lower_row_query_clauses(&clauses, parameters, lists)
+                lower_row_query_clauses(&clauses, &self.source, parameters, lists)
             }
         }
     }
@@ -1804,7 +1879,7 @@ impl ParsedCypher {
     fn lower_mutation_query_body(
         &self,
         query: *const AstNode,
-        parameters: &BTreeMap<String, VertexPropertyValue>,
+        parameters: &LoweringContext<'_>,
         lists: &ListParameters,
     ) -> Result<Option<ParsedMutationQuery>> {
         self.lower_mutation_query_clauses(query, 0, parameters, lists)
@@ -1817,7 +1892,7 @@ impl ParsedCypher {
         &self,
         query: *const AstNode,
         first: u32,
-        parameters: &BTreeMap<String, VertexPropertyValue>,
+        parameters: &LoweringContext<'_>,
         lists: &ListParameters,
     ) -> Result<Option<ParsedMutationQuery>> {
         unsafe {
@@ -1858,6 +1933,7 @@ impl ParsedCypher {
             // existing error.
             let mut match_clauses = Vec::new();
             let mut actions = Vec::new();
+            let mut action_clauses = Vec::new();
             let mut barrier = None;
             let mut return_clause = None;
             let mut saw_mutation = false;
@@ -1892,19 +1968,20 @@ impl ParsedCypher {
                 if return_clause.is_some() {
                     return unsupported(QueryFailureReason::Mutation, "mutation queries cannot continue after RETURN");
                 }
-                if is_instance(clause, AstKind::Delete) {
+                let clause_actions = if is_instance(clause, AstKind::Delete) {
+                    Some(lower_delete_actions(clause)?)
+                } else if is_instance(clause, AstKind::Set) {
+                    Some(lower_set_actions(clause, parameters)?)
+                } else if is_instance(clause, AstKind::Remove) {
+                    Some(lower_remove_actions(clause)?)
+                } else {
+                    None
+                };
+                if let Some(clause_actions) = clause_actions {
                     saw_mutation = true;
-                    actions.extend(lower_delete_actions(clause)?);
-                    continue;
-                }
-                if is_instance(clause, AstKind::Set) {
-                    saw_mutation = true;
-                    actions.extend(lower_set_actions(clause, parameters)?);
-                    continue;
-                }
-                if is_instance(clause, AstKind::Remove) {
-                    saw_mutation = true;
-                    actions.extend(lower_remove_actions(clause)?);
+                    let start = actions.len();
+                    actions.extend(clause_actions);
+                    action_clauses.push(start..actions.len());
                     continue;
                 }
                 if saw_mutation && is_instance(clause, AstKind::Return) {
@@ -1962,6 +2039,11 @@ impl ParsedCypher {
                 Some(barrier) => lower_mutation_with_barrier(barrier, &declared, parameters)?,
                 None => (declared, None),
             };
+            for action in &actions {
+                if let RowMutationAction::SetPropertyExpression { expression, .. } = action {
+                    expression.validate_scope(&scope)?;
+                }
+            }
 
             // A mutation may only name a binding the barrier carried forward.
             // Without this a narrowing `WITH r` would silently keep deleting
@@ -1985,12 +2067,15 @@ impl ParsedCypher {
                 }
             }
 
-            let returning = return_clause.map(|clause| lower_mutation_return(clause, &scope)).transpose()?;
+            let returning = return_clause
+                .map(|clause| lower_mutation_return(clause, &scope, &self.source))
+                .transpose()?;
 
             Ok(Some(ParsedMutationQuery {
                 patterns,
                 predicate,
                 actions,
+                action_clauses,
                 row_limit,
                 returning,
             }))
@@ -2667,6 +2752,10 @@ pub(crate) fn lower_unwind_match_mutation_rows(
         let statement = checked_node(sys::cypher_parse_result_get_directive(parsed.result, 0))?;
         let body = checked_node(sys::cypher_ast_statement_get_body(statement))?;
         ensure_instance(body, AstKind::Query, "query")?;
+        let parameters = LoweringContext {
+            values: &parameters,
+            strings: &parsed.strings,
+        };
         let mut lowered = Vec::with_capacity(rows.len());
         for (index, row) in rows.iter().enumerate() {
             let _row = UnwindRowScope::enter(alias, row);
@@ -2722,7 +2811,12 @@ fn row_predicate_alias_reference(predicate: &RowPredicate, alias: &str) -> Optio
 }
 
 #[cfg(feature = "client-api")]
-fn unwind_isolated_vertex_delete_template(query: *const AstNode, unwind_alias: &str) -> Result<Option<ParsedUnwindBatchKind>> {
+fn unwind_isolated_vertex_delete_template(
+    query: *const AstNode,
+    unwind_alias: &str,
+    strings: &StringLiterals,
+    source: &LegacyParserSource<'_>,
+) -> Result<Option<ParsedUnwindBatchKind>> {
     unsafe {
         if sys::cypher_ast_query_nclauses(query) != 4 {
             return Ok(None);
@@ -2755,7 +2849,7 @@ fn unwind_isolated_vertex_delete_template(query: *const AstNode, unwind_alias: &
 
         let predicate = sys::cypher_ast_match_get_predicate(match_clause);
         let Some(path_node_constraints) = (!predicate.is_null())
-            .then(|| isolated_vertex_predicate(predicate, &binding, unwind_alias))
+            .then(|| isolated_vertex_predicate(predicate, &binding, unwind_alias, strings))
             .transpose()?
             .flatten()
         else {
@@ -2790,13 +2884,18 @@ fn unwind_isolated_vertex_delete_template(query: *const AstNode, unwind_alias: &
         Ok(Some(ParsedUnwindBatchKind::DeleteIsolatedVertices {
             vertex_field,
             path_node_constraints,
-            deleted_column: QueryColumn::new(projection_column_name(projection, "count")?),
+            deleted_column: ProjectionColumns::new(source, 1).push(projection)?.clone(),
         }))
     }
 }
 
 #[cfg(feature = "client-api")]
-fn unwind_source_cleanup_template(query: *const AstNode, detach_alias: &str) -> Result<Option<ParsedUnwindBatchKind>> {
+fn unwind_source_cleanup_template(
+    query: *const AstNode,
+    detach_alias: &str,
+    strings: &StringLiterals,
+    source: &LegacyParserSource<'_>,
+) -> Result<Option<ParsedUnwindBatchKind>> {
     unsafe {
         if sys::cypher_ast_query_nclauses(query) != 8 {
             return Ok(None);
@@ -2870,7 +2969,7 @@ fn unwind_source_cleanup_template(query: *const AstNode, detach_alias: &str) -> 
         };
         let isolation = sys::cypher_ast_match_get_predicate(second_match);
         let Some(isolated_path_node_constraints) = (!isolation.is_null())
-            .then(|| isolated_vertex_predicate(isolation, &isolated_binding, &isolated_alias))
+            .then(|| isolated_vertex_predicate(isolation, &isolated_binding, &isolated_alias, strings))
             .transpose()?
             .flatten()
         else {
@@ -2898,7 +2997,7 @@ fn unwind_source_cleanup_template(query: *const AstNode, detach_alias: &str) -> 
             isolated_parameter,
             isolated_vertex_field,
             isolated_path_node_constraints,
-            deleted_column: QueryColumn::new(projection_column_name(result_projection, "count")?),
+            deleted_column: ProjectionColumns::new(source, 1).push(result_projection)?.clone(),
         }))
     }
 }
@@ -2913,6 +3012,7 @@ fn isolated_vertex_predicate(
     predicate: *const AstNode,
     binding: &str,
     unwind_alias: &str,
+    strings: &StringLiterals,
 ) -> Result<Option<ParsedUnwindVertexConstraints>> {
     unsafe {
         if !is_instance(predicate, AstKind::UnaryOperator) || sys::cypher_ast_unary_operator_get_operator(predicate) != sys::CYPHER_OP_NOT {
@@ -2962,7 +3062,7 @@ fn isolated_vertex_predicate(
                 let property = prop_name(checked_node(sys::cypher_ast_map_get_key(properties, index))?)?;
                 validate_component("property", &property)?;
                 let value = checked_node(sys::cypher_ast_map_get_value(properties, index))?;
-                let value = parsed_unwind_constraint_value(value, unwind_alias)?;
+                let value = parsed_unwind_constraint_value(value, unwind_alias, strings)?;
                 if parsed_properties.insert(property, value).is_some() {
                     return unsupported(QueryFailureReason::Where, "duplicate property in isolated vertex path predicate");
                 }
@@ -2976,7 +3076,11 @@ fn isolated_vertex_predicate(
 }
 
 #[cfg(feature = "client-api")]
-fn parsed_unwind_constraint_value(value: *const AstNode, unwind_alias: &str) -> Result<ParsedUnwindConstraintValue> {
+fn parsed_unwind_constraint_value(
+    value: *const AstNode,
+    unwind_alias: &str,
+    strings: &StringLiterals,
+) -> Result<ParsedUnwindConstraintValue> {
     if is_instance(value, AstKind::Parameter) {
         return Ok(ParsedUnwindConstraintValue::Parameter(parameter_name(value)?));
     }
@@ -2991,7 +3095,10 @@ fn parsed_unwind_constraint_value(value: *const AstNode, unwind_alias: &str) -> 
     }
     Ok(ParsedUnwindConstraintValue::Literal(scalar_property_value(
         value,
-        &BTreeMap::new(),
+        &LoweringContext {
+            values: &BTreeMap::new(),
+            strings,
+        },
     )?))
 }
 
@@ -3005,7 +3112,8 @@ impl Drop for ParsedCypher {
 
 fn lower_row_query_clauses(
     clauses: &[*const AstNode],
-    parameters: &BTreeMap<String, VertexPropertyValue>,
+    source: &LegacyParserSource<'_>,
+    parameters: &LoweringContext<'_>,
     lists: &ListParameters,
 ) -> Result<ParsedRowQuery> {
     if clauses.len() < 2 {
@@ -3063,7 +3171,14 @@ fn lower_row_query_clauses(
             "row execution currently supports MATCH/WITH clauses followed by RETURN",
         );
     }
-    let mut rows = lower_match_return_rows(&match_clauses, return_clause, parameters, lists)?;
+    let mut rows = lower_match_return_rows(
+        &match_clauses,
+        return_clause,
+        source,
+        parameters,
+        lists,
+        returned_bindings.as_ref().unwrap_or(&scoped_bindings),
+    )?;
     if let Some(visible) = &returned_bindings {
         validate_return_bindings(&rows, visible)?;
     }
@@ -3088,9 +3203,12 @@ fn validate_return_bindings(rows: &ParsedRowQuery, visible: &BTreeSet<String>) -
     for projection in &rows.projections {
         match projection {
             RowProjection::NodeId { binding } | RowProjection::Property { binding, .. } => check(binding)?,
-            RowProjection::Aggregate { expression, .. } => match expression {
-                RowExpression::NodeId { binding } | RowExpression::Property { binding, .. } => check(binding)?,
-                RowExpression::Literal(_) | RowExpression::Null => {}
+            RowProjection::Aggregate { argument, .. } => match argument {
+                RowAggregateArgument::Expression(RowExpression::NodeId { binding } | RowExpression::Property { binding, .. }) => {
+                    check(binding)?
+                }
+                RowAggregateArgument::Expression(RowExpression::Literal(_) | RowExpression::Null)
+                | RowAggregateArgument::Binding { .. } => {}
             },
             RowProjection::CountAll | RowProjection::Literal(_) => {}
         }
@@ -3149,7 +3267,8 @@ fn fold_with_window_into_return(rows: &mut ParsedRowQuery, with_window: QueryWin
 
 fn lower_row_union_query_clauses(
     clauses: &[*const AstNode],
-    parameters: &BTreeMap<String, VertexPropertyValue>,
+    source: &LegacyParserSource<'_>,
+    parameters: &LoweringContext<'_>,
     lists: &ListParameters,
 ) -> Result<ParsedRowQuery> {
     let mut arms = Vec::new();
@@ -3173,13 +3292,13 @@ fn lower_row_union_query_clauses(
         } else {
             union_all = Some(all);
         }
-        arms.push(lower_row_query_clauses(&clauses[start..idx], parameters, lists)?);
+        arms.push(lower_row_query_clauses(&clauses[start..idx], source, parameters, lists)?);
         start = idx + 1;
     }
     if start >= clauses.len() {
         return unsupported(QueryFailureReason::Union, "UNION requires a query after it");
     }
-    arms.push(lower_row_query_clauses(&clauses[start..], parameters, lists)?);
+    arms.push(lower_row_query_clauses(&clauses[start..], source, parameters, lists)?);
     if arms.len() < 2 {
         return unsupported(QueryFailureReason::Union, "UNION requires at least two query arms");
     }
@@ -3224,8 +3343,10 @@ fn combine_parsed_union_arms(mut arms: Vec<ParsedRowQuery>, union_all: bool) -> 
 fn lower_match_return_rows(
     match_clauses: &[*const AstNode],
     return_clause: *const AstNode,
-    parameters: &BTreeMap<String, VertexPropertyValue>,
+    source: &LegacyParserSource<'_>,
+    parameters: &LoweringContext<'_>,
     lists: &ListParameters,
+    visible_bindings: &BTreeSet<String>,
 ) -> Result<ParsedRowQuery> {
     unsafe {
         let mut patterns = Vec::new();
@@ -3271,31 +3392,25 @@ fn lower_match_return_rows(
         }
 
         let mut projections = Vec::with_capacity(projection_count as usize);
-        let mut columns = Vec::with_capacity(projection_count as usize);
+        let mut columns = ProjectionColumns::new(source, projection_count as usize);
         for idx in 0..projection_count {
             let projection = checked_node(sys::cypher_ast_return_get_projection(return_clause, idx))?;
+            columns.push(projection)?;
             let expression = checked_node(sys::cypher_ast_projection_get_expression(projection))?;
             if is_count_star(expression)? {
                 projections.push(RowProjection::CountAll);
-                columns.push(QueryColumn::new(projection_column_name(projection, "count(*)")?));
                 continue;
             }
-            if let Some((function, expression, fallback_name)) = lower_row_aggregate_expression(expression, parameters)? {
-                columns.push(QueryColumn::new(projection_column_name(projection, fallback_name)?));
-                projections.push(RowProjection::Aggregate { function, expression });
+            if let Some(aggregate) = lower_row_aggregate_projection(expression, parameters, &pattern_groups, visible_bindings)? {
+                projections.push(aggregate);
                 continue;
             }
 
             if let Some(binding) = node_id_expression_binding(expression)? {
-                columns.push(QueryColumn::new(projection_column_name(projection, format!("{binding}.id"))?));
                 projections.push(RowProjection::NodeId { binding });
                 continue;
             }
             if let Some(literal) = literal_projection_value(expression, parameters)? {
-                columns.push(QueryColumn::new(projection_column_name(
-                    projection,
-                    literal_projection_fallback_name(&literal),
-                )?));
                 projections.push(RowProjection::Literal(literal));
                 continue;
             }
@@ -3305,16 +3420,12 @@ fn lower_match_return_rows(
                     "RETURN currently supports <binding>.<property> or count(*)",
                 );
             };
-            columns.push(QueryColumn::new(projection_column_name(
-                projection,
-                format!("{binding}.{property}"),
-            )?));
             projections.push(RowProjection::Property { binding, property });
         }
 
         let order_by = lower_return_order_by(return_clause)?;
         if distinct {
-            validate_distinct_order_by(&order_by, &projections, &columns)?;
+            validate_distinct_order_by(&order_by, &projections, columns.as_slice())?;
         }
         let window = lower_return_window(return_clause, parameters)?;
         Ok(ParsedRowQuery {
@@ -3326,7 +3437,7 @@ fn lower_match_return_rows(
             projections,
             order_by,
             window,
-            columns,
+            columns: columns.into_vec(),
             distinct,
         })
     }
@@ -3334,7 +3445,7 @@ fn lower_match_return_rows(
 
 fn collect_match_clause_bindings(
     match_clause: *const AstNode,
-    parameters: &BTreeMap<String, VertexPropertyValue>,
+    parameters: &LoweringContext<'_>,
     bindings: &mut BTreeSet<String>,
 ) -> Result<()> {
     unsafe {
@@ -3379,7 +3490,7 @@ fn lower_passthrough_with(
     with_clause: *const AstNode,
     scoped_bindings: &BTreeSet<String>,
     allow_narrowing: bool,
-    parameters: &BTreeMap<String, VertexPropertyValue>,
+    parameters: &LoweringContext<'_>,
 ) -> Result<(QueryWindow, BTreeSet<String>)> {
     unsafe {
         if scoped_bindings.is_empty() {
@@ -3433,7 +3544,7 @@ fn lower_passthrough_with(
     }
 }
 
-fn lower_with_window(with_clause: *const AstNode, parameters: &BTreeMap<String, VertexPropertyValue>) -> Result<QueryWindow> {
+fn lower_with_window(with_clause: *const AstNode, parameters: &LoweringContext<'_>) -> Result<QueryWindow> {
     unsafe {
         let skip_node = sys::cypher_ast_with_get_skip(with_clause);
         let skip = if skip_node.is_null() {
@@ -3451,7 +3562,7 @@ fn lower_with_window(with_clause: *const AstNode, parameters: &BTreeMap<String, 
     }
 }
 
-fn lower_simple_merge(merge_clause: *const AstNode, parameters: &BTreeMap<String, VertexPropertyValue>) -> Result<ParsedMutationQuery> {
+fn lower_simple_merge(merge_clause: *const AstNode, parameters: &LoweringContext<'_>) -> Result<ParsedMutationQuery> {
     unsafe {
         if sys::cypher_ast_merge_nactions(merge_clause) != 0 {
             return unsupported(
@@ -3475,6 +3586,7 @@ fn lower_simple_merge(merge_clause: *const AstNode, parameters: &BTreeMap<String
             predicate: None,
             row_limit: None,
             returning: None,
+            action_clauses: std::iter::once(0..1).collect(),
             actions: vec![RowMutationAction::MergeEdge {
                 edge_type: edge.edge_type,
                 src,
@@ -3487,10 +3599,7 @@ fn lower_simple_merge(merge_clause: *const AstNode, parameters: &BTreeMap<String
     }
 }
 
-fn lower_create_mutations(
-    create_clause: *const AstNode,
-    parameters: &BTreeMap<String, VertexPropertyValue>,
-) -> Result<ParsedMutationQuery> {
+fn lower_create_mutations(create_clause: *const AstNode, parameters: &LoweringContext<'_>) -> Result<ParsedMutationQuery> {
     unsafe {
         if sys::cypher_ast_create_is_unique(create_clause) {
             return unsupported(QueryFailureReason::Mutation, "CREATE UNIQUE is not executable in Query engine");
@@ -3528,6 +3637,7 @@ fn lower_create_mutations(
         Ok(ParsedMutationQuery {
             patterns: Vec::new(),
             predicate: None,
+            action_clauses: std::iter::once(0..actions.len()).collect(),
             actions,
             row_limit: None,
             returning: None,
@@ -3555,7 +3665,7 @@ const STANDALONE_NODE_ID_REQUIRED: &str =
 ///
 /// The node must carry an integer `id`, as every node in a Query engine
 /// `CREATE` must; the id is the node's identity, not a stored property.
-fn lower_create_vertex(path: *const AstNode, parameters: &BTreeMap<String, VertexPropertyValue>) -> Result<RowMutationAction> {
+fn lower_create_vertex(path: *const AstNode, parameters: &LoweringContext<'_>) -> Result<RowMutationAction> {
     unsafe {
         let node = checked_node(sys::cypher_ast_pattern_path_get_element(path, 0))?;
         let pattern = lower_create_node_pattern(node, parameters)?;
@@ -3581,7 +3691,7 @@ fn lower_create_vertex(path: *const AstNode, parameters: &BTreeMap<String, Verte
 fn lower_mutation_with_barrier(
     with_clause: *const AstNode,
     declared: &BTreeSet<String>,
-    parameters: &BTreeMap<String, VertexPropertyValue>,
+    parameters: &LoweringContext<'_>,
 ) -> Result<(BTreeSet<String>, Option<usize>)> {
     unsafe {
         if sys::cypher_ast_with_is_distinct(with_clause) {
@@ -3671,7 +3781,11 @@ fn lower_mutation_with_barrier(
 /// This is the only projection a mutation may return. A general projection
 /// after a write would have to describe entities the write just removed, which
 /// needs a defined post-mutation row image the engine does not have.
-fn lower_mutation_return(return_clause: *const AstNode, scope: &BTreeSet<String>) -> Result<MutationReturn> {
+fn lower_mutation_return(
+    return_clause: *const AstNode,
+    scope: &BTreeSet<String>,
+    source: &LegacyParserSource<'_>,
+) -> Result<MutationReturn> {
     unsafe {
         if sys::cypher_ast_return_is_distinct(return_clause) {
             return unsupported(
@@ -3716,10 +3830,9 @@ fn lower_mutation_return(return_clause: *const AstNode, scope: &BTreeSet<String>
             );
         }
 
-        let column = projection_column_name(projection, format!("count({binding})"))?;
         Ok(MutationReturn {
             binding,
-            column: QueryColumn::new(column),
+            column: ProjectionColumns::new(source, 1).push(projection)?.clone(),
         })
     }
 }
@@ -3753,6 +3866,7 @@ fn mutation_action_binding(action: &RowMutationAction) -> Option<&str> {
         RowMutationAction::DeleteBinding { binding, .. }
         | RowMutationAction::DeleteRelationship { binding, .. }
         | RowMutationAction::SetProperty { binding, .. }
+        | RowMutationAction::SetPropertyExpression { binding, .. }
         | RowMutationAction::SetLabels { binding, .. }
         | RowMutationAction::RemoveProperty { binding, .. }
         | RowMutationAction::RemoveLabels { binding, .. } => Some(binding),
@@ -3788,7 +3902,7 @@ fn lower_delete_actions(delete_clause: *const AstNode) -> Result<Vec<RowMutation
     }
 }
 
-fn lower_set_actions(set_clause: *const AstNode, parameters: &BTreeMap<String, VertexPropertyValue>) -> Result<Vec<RowMutationAction>> {
+fn lower_set_actions(set_clause: *const AstNode, parameters: &LoweringContext<'_>) -> Result<Vec<RowMutationAction>> {
     unsafe {
         let item_count = sys::cypher_ast_set_nitems(set_clause);
         if item_count == 0 {
@@ -3807,10 +3921,13 @@ fn lower_set_actions(set_clause: *const AstNode, parameters: &BTreeMap<String, V
                 }
                 validate_component("property", &property)?;
                 let expression = checked_node(sys::cypher_ast_set_property_get_expression(item))?;
-                actions.push(RowMutationAction::SetProperty {
-                    binding,
-                    property,
-                    value: property_value(expression, parameters)?,
+                actions.push(match property_value(expression, parameters) {
+                    Ok(value) => RowMutationAction::SetProperty { binding, property, value },
+                    Err(_) => RowMutationAction::SetPropertyExpression {
+                        expression: set_expression::lower(expression, parameters)?,
+                        binding,
+                        property,
+                    },
                 });
                 continue;
             }
@@ -3887,7 +4004,7 @@ fn lower_remove_actions(remove_clause: *const AstNode) -> Result<Vec<RowMutation
     }
 }
 
-fn lower_return_window(return_clause: *const AstNode, parameters: &BTreeMap<String, VertexPropertyValue>) -> Result<QueryWindow> {
+fn lower_return_window(return_clause: *const AstNode, parameters: &LoweringContext<'_>) -> Result<QueryWindow> {
     unsafe {
         let skip_node = sys::cypher_ast_return_get_skip(return_clause);
         let skip = if skip_node.is_null() {
@@ -3990,11 +4107,7 @@ fn lower_sort_expression(expression: *const AstNode) -> Result<RowSortExpression
     )
 }
 
-fn lower_row_predicate(
-    predicate: *const AstNode,
-    parameters: &BTreeMap<String, VertexPropertyValue>,
-    lists: &ListParameters,
-) -> Result<RowPredicate> {
+fn lower_row_predicate(predicate: *const AstNode, parameters: &LoweringContext<'_>, lists: &ListParameters) -> Result<RowPredicate> {
     unsafe {
         if is_instance(predicate, AstKind::Comparison) {
             let length = sys::cypher_ast_comparison_get_length(predicate);
@@ -4161,7 +4274,7 @@ fn row_comparison_op(op: *const sys::cypher_operator_t) -> Result<RowComparisonO
 fn lower_row_in_predicate(
     left: *const AstNode,
     right: *const AstNode,
-    parameters: &BTreeMap<String, VertexPropertyValue>,
+    parameters: &LoweringContext<'_>,
     lists: &ListParameters,
 ) -> Result<RowPredicate> {
     let expression = lower_row_expression(left, parameters)?;
@@ -4180,11 +4293,7 @@ fn lower_row_in_predicate(
     Ok(RowPredicate::In { expression, list })
 }
 
-fn row_in_list_values(
-    node: *const AstNode,
-    parameters: &BTreeMap<String, VertexPropertyValue>,
-    lists: &ListParameters,
-) -> Result<Vec<VertexPropertyValue>> {
+fn row_in_list_values(node: *const AstNode, parameters: &LoweringContext<'_>, lists: &ListParameters) -> Result<Vec<VertexPropertyValue>> {
     if is_instance(node, AstKind::Parameter) {
         let name = parameter_name(node)?;
         let prefixed_name = format!("${name}");
@@ -4200,7 +4309,7 @@ fn row_in_list_values(
         // FalkorDB treats a scalar bound to IN as a one-element list. Keep that
         // compatibility behavior, including the established support for maps
         // keyed with or without the leading `$`.
-        if let Some(value) = parameters.get(&name).or_else(|| parameters.get(&prefixed_name)) {
+        if let Some(value) = parameters.values.get(&name).or_else(|| parameters.values.get(&prefixed_name)) {
             return Ok(vec![value.clone()]);
         }
         return Err(GraphError::MissingQueryParameter {
@@ -4230,7 +4339,7 @@ fn row_in_list_values(
     )
 }
 
-fn lower_row_expression(expression: *const AstNode, parameters: &BTreeMap<String, VertexPropertyValue>) -> Result<RowExpression> {
+fn lower_row_expression(expression: *const AstNode, parameters: &LoweringContext<'_>) -> Result<RowExpression> {
     // An `UNWIND` row field is a value, including `row.id`: it names a field
     // of the row map, not the id of a node bound as `row`.
     if let Some((binding, property)) = property_expression_binding(expression)? {
@@ -4260,10 +4369,12 @@ fn lower_row_expression(expression: *const AstNode, parameters: &BTreeMap<String
     Ok(RowExpression::Literal(scalar_property_value(expression, parameters)?))
 }
 
-fn lower_row_aggregate_expression(
+fn lower_row_aggregate_projection(
     expression: *const AstNode,
-    parameters: &BTreeMap<String, VertexPropertyValue>,
-) -> Result<Option<(RowAggregateFunction, RowExpression, String)>> {
+    parameters: &LoweringContext<'_>,
+    pattern_groups: &[RowMatchGroup],
+    visible_bindings: &BTreeSet<String>,
+) -> Result<Option<RowProjection>> {
     unsafe {
         if !is_instance(expression, AstKind::ApplyOperator) {
             return Ok(None);
@@ -4287,10 +4398,84 @@ fn lower_row_aggregate_expression(
             );
         }
         let argument = checked_node(sys::cypher_ast_apply_operator_get_argument(expression, 0))?;
-        let expression = lower_row_expression(argument, parameters)?;
-        let fallback_name = format!("{}({})", aggregate_function_name(function), row_expression_name(&expression));
-        Ok(Some((function, expression, fallback_name)))
+        if !is_instance(argument, AstKind::Identifier) {
+            let expression = lower_row_expression(argument, parameters)?;
+            return Ok(Some(RowProjection::Aggregate {
+                function,
+                argument: RowAggregateArgument::Expression(expression),
+            }));
+        }
+        let binding = identifier_name(argument)?;
+        if !visible_bindings.contains(&binding) {
+            return unsupported(
+                QueryFailureReason::Return,
+                format!(
+                    "{} aggregate argument references out-of-scope variable {binding}",
+                    aggregate_function_name(function)
+                ),
+            );
+        }
+        let scope = aggregate_binding_scope(&binding, pattern_groups)?;
+        if matches!(function, RowAggregateFunction::Sum | RowAggregateFunction::Avg) {
+            return unsupported(
+                QueryFailureReason::Return,
+                format!(
+                    "{} aggregate requires numeric or duration values, not {:?} binding {binding}",
+                    aggregate_function_name(function),
+                    scope.kind
+                ),
+            );
+        }
+        let projection = if function == RowAggregateFunction::Count && scope.nullability == RowBindingNullability::Required {
+            RowProjection::CountAll
+        } else {
+            RowProjection::Aggregate {
+                function,
+                argument: RowAggregateArgument::Binding { binding, kind: scope.kind },
+            }
+        };
+        Ok(Some(projection))
     }
+}
+
+fn aggregate_binding_scope(binding: &str, groups: &[RowMatchGroup]) -> Result<AggregateBindingScope> {
+    groups
+        .iter()
+        .flat_map(|group| group.patterns.iter().map(move |pattern| (group, pattern)))
+        .flat_map(|(group, pattern)| {
+            let names = match pattern {
+                RowPattern::Node(node) => [node.binding.as_deref().map(|name| (name, RowBindingKind::Node)), None, None],
+                RowPattern::Edge(edge) => [
+                    edge.src.binding.as_deref().map(|name| (name, RowBindingKind::Node)),
+                    edge.binding.as_deref().map(|name| (name, RowBindingKind::Relationship)),
+                    edge.dst.binding.as_deref().map(|name| (name, RowBindingKind::Node)),
+                ],
+            };
+            names.into_iter().flatten().filter_map(move |(name, kind)| {
+                (name == binding).then_some(AggregateBindingScope {
+                    kind,
+                    nullability: if group.optional {
+                        RowBindingNullability::Optional
+                    } else {
+                        RowBindingNullability::Required
+                    },
+                })
+            })
+        })
+        .try_fold(None, |previous: Option<AggregateBindingScope>, next| match previous {
+            Some(previous) if previous.kind != next.kind => unsupported(
+                QueryFailureReason::Return,
+                format!("aggregate argument {binding} is declared as both a node and a relationship"),
+            ),
+            Some(previous) if previous.nullability == RowBindingNullability::Required => Ok(Some(previous)),
+            _ => Ok(Some(next)),
+        })?
+        .ok_or_else(|| {
+            unsupported_value(
+                QueryFailureReason::Return,
+                format!("aggregate argument {binding} has no MATCH declaration"),
+            )
+        })
 }
 
 fn row_aggregate_function(name: &str) -> Option<RowAggregateFunction> {
@@ -4313,21 +4498,6 @@ fn aggregate_function_name(function: RowAggregateFunction) -> &'static str {
         RowAggregateFunction::Sum => "sum",
         RowAggregateFunction::Avg => "avg",
         RowAggregateFunction::Collect => "collect",
-    }
-}
-
-fn row_expression_name(expression: &RowExpression) -> String {
-    match expression {
-        RowExpression::NodeId { binding } => format!("{binding}.id"),
-        RowExpression::Property { binding, property } => format!("{binding}.{property}"),
-        RowExpression::Literal(VertexPropertyValue::Integer(value)) => value.to_string(),
-        RowExpression::Literal(VertexPropertyValue::SignedInteger(value)) => value.to_string(),
-        RowExpression::Literal(VertexPropertyValue::Bool(value)) => value.to_string(),
-        RowExpression::Literal(VertexPropertyValue::Float(value)) => value.0.to_string(),
-        RowExpression::Literal(VertexPropertyValue::String(value)) => format!("'{value}'"),
-        RowExpression::Literal(VertexPropertyValue::Date(value)) => format!("date({value})"),
-        RowExpression::Literal(VertexPropertyValue::List(value)) => format!("{value:?}"),
-        RowExpression::Null => "NULL".to_string(),
     }
 }
 
@@ -4475,11 +4645,7 @@ fn unwind_node_id_field_ignoring_labels(node: *const AstNode, unwind_alias: &str
     }
 }
 
-fn lower_create_edge_path(
-    path: *const AstNode,
-    parameters: &BTreeMap<String, VertexPropertyValue>,
-    clause: &str,
-) -> Result<RowEdgePattern> {
+fn lower_create_edge_path(path: *const AstNode, parameters: &LoweringContext<'_>, clause: &str) -> Result<RowEdgePattern> {
     unsafe {
         ensure_instance(path, AstKind::PatternPath, "pattern path")?;
         if sys::cypher_ast_pattern_path_nelements(path) != 3 {
@@ -4545,7 +4711,7 @@ fn lower_create_edge_path(
     }
 }
 
-fn lower_row_patterns(pattern: *const AstNode, parameters: &BTreeMap<String, VertexPropertyValue>) -> Result<Vec<RowPattern>> {
+fn lower_row_patterns(pattern: *const AstNode, parameters: &LoweringContext<'_>) -> Result<Vec<RowPattern>> {
     unsafe {
         ensure_instance(pattern, AstKind::Pattern, "pattern")?;
         let path_count = sys::cypher_ast_pattern_npaths(pattern);
@@ -4582,7 +4748,7 @@ fn lower_row_patterns(pattern: *const AstNode, parameters: &BTreeMap<String, Ver
     }
 }
 
-fn lower_create_node_pattern(node: *const AstNode, parameters: &BTreeMap<String, VertexPropertyValue>) -> Result<RowNodePattern> {
+fn lower_create_node_pattern(node: *const AstNode, parameters: &LoweringContext<'_>) -> Result<RowNodePattern> {
     unsafe {
         ensure_instance(node, AstKind::NodePattern, "node pattern")?;
         let binding = node_identifier(node)?;
@@ -4613,11 +4779,7 @@ fn lower_create_node_pattern(node: *const AstNode, parameters: &BTreeMap<String,
     }
 }
 
-fn lower_row_edge_path_segment(
-    path: *const AstNode,
-    edge_idx: u32,
-    parameters: &BTreeMap<String, VertexPropertyValue>,
-) -> Result<RowEdgePattern> {
+fn lower_row_edge_path_segment(path: *const AstNode, edge_idx: u32, parameters: &LoweringContext<'_>) -> Result<RowEdgePattern> {
     unsafe {
         let left_idx = edge_idx.saturating_mul(2);
         let rel_idx = left_idx + 1;
@@ -4718,16 +4880,13 @@ fn edge_metadata_from_edge_pattern(edge: &RowEdgePattern) -> EdgeMetadata {
     }
 }
 
-fn relationship_properties(
-    rel: *const AstNode,
-    parameters: &BTreeMap<String, VertexPropertyValue>,
-) -> Result<BTreeMap<String, VertexPropertyValue>> {
+fn relationship_properties(rel: *const AstNode, parameters: &LoweringContext<'_>) -> Result<BTreeMap<String, VertexPropertyValue>> {
     unsafe {
         let properties = sys::cypher_ast_rel_pattern_get_properties(rel);
         if properties.is_null() {
             Ok(BTreeMap::new())
         } else {
-            property_map(properties, parameters, "relationship property map")
+            property_map(properties, parameters, PatternPropertyMap::Relationship)
         }
     }
 }
@@ -4761,11 +4920,7 @@ fn lower_hop_range(range: *const AstNode) -> Result<(u8, u8)> {
 /// `shared_position` marks a node the path visits between two relationships.
 /// Such a node needs a name even when it constrains nothing, because the name
 /// is what makes the two hops meet there -- see the binding rule below.
-fn lower_row_node_pattern(
-    node: *const AstNode,
-    parameters: &BTreeMap<String, VertexPropertyValue>,
-    shared_position: bool,
-) -> Result<RowNodePattern> {
+fn lower_row_node_pattern(node: *const AstNode, parameters: &LoweringContext<'_>, shared_position: bool) -> Result<RowNodePattern> {
     unsafe {
         ensure_instance(node, AstKind::NodePattern, "node pattern")?;
         let mut binding = node_identifier(node)?;
@@ -4812,16 +4967,19 @@ fn lower_row_node_pattern(
     }
 }
 
-fn row_node_properties(
-    properties: *const AstNode,
-    parameters: &BTreeMap<String, VertexPropertyValue>,
-) -> Result<BTreeMap<String, VertexPropertyValue>> {
-    property_map(properties, parameters, "node property map")
+fn row_node_properties(properties: *const AstNode, parameters: &LoweringContext<'_>) -> Result<BTreeMap<String, VertexPropertyValue>> {
+    property_map(properties, parameters, PatternPropertyMap::Node)
+}
+
+#[derive(Clone, Copy)]
+enum PatternPropertyMap {
+    Node,
+    Relationship,
 }
 
 /// A pattern's `{...}` map, for `CREATE` and `MERGE` and for `MATCH` alike.
 ///
-/// Every value goes through [`property_value`], so list literals and
+/// Every non-identity value goes through [`property_value`], so list literals and
 /// `date(...)` are accepted in each. A `MATCH` map is still safe with them:
 /// the row optimizer only uses scalar-indexable values for an index lookup
 /// (`is_scalar_indexable`), so a list or date is compared on each candidate
@@ -4829,10 +4987,14 @@ fn row_node_properties(
 /// does not hold it.
 fn property_map(
     properties: *const AstNode,
-    parameters: &BTreeMap<String, VertexPropertyValue>,
-    expected: &str,
+    parameters: &LoweringContext<'_>,
+    kind: PatternPropertyMap,
 ) -> Result<BTreeMap<String, VertexPropertyValue>> {
     unsafe {
+        let expected = match kind {
+            PatternPropertyMap::Node => "node property map",
+            PatternPropertyMap::Relationship => "relationship property map",
+        };
         ensure_instance(properties, AstKind::Map, expected)?;
         let mut result = BTreeMap::new();
         for idx in 0..sys::cypher_ast_map_nentries(properties) {
@@ -4840,13 +5002,29 @@ fn property_map(
             let key = prop_name(key)?;
             validate_component("property", &key)?;
             let value = checked_node(sys::cypher_ast_map_get_value(properties, idx))?;
-            let value = property_value(value, parameters)?;
+            let value = if matches!(kind, PatternPropertyMap::Node) && key == "id" {
+                node_id_property_value(value, parameters)?
+            } else {
+                property_value(value, parameters)?
+            };
             if result.insert(key, value).is_some() {
                 return unsupported(QueryFailureReason::Pattern, "duplicate property in map");
             }
         }
         Ok(result)
     }
+}
+
+fn node_id_property_value(node: *const AstNode, parameters: &LoweringContext<'_>) -> Result<VertexPropertyValue> {
+    unsafe {
+        if is_instance(node, AstKind::Integer) {
+            return integer_vertex_id(node, parameters.values).map(VertexPropertyValue::Integer);
+        }
+        if is_instance(node, AstKind::UnaryOperator) && sys::cypher_ast_unary_operator_get_operator(node) == sys::CYPHER_OP_UNARY_PLUS {
+            return node_id_property_value(checked_node(sys::cypher_ast_unary_operator_get_argument(node))?, parameters);
+        }
+    }
+    property_value(node, parameters)
 }
 
 /// A property value in a pattern map (`CREATE`, `MERGE`, `MATCH`) or a
@@ -4859,7 +5037,7 @@ fn property_map(
 /// `MATCH` map compares with the same values a store would write. Other
 /// expression positions keep calling `scalar_property_value`, so `IN`,
 /// `UNWIND` and `RETURN` do not change.
-fn property_value(node: *const AstNode, parameters: &BTreeMap<String, VertexPropertyValue>) -> Result<VertexPropertyValue> {
+fn property_value(node: *const AstNode, parameters: &LoweringContext<'_>) -> Result<VertexPropertyValue> {
     unsafe {
         if is_instance(node, AstKind::Collection) {
             let length = sys::cypher_ast_collection_length(node);
@@ -4920,14 +5098,14 @@ const PROPERTY_VALUE_FORMS: &str =
 /// The argument is a string, parsed by the shared Cypher date parser, or a
 /// parameter already typed as a date. `date()` (today) and `date(null)` are
 /// rejected: the first is not repeatable, and this route cannot write null.
-fn date_property_value(node: *const AstNode, parameters: &BTreeMap<String, VertexPropertyValue>) -> Result<VertexPropertyValue> {
+fn date_property_value(node: *const AstNode, parameters: &LoweringContext<'_>) -> Result<VertexPropertyValue> {
     unsafe {
         if sys::cypher_ast_apply_operator_get_distinct(node) || sys::cypher_ast_apply_operator_narguments(node) != 1 {
             return unsupported(QueryFailureReason::Mutation, "date requires one string or date argument");
         }
         let argument = checked_node(sys::cypher_ast_apply_operator_get_argument(node, 0))?;
         let text = if is_instance(argument, AstKind::String) {
-            c_string(sys::cypher_ast_string_get_value(argument))
+            parameters.strings.value(argument)
         } else if is_instance(argument, AstKind::Parameter) {
             match parameter_value(argument, parameters)? {
                 VertexPropertyValue::Date(days) => return Ok(VertexPropertyValue::Date(*days)),
@@ -4947,7 +5125,7 @@ fn date_property_value(node: *const AstNode, parameters: &BTreeMap<String, Verte
     }
 }
 
-fn scalar_property_value(node: *const AstNode, parameters: &BTreeMap<String, VertexPropertyValue>) -> Result<VertexPropertyValue> {
+fn scalar_property_value(node: *const AstNode, parameters: &LoweringContext<'_>) -> Result<VertexPropertyValue> {
     unsafe {
         if is_instance(node, AstKind::Parameter) {
             return parameter_value(node, parameters).cloned();
@@ -4958,7 +5136,11 @@ fn scalar_property_value(node: *const AstNode, parameters: &BTreeMap<String, Ver
             }
         }
         if is_instance(node, AstKind::Integer) {
-            return Ok(VertexPropertyValue::Integer(integer_vertex_id(node, parameters)?));
+            let value = c_string(sys::cypher_ast_integer_get_valuestr(node));
+            return value
+                .parse::<i64>()
+                .map(VertexPropertyValue::from_i64)
+                .map_err(|_| parse_error(format!("integer is too large: {value}; expected a signed 64-bit integer")));
         }
         if is_instance(node, AstKind::Float) {
             let value = c_string(sys::cypher_ast_float_get_valuestr(node));
@@ -4968,7 +5150,7 @@ fn scalar_property_value(node: *const AstNode, parameters: &BTreeMap<String, Ver
                 .map_err(|err| parse_error(format!("invalid float literal {value}: {err}")));
         }
         if is_instance(node, AstKind::String) {
-            return Ok(VertexPropertyValue::String(c_string(sys::cypher_ast_string_get_value(node))));
+            return Ok(VertexPropertyValue::String(parameters.strings.value(node)));
         }
         if is_instance(node, AstKind::True) {
             return Ok(VertexPropertyValue::Bool(true));
@@ -4979,7 +5161,11 @@ fn scalar_property_value(node: *const AstNode, parameters: &BTreeMap<String, Ver
         if is_instance(node, AstKind::UnaryOperator) {
             let op = sys::cypher_ast_unary_operator_get_operator(node);
             let arg = checked_node(sys::cypher_ast_unary_operator_get_argument(node))?;
-            let value = scalar_property_value(arg, parameters)?;
+            let value = if op == sys::CYPHER_OP_UNARY_MINUS && is_instance(arg, AstKind::Integer) {
+                VertexPropertyValue::Integer(integer_vertex_id(arg, parameters.values)?)
+            } else {
+                scalar_property_value(arg, parameters)?
+            };
             if op == sys::CYPHER_OP_UNARY_PLUS {
                 return match value {
                     VertexPropertyValue::Integer(_) | VertexPropertyValue::SignedInteger(_) | VertexPropertyValue::Float(_) => Ok(value),
@@ -5012,13 +5198,12 @@ fn scalar_property_value(node: *const AstNode, parameters: &BTreeMap<String, Ver
                         };
                         value
                             .map(VertexPropertyValue::SignedInteger)
-                            .ok_or_else(|| GraphError::UnsupportedQuery {
-                                reason: QueryFailureReason::Evaluation,
-                                dialect: "OpenCypher",
-                                feature: "integer literal exceeds the signed 64-bit range".to_string(),
-                            })
+                            .ok_or_else(|| parse_error("integer is too large; expected a signed 64-bit integer"))
                     }
-                    VertexPropertyValue::SignedInteger(value) => Ok(VertexPropertyValue::Integer(value.unsigned_abs())),
+                    VertexPropertyValue::SignedInteger(value) => value
+                        .checked_neg()
+                        .map(VertexPropertyValue::from_i64)
+                        .ok_or_else(|| parse_error("integer is too large; expected a signed 64-bit integer")),
                     VertexPropertyValue::Bool(_)
                     | VertexPropertyValue::String(_)
                     | VertexPropertyValue::Date(_)
@@ -5057,21 +5242,21 @@ fn integer_vertex_id(node: *const AstNode, parameters: &BTreeMap<String, VertexP
     }
 }
 
-fn window_u64_expression(node: *const AstNode, field: &str, parameters: &BTreeMap<String, VertexPropertyValue>) -> Result<u64> {
+fn window_u64_expression(node: *const AstNode, field: &str, parameters: &LoweringContext<'_>) -> Result<u64> {
     let value = constant_integer_expression(node, field, parameters)?;
     u64::try_from(value).map_err(|_| unsupported_value(QueryFailureReason::OrderWindow, format!("{field} cannot be negative")))
 }
 
-fn window_usize_expression(node: *const AstNode, field: &str, parameters: &BTreeMap<String, VertexPropertyValue>) -> Result<usize> {
+fn window_usize_expression(node: *const AstNode, field: &str, parameters: &LoweringContext<'_>) -> Result<usize> {
     let value = window_u64_expression(node, field, parameters)?;
     usize::try_from(value).map_err(|_| unsupported_value(QueryFailureReason::OrderWindow, format!("{field} exceeds platform usize")))
 }
 
-fn constant_integer_expression(node: *const AstNode, field: &str, parameters: &BTreeMap<String, VertexPropertyValue>) -> Result<i128> {
+fn constant_integer_expression(node: *const AstNode, field: &str, parameters: &LoweringContext<'_>) -> Result<i128> {
     unsafe {
         if is_instance(node, AstKind::Parameter) {
             let name = parameter_name(node)?;
-            return match parameter_value_by_name(&name, parameters)? {
+            return match parameter_value_by_name(&name, parameters.values)? {
                 VertexPropertyValue::Integer(value) => Ok(i128::from(*value)),
                 VertexPropertyValue::SignedInteger(value) => Ok(i128::from(*value)),
                 _ => unsupported(
@@ -5197,10 +5382,7 @@ fn property_expression_binding(expression: *const AstNode) -> Result<Option<(Str
 /// falls through to its existing error. `Some(None)` is a projected NULL.
 /// Parameters are deliberately excluded — `$x AS col` stays unsupported rather
 /// than quietly becoming a constant column.
-fn literal_projection_value(
-    expression: *const AstNode,
-    parameters: &BTreeMap<String, VertexPropertyValue>,
-) -> Result<Option<Option<VertexPropertyValue>>> {
+fn literal_projection_value(expression: *const AstNode, parameters: &LoweringContext<'_>) -> Result<Option<Option<VertexPropertyValue>>> {
     if is_instance(expression, AstKind::Null) {
         return Ok(Some(None));
     }
@@ -5239,32 +5421,6 @@ fn is_signed_numeric_literal(expression: *const AstNode) -> bool {
             return false;
         }
         is_instance(argument, AstKind::Integer) || is_instance(argument, AstKind::Float) || is_signed_numeric_literal(argument)
-    }
-}
-
-/// Only used when the projection carries no `AS` alias, which is unusual for a
-/// constant but legal.
-fn literal_projection_fallback_name(literal: &Option<VertexPropertyValue>) -> String {
-    match literal {
-        None => "NULL".to_string(),
-        Some(VertexPropertyValue::String(value)) => format!("'{value}'"),
-        Some(VertexPropertyValue::Integer(value)) => value.to_string(),
-        Some(VertexPropertyValue::SignedInteger(value)) => value.to_string(),
-        Some(VertexPropertyValue::Bool(value)) => value.to_string(),
-        Some(VertexPropertyValue::Float(value)) => value.0.to_string(),
-        Some(VertexPropertyValue::Date(value)) => format!("date({value})"),
-        Some(VertexPropertyValue::List(value)) => format!("{value:?}"),
-    }
-}
-
-fn projection_column_name(projection: *const AstNode, fallback: impl Into<String>) -> Result<String> {
-    unsafe {
-        let alias = sys::cypher_ast_projection_get_alias(projection);
-        if alias.is_null() {
-            Ok(fallback.into())
-        } else {
-            identifier_name(alias)
-        }
     }
 }
 
@@ -5391,9 +5547,9 @@ fn parameter_name(node: *const AstNode) -> Result<String> {
     }
 }
 
-fn parameter_value(node: *const AstNode, parameters: &BTreeMap<String, VertexPropertyValue>) -> Result<&VertexPropertyValue> {
+fn parameter_value<'a>(node: *const AstNode, parameters: &LoweringContext<'a>) -> Result<&'a VertexPropertyValue> {
     let name = parameter_name(node)?;
-    parameter_value_by_name(&name, parameters)
+    parameter_value_by_name(&name, parameters.values)
 }
 
 fn parameter_value_by_name<'a>(name: &str, parameters: &'a BTreeMap<String, VertexPropertyValue>) -> Result<&'a VertexPropertyValue> {

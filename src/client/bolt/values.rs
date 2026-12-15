@@ -3,14 +3,14 @@ use boltr::types::{
     BoltDate, BoltDateTime, BoltDict, BoltDuration, BoltLocalDateTime, BoltLocalTime, BoltNode, BoltPath, BoltTime,
     BoltUnboundRelationship, BoltValue,
 };
-#[cfg(feature = "datafusion-cypher-engine")]
+#[cfg(feature = "opencypher")]
 use boltr::types::{BoltDateTimeZoneId, BoltPoint2D, BoltPoint3D, BoltRelationship};
-#[cfg(feature = "datafusion-cypher-engine")]
+#[cfg(feature = "opencypher")]
 use sha2::{Digest, Sha256};
 
 use super::{ClientBookmark, ClientQueryTarget};
 use crate::{GraphError, QueryFailureReason, QueryFloat, QueryParameterValue, QueryPath, QueryValue, VertexPropertyValue};
-#[cfg(feature = "datafusion-cypher-engine")]
+#[cfg(feature = "opencypher")]
 use hydradb_graph_types::{decode_value, CypherValue, RelationshipIdentity};
 
 const MAX_QUERY_PARAMETER_DEPTH: usize = 16;
@@ -116,16 +116,14 @@ pub(super) fn query_value_to_bolt(value: &QueryValue) -> std::result::Result<Bol
             .map(|(name, value)| Ok((name.clone(), query_value_to_bolt(value)?)))
             .collect::<std::result::Result<BoltDict, BoltError>>()
             .map(BoltValue::Dict),
-        #[cfg(feature = "datafusion-cypher-engine")]
+        #[cfg(feature = "opencypher")]
         QueryValue::GraphValue(bytes) => decode_value(bytes)
             .map_err(|error| BoltError::Backend(format!("invalid canonical graph value: {error}")))
             .and_then(cypher_value_to_bolt),
-        #[cfg(not(feature = "datafusion-cypher-engine"))]
-        QueryValue::GraphValue(bytes) => Ok(BoltValue::Bytes(bytes.clone())),
     }
 }
 
-#[cfg(feature = "datafusion-cypher-engine")]
+#[cfg(feature = "opencypher")]
 fn cypher_value_to_bolt(value: CypherValue) -> std::result::Result<BoltValue, BoltError> {
     match value {
         CypherValue::Null | CypherValue::Missing => Ok(BoltValue::Null),
@@ -184,7 +182,7 @@ fn cypher_value_to_bolt(value: CypherValue) -> std::result::Result<BoltValue, Bo
                     destination,
                     relationship_type,
                 } => {
-                    let (id, element_id) = structural_bolt_relationship_identity(*source, *destination, relationship_type);
+                    let (id, element_id) = structural_bolt_relationship_identity(source.0, destination.0, relationship_type);
                     (id, element_id, source.0, destination.0)
                 }
                 RelationshipIdentity::Identified(id) => (
@@ -215,7 +213,7 @@ fn cypher_value_to_bolt(value: CypherValue) -> std::result::Result<BoltValue, Bo
                     destination,
                     relationship_type,
                 } => {
-                    let (id, element_id) = structural_bolt_relationship_identity(*source, *destination, relationship_type);
+                    let (id, element_id) = structural_bolt_relationship_identity(source.0, destination.0, relationship_type);
                     (id, element_id, source.0, destination.0)
                 }
                 RelationshipIdentity::Identified(id) => (
@@ -316,21 +314,16 @@ fn cypher_value_to_bolt(value: CypherValue) -> std::result::Result<BoltValue, Bo
     }
 }
 
-#[cfg(feature = "datafusion-cypher-engine")]
+#[cfg(feature = "opencypher")]
 fn bolt_graph_id(value: u64) -> std::result::Result<i64, BoltError> {
     i64::try_from(value).map_err(|_| bolt_graph_value_error("graph id exceeds Bolt's signed integer range"))
 }
 
-#[cfg(feature = "datafusion-cypher-engine")]
-fn structural_bolt_relationship_identity(
-    source: hydradb_graph_types::NodeId,
-    destination: hydradb_graph_types::NodeId,
-    relationship_type: &str,
-) -> (i64, String) {
+fn structural_bolt_relationship_identity(source: u64, destination: u64, relationship_type: &str) -> (i64, String) {
     let mut digest = Sha256::new();
     digest.update(b"hydradb-bolt-structural-relationship-v1");
-    digest.update(source.0.to_be_bytes());
-    digest.update(destination.0.to_be_bytes());
+    digest.update(source.to_be_bytes());
+    digest.update(destination.to_be_bytes());
     digest.update((relationship_type.len() as u64).to_be_bytes());
     digest.update(relationship_type.as_bytes());
     let digest = digest.finalize();
@@ -342,7 +335,7 @@ fn structural_bolt_relationship_identity(
     (id, element_id)
 }
 
-#[cfg(feature = "datafusion-cypher-engine")]
+#[cfg(feature = "opencypher")]
 fn split_nanos(value: i128) -> std::result::Result<(i64, i64), BoltError> {
     let seconds =
         i64::try_from(value.div_euclid(1_000_000_000)).map_err(|_| bolt_graph_value_error("datetime exceeds Bolt's seconds range"))?;
@@ -350,7 +343,7 @@ fn split_nanos(value: i128) -> std::result::Result<(i64, i64), BoltError> {
     Ok((seconds, nanoseconds))
 }
 
-#[cfg(feature = "datafusion-cypher-engine")]
+#[cfg(feature = "opencypher")]
 fn bolt_graph_value_error(message: &str) -> BoltError {
     BoltError::Query {
         code: "Neo.ClientError.Statement.TypeError".to_string(),
@@ -398,7 +391,7 @@ fn temporal_to_bolt(kind: crate::query::algebra::QueryTemporalKind) -> BoltValue
     }
 }
 
-#[cfg(feature = "datafusion-cypher-engine")]
+#[cfg(feature = "opencypher")]
 fn cypher_temporal_to_bolt(value: hydradb_graph_types::CypherTemporal) -> BoltValue {
     use hydradb_graph_types::CypherTemporal;
     match value {
@@ -463,24 +456,16 @@ fn query_path_to_bolt(path: &QueryPath) -> std::result::Result<BoltPath, BoltErr
     let relationships = path
         .relationships
         .iter()
-        .enumerate()
-        .map(|(index, relationship)| {
-            let id = match relationship.id {
-                Some(id) => i64::try_from(id).map_err(|_| bolt_integer_overflow(id))?,
-                // Parenthesised deliberately: a method call binds tighter than
-                // unary minus, so `-1_i64.saturating_sub(n)` reads as
-                // `-(1 - n)`, which climbs into the positive ids that real
-                // relationships occupy.
-                None => (-1_i64).saturating_sub(index as i64),
+        .map(|relationship| {
+            let (id, element_id) = match relationship.id {
+                Some(id) => (i64::try_from(id).map_err(|_| bolt_integer_overflow(id))?, id.to_string()),
+                None => structural_bolt_relationship_identity(relationship.src, relationship.dst, &relationship.edge_type),
             };
             Ok(BoltUnboundRelationship {
                 id,
                 rel_type: relationship.edge_type.clone(),
                 properties: property_map_to_bolt(&relationship.properties)?,
-                element_id: relationship.id.map_or_else(
-                    || format!("structural:{}:{}:{}", relationship.edge_type, relationship.src, relationship.dst),
-                    |id| id.to_string(),
-                ),
+                element_id,
             })
         })
         .collect::<std::result::Result<Vec<_>, BoltError>>()?;
@@ -558,12 +543,12 @@ fn bolt_integer_overflow(value: u64) -> BoltError {
     }
 }
 
-pub(super) fn explicit_transactions_unsupported() -> BoltError {
-    BoltError::Transaction("explicit transactions are not supported; use auto-commit RUN queries".to_string())
-}
-
 pub(super) fn graph_error_to_bolt(error: GraphError) -> BoltError {
     match error {
+        GraphError::UnknownDatabase { .. } => BoltError::Query {
+            code: hydradb_protocol::codes::DATABASE_NOT_FOUND.to_string(),
+            message: error.to_string(),
+        },
         GraphError::GraphScopeAccessDenied { .. } => BoltError::Forbidden(error.to_string()),
         GraphError::AdmissionRejected { .. } => BoltError::ResourceExhausted(error.to_string()),
         GraphError::CorruptValue { key, reason } => {

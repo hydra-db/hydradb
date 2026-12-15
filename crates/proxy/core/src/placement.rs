@@ -1,7 +1,7 @@
 use std::future::Future;
 
+use hydradb_proxy_types::{Access, NodeId, NodeInfo, RouteKey, RouteSnapshot};
 use smallvec::SmallVec;
-use turbolay_proxy_types::{Access, NodeId, NodeInfo, RouteKey, RouteSnapshot};
 
 /// Who can serve a route key, best first.
 ///

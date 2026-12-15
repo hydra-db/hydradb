@@ -120,15 +120,16 @@ async fn returning_relationship_id_returns_the_client_id() {
         .await,
         vec![vec![integer(9002), QueryValue::Scalar(ScalarValue::String("c".into()))]]
     );
-    // A vertex's `id` is still its identity, and the relationship itself
-    // still renders as its internal identity.
     assert_eq!(
         values(
             "MATCH (e:Entity {entity_id: 'a'})-[r:RELATES {id: $h}]->(o) RETURN o.id AS o, r AS r",
             &client_id()
         )
         .await,
-        vec![vec![QueryValue::VertexId(2), QueryValue::RelationshipId(7)]]
+        vec![vec![
+            QueryValue::Identity(2),
+            QueryValue::Relationship(Box::new(storage().relationships[0].clone()))
+        ]]
     );
 }
 

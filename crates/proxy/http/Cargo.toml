@@ -1,10 +1,10 @@
 [package]
-name = "turbolay-proxy-http"
+license = "Elastic-2.0"
+name = "hydradb-proxy-http"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
-description = "The turbolay proxy's HTTP adapter, a pingora ProxyHttp over the shared core"
-license.workspace = true
+description = "The HydraDB proxy's HTTP adapter, a pingora ProxyHttp over the shared core"
 publish = false
 
 # The only proxy crate that needs pingora's HTTP machinery, so editing the Bolt
@@ -25,8 +25,8 @@ pingora-proxy = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["net"] }
 tracing = { workspace = true }
-turbolay-proxy-core = { path = "../core" }
-turbolay-proxy-types = { path = "../types" }
+hydradb-proxy-core = { path = "../core" }
+hydradb-proxy-types = { path = "../types" }
 
 [dev-dependencies]
 # The null proxy example uses the same allocator as the real binary, so the

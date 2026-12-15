@@ -1,13 +1,13 @@
 [package]
+license = "Elastic-2.0"
 name = "hydradb-protocol"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
-description = "HydraDB wire protocol pieces shared by graph-node and the turbolay proxy: Bolt framing and handshakes, error codes, owner hints, HTTP header names"
-license.workspace = true
+description = "HydraDB wire protocol pieces shared by graph-node and the HydraDB proxy: Bolt framing and handshakes, error codes, owner hints, HTTP header names"
 publish = false
 
-# No dependency on `hydradb`. The kernel's Bolt server and the turbolay proxy
+# No dependency on `hydradb`. The kernel's Bolt server and the HydraDB proxy
 # both speak through this crate, so the bytes a node writes and the bytes the
 # proxy parses come from one place. `boltr` is the PackStream codec, the chunk
 # reader and writer and the handshake; this crate adds whole-message framing

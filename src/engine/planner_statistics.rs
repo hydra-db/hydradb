@@ -30,24 +30,27 @@
 //! cannot give -- the property's total -- is left unknown rather than
 //! guessed. A label or edge type past the cap is a lower bound and marked
 //! sampled, which a reader treats as unknown. Every build is bounded by
-//! [`PlannerStatisticsBuildLimits::max_entries`] and fails, publishing
-//! nothing, rather than exceed it.
+//! [`PlannerStatisticsBuildLimits::deadline`] alone and keeps what it
+//! finished. A cell whose build does not finish in time is built at a higher
+//! [`PlannerStatisticsBuildLimits::level`], which reads less per property.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::*;
 use hydradb_object_publication::{Acquire, Current, Ownership, PublicationError, PublicationStore, Publish};
 use slatedb::bytes::Bytes;
+use slatedb::object_store::{ObjectStoreExt as _, PutMode, UpdateVersion};
 
 use crate::{decode_vertex_property_value_key, graph_now_millis, VertexPropertyValue};
 
 pub const PLANNER_STATISTICS_FORMAT_VERSION: u32 = 1;
 /// Durable format identifier; the version is part of it, so a reader rejects
 /// a newer object rather than misreading it.
-const PLANNER_STATISTICS_MAGIC: &str = "turbolay-planner-statistics-v1";
-const PLANNER_STATISTICS_MAGIC_PREFIX: &str = "turbolay-planner-statistics-";
+const PLANNER_STATISTICS_MAGIC: &str = "hydradb-planner-statistics-v1";
+const PLANNER_STATISTICS_MAGIC_PREFIX: &str = "hydradb-planner-statistics-";
 pub const PLANNER_STATISTICS_TOP_VALUES: usize = 32;
 /// How long [`GraphShard::publish_planner_statistics`] holds the cell while
 /// it publishes one object; only the indexer, which builds first, claims for
@@ -88,11 +91,16 @@ pub struct PlannerStatistics {
     pub labels_sampled: BTreeSet<String>,
     /// Edge types whose count in `edge_types` is a lower bound, likewise.
     pub edge_types_sampled: BTreeSet<String>,
-    /// The build ran out of entries or time and kept only what it finished:
-    /// whatever is absent reads as unknown. Not stored; a decoded object is
-    /// never marked, since a reader cannot tell absent from never counted
-    /// anyway.
+    /// The build did not count every group it found, because it ran out of
+    /// time or a catalogued write-back generation was not counted whole: it
+    /// kept only what it finished, and whatever is absent reads as unknown.
+    /// Not stored; a decoded object is never marked, since a reader cannot
+    /// tell absent from never counted anyway.
     pub truncated: bool,
+    /// The deadline stopped the build. What decides a lighter next build:
+    /// `truncated` can be set by data alone, such as a write-back property
+    /// whose every value was removed. Not stored.
+    pub out_of_time: bool,
     /// How far the build counted. Not stored: a decoded object reads as
     /// counted in full.
     pub reach: BuildReach,
@@ -132,13 +140,6 @@ impl BuildReach {
             && self.stopped_at.as_ref().is_none_or(before_stop)
     }
 
-    /// Whether `group` is the one the build stopped inside of.
-    fn stopped_in(&self, family: StatisticsFamily, group: &[String]) -> bool {
-        self.stopped_at
-            .as_ref()
-            .is_some_and(|(stop_family, stop)| *stop_family == family && stop.as_slice() == group)
-    }
-
     fn record(&mut self, family: StatisticsFamily, coverage: FamilyCoverage) {
         if self.stopped_at.is_none() {
             if let Some(stop) = coverage.stopped_at {
@@ -146,41 +147,6 @@ impl BuildReach {
             }
         }
         self.dropped.extend(coverage.dropped.into_iter().map(|group| (family, group)));
-    }
-}
-
-impl PlannerStatistics {
-    /// Whether this build can stand in for `other`: every label, edge type
-    /// and property `other` holds lies inside this build's reach, so this
-    /// build either counted it afresh or found it gone from the data. A
-    /// label or edge type the build stopped inside of is only a lower bound
-    /// here, which stands in for `other`'s only if that was a lower bound
-    /// too. A build that ran out replaces a published object only when it
-    /// covers it: newer partial counts refresh older ones, deleted keys do
-    /// not block them, and a fuller object is never displaced.
-    pub fn covers(&self, other: &PlannerStatistics) -> bool {
-        use StatisticsFamily::*;
-        let reach = &self.reach;
-        let named = |family: StatisticsFamily, name: &String, lower_bound_there: bool| {
-            let group = std::slice::from_ref(name);
-            reach.counted(family, group) || (reach.stopped_in(family, group) && lower_bound_there)
-        };
-        other
-            .labels
-            .keys()
-            .all(|label| named(Labels, label, other.labels_sampled.contains(label)))
-            && other
-                .edge_types
-                .keys()
-                .all(|edge_type| named(EdgeTypes, edge_type, other.edge_types_sampled.contains(edge_type)))
-            && other
-                .vertex_properties
-                .keys()
-                .all(|property| reach.counted(VertexProperties, std::slice::from_ref(property)))
-            && other.edge_properties.keys().all(|(edge_type, property)| {
-                let group = [edge_type.clone(), property.clone()];
-                reach.counted(EdgeMetadataProperties, &group) && reach.counted(RelationshipProperties, &group)
-            })
     }
 }
 
@@ -220,19 +186,22 @@ pub struct TagRange {
 /// property, label or edge type is read exactly up to `exact_entries`; a
 /// property past that is sampled with `sample_windows` seeks of
 /// `window_entries` each, and a label or edge type past it is recorded as a
-/// lower bound only. `max_entries` and `deadline` bound the whole build,
-/// every family and window included. A build that reaches either stops and
-/// keeps what it finished (labels and edge types first, then properties in
-/// key order), drops the property it was counting, and marks itself
-/// [`PlannerStatistics::truncated`]: absent counts read as unknown, so a
-/// partial object is always safe to plan with.
+/// lower bound only. `level` lightens the property settings for a cell whose
+/// build did not finish in time (see [`Self::property_exact_entries`]).
+///
+/// `deadline` bounds the whole build, every family and window included. A
+/// build that reaches it stops and keeps what it finished (labels and edge
+/// types first, then properties in key order), drops the property it was
+/// counting, and marks itself [`PlannerStatistics::truncated`]: absent counts
+/// read as unknown, so a partial object is always safe to plan with.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PlannerStatisticsBuildLimits {
     pub exact_entries: u64,
     pub sample_windows: u32,
     pub window_entries: u64,
-    pub max_entries: u64,
-    /// When the build stops counting. `None` counts until `max_entries`.
+    /// 0 to [`PLANNER_STATISTICS_FLOOR_LEVEL`]; higher reads less per property.
+    pub level: u8,
+    /// When the build stops counting. `None` counts everything.
     pub deadline: Option<std::time::Instant>,
 }
 
@@ -242,9 +211,41 @@ impl Default for PlannerStatisticsBuildLimits {
             exact_entries: 100_000,
             sample_windows: 32,
             window_entries: 2_000,
-            max_entries: 2_000_000,
+            level: 0,
             deadline: None,
         }
+    }
+}
+
+/// The lightest sampling level: a build that still runs out of time here
+/// publishes what it reached.
+pub const PLANNER_STATISTICS_FLOOR_LEVEL: u8 = 3;
+
+/// Per level: divisors of the property exact cap, the window count and the
+/// window size. Labels and edge types are not scaled: losing a label count
+/// changes which scan the planner starts from. Above level 0 the windows
+/// read less than the exact cap, so a property just past its cap costs at
+/// most about twice what its exact count would have.
+const LEVEL_DIVISORS: [(u64, u32, u64); PLANNER_STATISTICS_FLOOR_LEVEL as usize + 1] = [(1, 1, 1), (4, 2, 4), (20, 4, 8), (100, 8, 16)];
+
+impl PlannerStatisticsBuildLimits {
+    fn divisors(&self) -> (u64, u32, u64) {
+        LEVEL_DIVISORS[usize::from(self.level.min(PLANNER_STATISTICS_FLOOR_LEVEL))]
+    }
+
+    /// Entries of one property counted exactly before it is sampled.
+    pub fn property_exact_entries(&self) -> u64 {
+        (self.exact_entries / self.divisors().0).max(1)
+    }
+
+    /// Windows read per sampled property.
+    pub fn property_sample_windows(&self) -> u32 {
+        (self.sample_windows / self.divisors().1).max(1)
+    }
+
+    /// Entries per sample window.
+    pub fn property_window_entries(&self) -> u64 {
+        (self.window_entries / self.divisors().2).max(1)
     }
 }
 
@@ -282,14 +283,14 @@ const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 /// sort by a prefix the windows cannot tell apart anyway.
 const STRING_SEEK_NIBBLES: usize = 16;
 
-/// Entries read so far against the build's cap and deadline.
-struct BuildBudget {
+/// Entries read so far against the build's deadline.
+struct BuildBudget<'a> {
+    progress: Option<&'a AtomicU64>,
     read: u64,
-    max: u64,
+
     deadline: Option<std::time::Instant>,
-    /// Once out of entries or time, every later charge fails too: the
-    /// deadline is only checked every [`DEADLINE_CHECK_ENTRIES`], and a build
-    /// that resumed counting would spend the time kept for publishing.
+    /// Once out of time, every later charge fails too: a build that resumed
+    /// counting would spend the time kept for publishing.
     exhausted: bool,
 }
 
@@ -333,32 +334,36 @@ fn scanned_before(group: &[String], stop: &[String]) -> bool {
     stored(group) < stored(stop)
 }
 
-/// Entries between two deadline checks: often enough to stop within a
-/// fraction of a second on any store, rarely enough to cost nothing.
-const DEADLINE_CHECK_ENTRIES: u64 = 1_024;
-
-impl BuildBudget {
-    fn new(limits: &PlannerStatisticsBuildLimits) -> Self {
+impl<'a> BuildBudget<'a> {
+    fn new(limits: &PlannerStatisticsBuildLimits, progress: Option<&'a AtomicU64>) -> Self {
         Self {
             read: 0,
-            max: limits.max_entries,
+            progress,
+
             deadline: limits.deadline,
             exhausted: false,
         }
     }
 
+    fn observe(&self, entries: u64) {
+        if let Some(progress) = self.progress {
+            progress.fetch_add(entries, Ordering::Relaxed);
+        }
+    }
+
+    /// Checks the clock on every entry: a read that waits on the object store
+    /// can take far longer than the counting between two reads.
     fn charge(&mut self, entries: u64) -> Result<()> {
-        let before = self.read;
         self.read = self.read.saturating_add(entries);
-        let past_deadline = self.deadline.is_some_and(|deadline| {
-            before / DEADLINE_CHECK_ENTRIES != self.read / DEADLINE_CHECK_ENTRIES && std::time::Instant::now() >= deadline
-        });
-        if self.exhausted || self.read > self.max || past_deadline {
+        self.observe(entries);
+        let past_deadline = self.deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline);
+
+        if self.exhausted || past_deadline {
             self.exhausted = true;
             return Err(GraphError::AdmissionRejected {
                 operation: BUDGET_EXHAUSTED,
                 actual: self.read,
-                limit: self.max,
+                limit: self.read.saturating_sub(entries),
             });
         }
         Ok(())
@@ -379,10 +384,21 @@ impl GraphShard {
 
     /// [`Self::build_planner_statistics`] under `limits`.
     pub async fn build_planner_statistics_with(&self, cell_id: &str, limits: &PlannerStatisticsBuildLimits) -> Result<PlannerStatistics> {
+        self.build_planner_statistics_observed(cell_id, limits, None).await
+    }
+
+    /// Build on one pinned snapshot. The optional counter lets the indexer
+    /// distinguish an advancing floor-level scan from a stalled store read.
+    pub async fn build_planner_statistics_observed(
+        &self,
+        cell_id: &str,
+        limits: &PlannerStatisticsBuildLimits,
+        progress: Option<&AtomicU64>,
+    ) -> Result<PlannerStatistics> {
         validate_component("cell_id", cell_id)?;
         let snapshot = self.storage.snapshot().await?;
         let storage_sequence = snapshot.seq();
-        let mut budget = BuildBudget::new(limits);
+        let mut budget = BuildBudget::new(limits, progress);
         let mut statistics = SlateGraphStore::scope_snapshot(snapshot, async {
             let mut statistics = PlannerStatistics {
                 cell_id: cell_id.to_string(),
@@ -431,6 +447,7 @@ impl GraphShard {
             let catalog_prefix = crate::keys::vertex_write_back_generation_prefix(cell_id);
             let mut catalog = self.scan_remote_prefix(&catalog_prefix).await?;
             while let Some(kv) = catalog.next().await? {
+                budget.observe(1);
                 let key = String::from_utf8_lossy(&kv.key).into_owned();
                 let Some(property) = key.strip_prefix(&catalog_prefix) else {
                     return Err(GraphError::CorruptValue {
@@ -479,6 +496,7 @@ impl GraphShard {
             Ok::<_, GraphError>(statistics)
         })
         .await?;
+        statistics.out_of_time = budget.exhausted;
         statistics.built_at_ms = graph_now_millis();
         Ok(statistics)
     }
@@ -541,6 +559,8 @@ impl GraphShard {
                 cell_id: cell_id.to_string(),
                 path,
                 ownership: *ownership,
+                object_store: Arc::clone(self.storage.object_store()),
+                level_path: planner_statistics_level_path(self.storage.store_path(), cell_id),
             })),
             Ok(Acquire::Held { .. }) => Ok(None),
             Err(error) => Err(publication_error(error, &path)),
@@ -583,7 +603,7 @@ impl GraphShard {
         prefix: &str,
         components: usize,
         limits: &PlannerStatisticsBuildLimits,
-        budget: &mut BuildBudget,
+        budget: &mut BuildBudget<'_>,
     ) -> Result<(BTreeMap<(String, String), PropertyIndexStatistics>, FamilyCoverage)> {
         let (groups, coverage) = self.count_property_index(prefix, components, 2, limits, budget).await?;
         let properties = groups
@@ -610,9 +630,9 @@ impl GraphShard {
         components: usize,
         group_len: usize,
         limits: &PlannerStatisticsBuildLimits,
-        budget: &mut BuildBudget,
+        budget: &mut BuildBudget<'_>,
     ) -> Result<(BTreeMap<Vec<String>, PropertyIndexStatistics>, FamilyCoverage)> {
-        let mut counter = PropertyRunCounter::new(limits.exact_entries);
+        let mut counter = PropertyRunCounter::new(limits.property_exact_entries());
         let mut capped = Vec::new();
         let mut start = None;
         let mut coverage = FamilyCoverage::default();
@@ -675,7 +695,7 @@ impl GraphShard {
         prefix: &str,
         weighted: bool,
         limits: &PlannerStatisticsBuildLimits,
-        budget: &mut BuildBudget,
+        budget: &mut BuildBudget<'_>,
     ) -> Result<(BTreeMap<String, u64>, BTreeSet<String>, FamilyCoverage)> {
         let mut counts = BTreeMap::<String, u64>::new();
         let mut entries = BTreeMap::<String, u64>::new();
@@ -704,7 +724,11 @@ impl GraphShard {
                 if current.as_deref() != Some(name) {
                     current = Some(name.to_string());
                 }
-                let weight = if weighted { decode_u64(&key, &kv.value)? } else { 1 };
+                let weight = if weighted {
+                    hydradb_graph_slate::counter::decode_counter(&key, &kv.value)?
+                } else {
+                    1
+                };
                 add_count(&mut counts, name, weight);
                 let seen = entries.entry(name.to_string()).or_default();
                 *seen += 1;
@@ -728,7 +752,7 @@ impl GraphShard {
         group_prefix: &str,
         statistics: &mut PropertyIndexStatistics,
         limits: &PlannerStatisticsBuildLimits,
-        budget: &mut BuildBudget,
+        budget: &mut BuildBudget<'_>,
     ) -> Result<()> {
         let mut tags = Vec::new();
         for tag in PROPERTY_VALUE_TAGS {
@@ -738,15 +762,15 @@ impl GraphShard {
             let max = self.probe_max_value(group_prefix, *tag, &min, budget).await?;
             tags.push((*tag, min, max));
         }
-        let mut sampler = WindowSampler::new(limits.window_entries);
-        let windows_per_tag = (limits.sample_windows as usize / tags.len().max(1)).max(1);
+        let mut sampler = WindowSampler::new(limits.property_window_entries());
+        let windows_per_tag = (limits.property_sample_windows() as usize / tags.len().max(1)).max(1);
         for (tag, min, max) in &tags {
             let seeks = seek_points(*tag, min, max, windows_per_tag);
             for seek in seeks {
                 let mut iter = self.scan_remote_prefix_from(group_prefix, Some(seek.into_bytes())).await?;
                 sampler.open_window();
                 let mut read = 0;
-                while read < limits.window_entries {
+                while read < limits.property_window_entries() {
                     let Some(kv) = iter.next().await? else {
                         break;
                     };
@@ -769,7 +793,7 @@ impl GraphShard {
                     }
                     sampler.push(encoded);
                 }
-                sampler.close_window(read == limits.window_entries);
+                sampler.close_window(read == limits.property_window_entries());
             }
         }
         sampler.finish(statistics, tags);
@@ -783,11 +807,14 @@ impl GraphShard {
         group_prefix: &str,
         suffix: &str,
         tag: char,
-        budget: &mut BuildBudget,
+        budget: &mut BuildBudget<'_>,
     ) -> Result<Option<String>> {
-        budget.charge(1)?;
         let mut iter = self.scan_remote_prefix_from(group_prefix, Some(suffix.as_bytes().to_vec())).await?;
-        let Some(kv) = iter.next().await? else {
+        let next = iter.next().await?;
+        // Charged once the store answered: a level-3 scan's progress counts
+        // reads that finished, not probes still waiting on the store.
+        budget.charge(1)?;
+        let Some(kv) = next else {
             return Ok(None);
         };
         let key = String::from_utf8_lossy(&kv.key);
@@ -803,7 +830,7 @@ impl GraphShard {
     /// a tag's payload orders like a number (decimal or hex of fixed width)
     /// or like hex text, so "is there an entry at or above X" bisects to the
     /// maximum in about 64 probes, each a one-entry scan.
-    async fn probe_max_value(&self, group_prefix: &str, tag: char, min: &str, budget: &mut BuildBudget) -> Result<String> {
+    async fn probe_max_value(&self, group_prefix: &str, tag: char, min: &str, budget: &mut BuildBudget<'_>) -> Result<String> {
         match tag {
             'b' => Ok(match self.first_value_at_or_after(group_prefix, "b1", 'b', budget).await? {
                 Some(value) => value,
@@ -1081,6 +1108,29 @@ pub(crate) fn planner_statistics_root(store_path: &slatedb::object_store::path::
     format!("{store_path}/_planner_statistics/v1/{cell_id}").into()
 }
 
+/// The sampling level of a cell's next build, beside its publication and
+/// read only by the indexer: nodes and the storage sampler never see it.
+fn planner_statistics_level_path(store_path: &slatedb::object_store::path::Path, cell_id: &str) -> slatedb::object_store::path::Path {
+    format!("{store_path}/_planner_statistics/v1/{cell_id}/level").into()
+}
+
+const PLANNER_STATISTICS_LEVEL_MAGIC: &str = "hydradb-planner-statistics-level-v1";
+/// Level writes that lost a race to another writer before giving up.
+const PLANNER_STATISTICS_LEVEL_WRITE_ATTEMPTS: usize = 3;
+
+/// The level, and the claim epoch that last wrote or stamped it.
+fn decode_planner_statistics_level(path: &str, bytes: &[u8]) -> Result<(u8, u64)> {
+    let text = text_value(path, bytes)?;
+    let fields = text.trim_end().split('\t').collect::<Vec<_>>();
+    let [PLANNER_STATISTICS_LEVEL_MAGIC, level, epoch] = fields.as_slice() else {
+        return corrupt(path, "unsupported planner statistics level record");
+    };
+    match (level.parse::<u8>(), epoch.parse::<u64>()) {
+        (Ok(level), Ok(epoch)) if level <= PLANNER_STATISTICS_FLOOR_LEVEL => Ok((level, epoch)),
+        _ => corrupt(path, format!("invalid planner statistics level record {text}")),
+    }
+}
+
 /// The publication's control record, and before it the statistics object
 /// itself. Named in errors and in the tests that corrupt it.
 pub(crate) fn planner_statistics_path(store_path: &slatedb::object_store::path::Path, cell_id: &str) -> slatedb::object_store::path::Path {
@@ -1106,6 +1156,8 @@ pub struct PlannerStatisticsPublisher {
     cell_id: String,
     path: slatedb::object_store::path::Path,
     ownership: Ownership,
+    object_store: Arc<dyn slatedb::object_store::ObjectStore>,
+    level_path: slatedb::object_store::path::Path,
 }
 
 impl std::fmt::Debug for PlannerStatisticsPublisher {
@@ -1121,6 +1173,65 @@ impl std::fmt::Debug for PlannerStatisticsPublisher {
 impl PlannerStatisticsPublisher {
     pub fn owner(&self) -> &str {
         self.ownership.owner()
+    }
+
+    /// The sampling level this build runs at: 0 when none was recorded.
+    ///
+    /// Also stamps the level object with this claim's epoch, which is what
+    /// fences the claims before it: every level write is conditional on the
+    /// object being unchanged since it was read, and refused once a newer
+    /// epoch stamped it. So a build that outlived its claim either lands its
+    /// level before this read, and this build runs at it, or not at all.
+    /// `None` when a newer claim already stamped it: this one was taken over.
+    pub async fn take_level(&mut self) -> Result<Option<u8>> {
+        self.write_level(None).await
+    }
+
+    /// Record the level the cell's next build runs at. `false`, writing
+    /// nothing, when a newer claim stamped the level since this one did.
+    pub async fn record_level(&mut self, level: u8) -> Result<bool> {
+        Ok(self.write_level(Some(level.min(PLANNER_STATISTICS_FLOOR_LEVEL))).await?.is_some())
+    }
+
+    /// Write `level` (the stored one when `None`) under this claim's epoch,
+    /// conditionally on the object read, and answer the level now stored.
+    async fn write_level(&self, level: Option<u8>) -> Result<Option<u8>> {
+        let epoch = self.ownership.epoch();
+        for _ in 0..PLANNER_STATISTICS_LEVEL_WRITE_ATTEMPTS {
+            let (stored, mode) = match self.object_store.get(&self.level_path).await {
+                Ok(current) => {
+                    let version = UpdateVersion {
+                        e_tag: current.meta.e_tag.clone(),
+                        version: current.meta.version.clone(),
+                    };
+                    // An unreadable record fences nothing: it is replaced.
+                    let bytes = current.bytes().await?;
+                    let stored = decode_planner_statistics_level(self.level_path.as_ref(), &bytes).unwrap_or((0, 0));
+                    (stored, PutMode::Update(version))
+                }
+                Err(slatedb::object_store::Error::NotFound { .. }) => ((0, 0), PutMode::Create),
+                Err(error) => return Err(error.into()),
+            };
+            let (stored_level, stamped_by) = stored;
+            if stamped_by > epoch {
+                return Ok(None);
+            }
+            let level = level.unwrap_or(stored_level);
+            if (level, epoch) == stored {
+                return Ok(Some(level));
+            }
+            let payload = Bytes::from(format!("{PLANNER_STATISTICS_LEVEL_MAGIC}\t{level}\t{epoch}\n"));
+            match self.object_store.put_opts(&self.level_path, payload.into(), mode.into()).await {
+                Ok(_) => return Ok(Some(level)),
+                // Written between the read and the put: read it again.
+                Err(slatedb::object_store::Error::Precondition { .. } | slatedb::object_store::Error::AlreadyExists { .. }) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(GraphError::ConditionalWriteConflict {
+            operation: "planner_statistics_level",
+            key: self.level_path.to_string(),
+        })
     }
 
     /// Publish `statistics` as built from `statistics.storage_sequence`:

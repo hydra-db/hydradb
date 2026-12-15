@@ -14,11 +14,11 @@ use std::time::Duration;
 
 use clap::builder::BoolishValueParser;
 use clap::{ArgAction, CommandFactory, Parser, ValueEnum};
+use hydradb_proxy_core::types::NodeInfo;
+use hydradb_proxy_core::ReadPolicy;
+use hydradb_proxy_topology::{static_nodes, NodeAddresses};
 use hydradb_scope::database::DatabaseName;
 use hydradb_scope::{GraphId, GraphScope, NamespacePath};
-use turbolay_proxy_core::types::NodeInfo;
-use turbolay_proxy_core::ReadPolicy;
-use turbolay_proxy_topology::{static_nodes, NodeAddresses};
 
 pub type ConfigResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -54,36 +54,36 @@ enum ProxySetKind {
 /// Every variable the proxy reads. Each is also a `--NAME=value` flag, and a
 /// flag wins over the variable.
 #[derive(Debug, Parser)]
-#[command(name = "turbolay-proxy", args_override_self = true)]
+#[command(name = "hydradb-proxy", args_override_self = true)]
 struct Settings {
-    #[arg(long = "TURBOLAY_PROXY_BOLT_ADDR", default_value = "0.0.0.0:7687")]
+    #[arg(long = "HYDRADB_PROXY_BOLT_ADDR", default_value = "0.0.0.0:7687")]
     bolt_addr: String,
-    #[arg(long = "TURBOLAY_PROXY_HTTP_ADDR", default_value = "0.0.0.0:8443")]
+    #[arg(long = "HYDRADB_PROXY_HTTP_ADDR", default_value = "0.0.0.0:8443")]
     http_addr: String,
-    #[arg(long = "TURBOLAY_PROXY_ADMIN_ADDR", default_value = "0.0.0.0:9090")]
+    #[arg(long = "HYDRADB_PROXY_ADMIN_ADDR", default_value = "0.0.0.0:9090")]
     admin_addr: String,
     #[arg(long = "GRAPH_BOLT_NODE_ADDRESSES")]
     bolt_node_addresses: String,
-    #[arg(long = "TURBOLAY_PROXY_HTTP_NODE_ADDRESSES")]
+    #[arg(long = "HYDRADB_PROXY_HTTP_NODE_ADDRESSES")]
     http_node_addresses: Option<String>,
-    #[arg(long = "TURBOLAY_PROXY_ADVERTISED_BOLT_ADDR")]
+    #[arg(long = "HYDRADB_PROXY_ADVERTISED_BOLT_ADDR")]
     advertised_bolt_addr: Option<String>,
-    #[arg(long = "TURBOLAY_PROXY_SET", value_enum, default_value = "static")]
+    #[arg(long = "HYDRADB_PROXY_SET", value_enum, default_value = "static")]
     proxy_set: ProxySetKind,
-    #[arg(long = "TURBOLAY_PROXY_PEERS")]
+    #[arg(long = "HYDRADB_PROXY_PEERS")]
     peers: Option<String>,
-    #[arg(long = "TURBOLAY_PROXY_PEERS_FILE")]
+    #[arg(long = "HYDRADB_PROXY_PEERS_FILE")]
     peers_file: Option<PathBuf>,
-    #[arg(long = "TURBOLAY_PROXY_PEERS_POLL_MS", default_value_t = 250)]
+    #[arg(long = "HYDRADB_PROXY_PEERS_POLL_MS", default_value_t = 250)]
     peers_poll_ms: u64,
-    #[arg(long = "TURBOLAY_PROXY_K8S_NAMESPACE")]
+    #[arg(long = "HYDRADB_PROXY_K8S_NAMESPACE")]
     k8s_namespace: Option<String>,
-    #[arg(long = "TURBOLAY_PROXY_K8S_SERVICE")]
+    #[arg(long = "HYDRADB_PROXY_K8S_SERVICE")]
     k8s_service: Option<String>,
-    #[arg(long = "TURBOLAY_PROXY_K8S_PORT", default_value_t = 7687)]
+    #[arg(long = "HYDRADB_PROXY_K8S_PORT", default_value_t = 7687)]
     k8s_port: u16,
     /// `replicas` or `service:<host:port>`.
-    #[arg(long = "TURBOLAY_PROXY_ADVERTISE", default_value = "replicas")]
+    #[arg(long = "HYDRADB_PROXY_ADVERTISE", default_value = "replicas")]
     advertise: String,
     #[arg(long = "GRAPH_READ_ROUTING")]
     read_routing: Option<String>,
@@ -103,20 +103,20 @@ struct Settings {
     tls_certificate: Option<PathBuf>,
     #[arg(long = "GRAPH_TLS_PRIVATE_KEY")]
     tls_private_key: Option<PathBuf>,
-    #[arg(long = "TURBOLAY_PROXY_NODE_BUDGET", default_value_t = 256)]
+    #[arg(long = "HYDRADB_PROXY_NODE_BUDGET", default_value_t = 256)]
     node_budget: usize,
-    #[arg(long = "TURBOLAY_PROXY_ADMIT_WAIT_MS", default_value_t = 5_000)]
+    #[arg(long = "HYDRADB_PROXY_ADMIT_WAIT_MS", default_value_t = 5_000)]
     admit_wait_ms: u64,
-    #[arg(long = "TURBOLAY_PROXY_ROUTE_TTL_SECS", default_value_t = 10)]
+    #[arg(long = "HYDRADB_PROXY_ROUTE_TTL_SECS", default_value_t = 10)]
     route_ttl_secs: i64,
-    #[arg(long = "TURBOLAY_PROXY_MAX_ATTEMPTS", default_value_t = 3)]
+    #[arg(long = "HYDRADB_PROXY_MAX_ATTEMPTS", default_value_t = 3)]
     max_attempts: u32,
     /// Defaults to the available parallelism.
-    #[arg(long = "TURBOLAY_PROXY_THREADS")]
+    #[arg(long = "HYDRADB_PROXY_THREADS")]
     threads: Option<usize>,
-    #[arg(long = "TURBOLAY_PROXY_UPSTREAM_H2", action = ArgAction::Set, value_parser = BoolishValueParser::new(), default_value = "true")]
+    #[arg(long = "HYDRADB_PROXY_UPSTREAM_H2", action = ArgAction::Set, value_parser = BoolishValueParser::new(), default_value = "true")]
     upstream_h2: bool,
-    #[arg(long = "TURBOLAY_PROXY_MAX_H2_STREAMS", default_value_t = 64)]
+    #[arg(long = "HYDRADB_PROXY_MAX_H2_STREAMS", default_value_t = 64)]
     max_h2_streams: usize,
 }
 
@@ -133,7 +133,7 @@ impl Settings {
             })
             .collect();
         Ok(Self::try_parse_from(
-            std::iter::once("turbolay-proxy".to_string()).chain(args).chain(flags),
+            std::iter::once("hydradb-proxy".to_string()).chain(args).chain(flags),
         )?)
     }
 }
@@ -174,7 +174,7 @@ impl Config {
         let http = settings
             .http_node_addresses
             .as_deref()
-            .map(|raw| node_addresses("TURBOLAY_PROXY_HTTP_NODE_ADDRESSES", raw))
+            .map(|raw| node_addresses("HYDRADB_PROXY_HTTP_NODE_ADDRESSES", raw))
             .transpose()?;
         let http_enabled = http.is_some();
         let nodes = static_nodes(&bolt, http.as_ref())?;
@@ -193,18 +193,16 @@ impl Config {
                     .unwrap_or_else(|| vec![advertised_bolt_addr.clone()]),
             ),
             ProxySetKind::File => ProxySet::File {
-                path: settings
-                    .peers_file
-                    .ok_or("TURBOLAY_PROXY_SET=file needs TURBOLAY_PROXY_PEERS_FILE")?,
+                path: settings.peers_file.ok_or("HYDRADB_PROXY_SET=file needs HYDRADB_PROXY_PEERS_FILE")?,
                 interval: Duration::from_millis(settings.peers_poll_ms),
             },
             ProxySetKind::K8s => ProxySet::K8s {
                 namespace: settings
                     .k8s_namespace
-                    .ok_or("TURBOLAY_PROXY_SET=k8s needs TURBOLAY_PROXY_K8S_NAMESPACE")?,
+                    .ok_or("HYDRADB_PROXY_SET=k8s needs HYDRADB_PROXY_K8S_NAMESPACE")?,
                 service: settings
                     .k8s_service
-                    .ok_or("TURBOLAY_PROXY_SET=k8s needs TURBOLAY_PROXY_K8S_SERVICE")?,
+                    .ok_or("HYDRADB_PROXY_SET=k8s needs HYDRADB_PROXY_K8S_SERVICE")?,
                 port: settings.k8s_port,
             },
         };
@@ -213,7 +211,7 @@ impl Config {
             other => Some(
                 other
                     .strip_prefix("service:")
-                    .ok_or_else(|| format!("invalid TURBOLAY_PROXY_ADVERTISE={other}; expected replicas or service:<host:port>"))?
+                    .ok_or_else(|| format!("invalid HYDRADB_PROXY_ADVERTISE={other}; expected replicas or service:<host:port>"))?
                     .to_string(),
             ),
         };

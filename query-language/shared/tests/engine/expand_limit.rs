@@ -494,8 +494,7 @@ async fn incident_size_supersession_memory_probe() {
 }
 
 /// A constant-false Filter folded under another one still ends the read
-/// before the hop: no row can pass it, so no relationship is read (Mira on
-/// #522). Unfolded, the Filter arm has always shortcut it.
+/// before the hop: no row can pass it, so no relationship is read. Unfolded, the Filter arm has always shortcut it.
 #[tokio::test]
 async fn a_folded_false_filter_reads_no_relationships() {
     let storage = graph();
@@ -512,7 +511,7 @@ async fn a_folded_false_filter_reads_no_relationships() {
 /// relationships, but a broad match -- here every one of the hub's 1,000
 /// targets -- must still be hydrated a batch at a time when another predicate
 /// rejects the rows: holding every matched target at once is the memory
-/// growth the batches bound (Mira on #522). The rows are the eager ones.
+/// growth the batches bound. The rows are the eager ones.
 #[tokio::test]
 async fn a_broad_relationship_seek_hydrates_its_targets_in_bounded_batches() {
     let mut storage = graph();
@@ -539,4 +538,21 @@ async fn a_broad_relationship_seek_hydrates_its_targets_in_bounded_batches() {
     );
     let largest = storage.hydration_requests.lock().unwrap().iter().map(Vec::len).max().unwrap_or(0);
     assert!(largest <= 64, "hydrated {largest} seeked targets together instead of one batch");
+}
+
+/// A DISTINCT neighbour page over a backend that cannot list neighbours keeps
+/// one row per target before counting the window:
+/// target 1000's two parallel relationships must not fill `LIMIT 2` alone.
+#[tokio::test]
+async fn a_distinct_neighbour_page_without_listing_counts_each_target_once() {
+    let storage = MemoryStorage {
+        without_neighbor_listing: true,
+        ..graph()
+    };
+    let pattern = "MATCH (src:Entity {id: 1})-[:KNOWS]->(b) WHERE b.n >= 0 RETURN DISTINCT b.id AS target ORDER BY target";
+    let full = run(&storage, pattern).await;
+    let query = format!("{pattern} LIMIT 2");
+    let page = run(&storage, &query).await;
+    assert_eq!(page.len(), 2, "{query}: {page:?}");
+    assert_eq!(page, full[..2], "{query}");
 }
