@@ -14,6 +14,8 @@ S3-compatible storage is the source of truth; query nodes and indexers hold
 only disposable cache in memory and on local SSD, so they scale and restart
 without moving the graph.
 
+HydraDB is source-available under the [Elastic License 2.0 (ELv2)](LICENSE).
+
 Join the community on [Discord](https://discord.gg/HcBKJHXmnu). Contributions
 start with an approved issue; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -289,4 +291,5 @@ invariant they preserve and include a failure-oriented test.
 
 ## License
 
-HydraDB is licensed under the [Elastic License 2.0 (ELv2)](LICENSE).
+HydraDB is source-available. It is licensed under the
+[Elastic License 2.0 (ELv2)](LICENSE).
