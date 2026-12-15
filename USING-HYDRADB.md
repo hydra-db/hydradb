@@ -536,7 +536,7 @@ The examples below use `MATCH (a:ColumnProbe {id: 1})` before the shown
 | Legacy | ``` RETURN a.id AS `a``b`, a.age AS y ``` | Refuses the escaped-backtick alias; Neo4j, experimental and DataFusion return names ``["a`b", "y"]``. Experimental can also report a legacy parse error, rather than a duplicate-name error, when this escaped alias is repeated. |
 | All | `RETURN 9223372036854775808 AS x, 0 AS x` | Refuses the duplicate name; Neo4j reports that the integer is too large first. |
 | Experimental | A `UNION` arm has both duplicate names and a different column count | May report incompatible arm column names before the duplicate-name error. |
-| DataFusion | `RETURN count(1), count(1.0)`, `count(*)`, `WITH`, `UNION`, or the neighbor-read `UNWIND $rows` batch with a list of maps | These forms are currently unsupported in this engine. A refusal here does not prove that duplicate-name validation ran; Neo4j accepts the corresponding distinct-name forms. |
+| DataFusion | `WITH`, `UNION`, or the neighbor-read `UNWIND $rows` batch with a list of maps | These forms are currently unsupported in this engine. A refusal here does not prove that duplicate-name validation ran; Neo4j accepts the corresponding distinct-name forms. |
 | Bolt, all engines | Duplicate-name and other preparation refusals above | Uses `Neo.ClientError.Statement.InvalidSyntax`; Neo4j uses `Neo.ClientError.Statement.SyntaxError`. HTTP uses 400 with `invalid_request`; diagnostic wording differs by engine. |
 
 ## The dialect: what is rejected
@@ -653,7 +653,7 @@ The nearby input, expression, and error differences are follow-ups too:
 | `UNWIND [MAX, 1] AS x RETURN sum(x) = MAX` with the boundary literals substituted | `true` | Experimental returns `false`: its mixed numeric comparison retains exact magnitudes rather than rounding the integer to FLOAT |
 | `UNWIND [MAX, 1] AS x RETURN toInteger(sum(x))` | INTEGER `MAX` | Experimental rejects the out-of-range FLOAT with `22003` rather than clamping it |
 | Literal `UNWIND ... RETURN sum(x)` and `sum(DISTINCT n.value)` | Supported | Legacy refuses these shapes. Experimental supports them, with the accumulation differences above |
-| SUM/AVG with the DataFusion engine | Supported | Refused with `function lowering is not implemented` |
+| SUM/AVG with the DataFusion engine | Supported | Supported |
 | A stored property named `値`, even backtick-quoted | Can be written and aggregated | Legacy and experimental reject its write with `invalid property key component: 値`; DataFusion returns Bolt `Neo.DatabaseError.General.UnknownError`. The fixture cannot reach aggregation until key-name parity is implemented |
 
 Historical or native/imported unsigned integer properties above `MAX` can
@@ -902,7 +902,7 @@ selection applies to the whole request, including parameter admission.
 | `ORDER BY`, `UNION`, comma-separated patterns in one `MATCH`, or labels on an expanded target, such as `MATCH (a:P)-[:LINK]->(b:P)` | Executes these forms | DataFusion's current query slice refuses them before execution. This includes the ordered `MATCH (straße:P) RETURN straße.id AS id ORDER BY id` example; the anchored query without ordering works. |
 | A list of row maps consumed by `UNWIND`, such as `UNWIND $rows AS row MATCH (n {id: row.id}) SET n.v = row.größe` | Writes the supplied field value | Legacy and experimental execute the batch. DataFusion refuses the composite parameter before the write, so a subsequent read retains the previous value. |
 | Unaliased read columns ``RETURN é.id, `é`.id`` | Preserves distinct written names `é.id` and `` `é`.id `` | Legacy preserves both names. Experimental and DataFusion report both as `é.id`; use distinct explicit aliases when consuming these engines' columns. |
-| `MATCH (é:P {id: 1}) RETURN count(é)` | Returns the matching row count | Legacy refuses this binding argument; experimental accepts it, while DataFusion refuses the function. This is separate from `count(*)` and supported property counts. |
+| `MATCH (é:P {id: 1}) RETURN count(é)` | Returns the matching row count | Legacy refuses this binding argument; experimental and DataFusion accept it. This is separate from `count(*)` and supported property counts. |
 | `MATCH (é:P {id: 1}) SET é.v = 2 RETURN count(é)` | Returns the count under the written name `count(é)` | Legacy and experimental preserve the name and count. DataFusion refuses the mutation's count expression, including when it has an explicit alias. |
 
 Refusal diagnostics also remain different. For the invalid syntax above, Bolt
@@ -1024,12 +1024,14 @@ alternative Cypher semantics. Remaining aggregate work:
 
 | Argument or query | Neo4j 5 | Legacy | Experimental | DataFusion |
 |---|---|---|---|---|
-| `count(n)` / typed `count(r)`, including optional and empty matches | Counts non-null bindings, retaining multiplicity | Same | Same | Refuses aggregate lowering |
-| `collect(n)` / typed `collect(r)` | Full entities, excluding nulls | Full stored entities | Full stored entities | Refuses aggregate lowering |
-| Entity `sum` / `avg` | Rejects during preparation, even on empty matches | Same rejection rule | Rejects nonempty input, but empty input incorrectly returns `0` / `null` | Refuses aggregate lowering |
-| Entity `min` / `max` | Returns entity values | Unsupported | Returns entity values | Refuses aggregate lowering |
-| `count(DISTINCT n)`, `collect(DISTINCT n)` | Supported | Unsupported | Count works; collection returns full entities | Refuses DISTINCT function lowering |
-| `count(unknown)` | Rejects an unbound name | Rejects an unbound name | Incorrectly returns `0` | Refuses aggregate lowering |
+| `count(n)` / typed `count(r)`, including optional and empty matches | Counts non-null bindings, retaining multiplicity | Same | Same | Counts non-null bindings, retaining multiplicity; `OPTIONAL MATCH` shapes are refused before aggregation |
+| `collect(n)` / typed `collect(r)` | Full entities, excluding nulls | Full stored entities | Full stored entities | Full entities, excluding nulls |
+| Entity `sum` / `avg` | Rejects during preparation, even on empty matches | Same rejection rule | Rejects nonempty input, but empty input incorrectly returns `0` / `null` | Rejects nonempty input, but empty input incorrectly returns `0` / `null` |
+| Entity `min` / `max` | Returns entity values | Unsupported | Returns entity values | Returns entity values |
+| `count(DISTINCT n)`, `collect(DISTINCT n)` | Supported | Unsupported | Count works; collection returns full entities | Count works; collection returns full entities |
+| `count(misspelled)` | Rejects an unbound name | Rejects an unbound name | Rejects an unbound name | Rejects an unbound name |
+| `count(unknown)` / `count(UNKNOWN)` | Rejects an unbound name | Rejects an unbound name | Incorrectly resolves the GQL null boolean keyword and returns `0` | Incorrectly resolves the GQL null boolean keyword and returns `0` |
+| `MATCH (unknown:Entity) RETURN count(unknown) AS c` | Binds the variable and counts matching rows | Same | Same | Same |
 | Counting a binding dropped by `WITH` | Rejects the name | Rejects the name | Rejects the name | `WITH` lowering is unsupported |
 | A name used as both node and relationship, e.g. `MATCH (n)-[n:RELATES]->() RETURN count(n)` | Rejects conflicting types | Rejects conflicting types | Rejects conflicting types | Rejects the repeated binding |
 
@@ -1038,19 +1040,19 @@ also reproduce on the merged tree.
 
 | Argument or query | Neo4j 5 | Legacy | Experimental | DataFusion |
 |---|---|---|---|---|
-| `count([1,2])`, `collect([1,2])` | Supported | Inline list aggregate arguments are unsupported | Same values as Neo4j | Refuses aggregate lowering |
-| `count(date('2024-01-01'))`, `collect(date('2024-01-01'))` | `3` and three date values | Inline date function is unsupported | HTTP returns those values; Bolt needs explicit aliases | Refuses aggregate lowering |
-| `count(duration('P1D'))`, `collect(duration('P1D'))` | `3` and three one-day durations | Inline duration function is unsupported | HTTP returns those values; Bolt needs explicit aliases | Refuses aggregate lowering |
-| `sum(duration('P1D'))`, `avg(duration('P1D'))` | Three days and one day | Unsupported | Refuses non-numeric input | Refuses aggregate lowering |
-| `sum(true)` / `avg('é😀')` | Rejects before reading, including empty input | Rejects nonempty input; empty input incorrectly returns `0` / `null` | Same empty-input validation gap | Refuses aggregate lowering |
-| Unquoted Unicode binding, `MATCH (é:Entity) RETURN count(é)` | Returns `3` | Returns `3` | Returns `3` | Refuses aggregate lowering |
+| `count([1,2])`, `collect([1,2])` | Supported | Inline list aggregate arguments are unsupported | Same values as Neo4j | Same values as Neo4j |
+| `count(date('2024-01-01'))`, `collect(date('2024-01-01'))` | `3` and three date values | Inline date function is unsupported | HTTP returns those values; Bolt needs explicit aliases | Inline date function is supported |
+| `count(duration('P1D'))`, `collect(duration('P1D'))` | `3` and three one-day durations | Inline duration function is unsupported | HTTP returns those values; Bolt needs explicit aliases | Inline duration function is supported |
+| `sum(duration('P1D'))`, `avg(duration('P1D'))` | Three days and one day | Unsupported | Refuses non-numeric input | Same as Neo4j |
+| `sum(true)` / `avg('é😀')` | Rejects before reading, including empty input | Rejects nonempty input; empty input incorrectly returns `0` / `null` | Same empty-input validation gap | Same empty-input validation gap |
+| Unquoted Unicode binding, `MATCH (é:Entity) RETURN count(é)` | Returns `3` | Returns `3` | Returns `3` | Returns `3` |
 
 DataFusion also refuses these `OPTIONAL MATCH` shapes before aggregation. This
 does not mean the query has zero matches; callers must handle the refusal.
 Quoted Unicode bindings, literal Unicode strings, `\u00e9`, boolean and numeric
-`count` arguments, null exclusion, and scalar property collections agreed on
-legacy and experimental in the rerun. Unquoted Unicode bindings now agree too,
-preserving the original `count(é)` column name over Bolt and HTTP.
+`count` arguments, null exclusion, scalar property collections, and unquoted
+Unicode bindings agreed across the engines in the rerun. Unquoted Unicode
+bindings preserve the original `count(é)` column name over Bolt and HTTP.
 
 In the rerun, experimental unaliased date/duration aggregate columns failed over
 Bolt with an internal error (`result columns changed between cursor pages`); the generated
@@ -1070,7 +1072,8 @@ unsupported. Legacy now rejects the oversized scalar aggregate literal
 `9223372036854775808`; experimental and DataFusion retain the alternate-frontend
 range gaps described under
 [Integer inputs and known numeric compatibility gaps](#integer-inputs-and-known-numeric-compatibility-gaps).
-DataFusion refuses the aggregate forms above. Empty scalar
+DataFusion now lowers these aggregate forms; its remaining aggregate refusals
+are `OPTIONAL MATCH`, `WITH`, and the repeated-binding case above. Empty scalar
 `sum(null), avg(null), collect(null), count(null)` returns `0, null, [], 0`
 on Neo4j, legacy and experimental.
 
