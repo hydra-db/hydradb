@@ -584,6 +584,24 @@ async fn an_integer_sum_must_fit_64_bits() {
 }
 
 #[tokio::test]
+async fn a_float_sum_or_average_must_be_finite() {
+    for query in [
+        "UNWIND [1e308, 1e308] AS x RETURN sum(x) AS v",
+        "UNWIND [-1e308, -1e308] AS x RETURN sum(x) AS v",
+        "UNWIND [1e308, 1e308] AS x RETURN avg(x) AS v",
+        "UNWIND [1e308, 1e308] AS x WITH sum(x) AS s RETURN toString(s) AS v",
+    ] {
+        assert_eq!(status(query).await, GqlStatus::NUMERIC_VALUE_OUT_OF_RANGE, "{query}");
+    }
+    // At the edge of the range, but inside it.
+    assert_eq!(
+        value("UNWIND [1e308, 5e307] AS x RETURN sum(x) AS v").await,
+        format!("{}f", 1e308 + 5e307)
+    );
+    assert_eq!(value("UNWIND [1.5, 2] AS x RETURN avg(x) AS v").await, "1.75f");
+}
+
+#[tokio::test]
 async fn approximate_number_suffixes() {
     // Syntax Rule 19: `F` is the regular and `D` the double approximate type;
     // FLOAT is binary64, so both are FLOAT (GL07 to GL10).
