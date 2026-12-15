@@ -330,7 +330,7 @@ RETURN p.name AS person, w.since AS since, c.name AS company
 
 The default experimental engine accepts `MATCH (n) RETURN count(n)`. With
 `GRAPH_CYPHER_ENGINE=legacy`, a node-only `MATCH` needs an id, a label, or a
-property in its pattern, and `count` needs `*` or a property, so count with
+property in its pattern, so count with `MATCH (p:Person) RETURN count(p)` or
 `MATCH (p:Person) RETURN count(*)`. [cypher-compat.md](cypher-compat.md) lists
 what the legacy engine accepts.
 

@@ -4356,9 +4356,10 @@ fn lower_row_expression(expression: *const AstNode, parameters: &LoweringContext
     if is_instance(expression, AstKind::Null) {
         return Ok(RowExpression::Null);
     }
-    // A bare variable such as the `n` in `count(n)`. Without this check it
+    // A bare variable such as the `n` in `WHERE n = 1`. Without this check it
     // falls through to the literal parser and is refused with the list of
-    // literal forms, which does not say what is wrong.
+    // literal forms, which does not say what is wrong. (`count(n)` on a bound
+    // variable is lowered as an aggregate before it gets here.)
     if is_instance(expression, AstKind::Identifier) {
         let name = identifier_name(expression)?;
         return unsupported(
@@ -5694,9 +5695,9 @@ mod tests {
     }
 
     #[test]
-    fn bare_variable_in_an_aggregate_names_the_variable() {
-        let error = parse_opencypher_row_query("MATCH (n:Person) RETURN count(n)")
-            .expect_err("count of a bare variable is refused")
+    fn bare_variable_in_a_comparison_names_the_variable() {
+        let error = parse_opencypher_row_query("MATCH (n:Person) WHERE n = 1 RETURN n.id")
+            .expect_err("a bare variable in a comparison is refused")
             .to_string();
         assert_eq!(
             error,

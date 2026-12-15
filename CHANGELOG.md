@@ -19,8 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   library (now also LAGraph) and its fix.
 - **Clearer CREATE and count errors.** A `CREATE` or `MERGE` node without an
   integer `id` now says that it needs an integer `id` property and shows an
-  example. `count(n)` on a bare variable names the variable instead of
-  listing literal forms.
+  example. A bare variable in an expression, such as `WHERE n = 1`, names
+  the variable instead of listing literal forms.
 - **License metadata.** `LICENSE` is the plain ELv2 text, and the image label
   `org.opencontainers.image.licenses` is `Elastic-2.0`, not `NOASSERTION`.
 
