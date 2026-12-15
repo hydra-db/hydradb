@@ -11,7 +11,15 @@ PYTHON="${PYTHON:-python3}"
 # first query. Matches justfile:18. An already-exported value wins.
 export RUST_MIN_STACK="${RUST_MIN_STACK:-33554432}"
 
-cargo build --locked --features server-runtime --bin graph-node
+# The experimental engine's openCypher parser is FFI: on macOS bindgen and the
+# linker need Homebrew's include and lib paths, as the justfile exports them.
+# Linux installs these on default search paths already.
+if command -v brew >/dev/null; then
+  export BINDGEN_EXTRA_CLANG_ARGS="${BINDGEN_EXTRA_CLANG_ARGS:--I$(brew --prefix)/include}"
+  export LIBRARY_PATH="${LIBRARY_PATH:-$(brew --prefix)/lib}"
+fi
+
+cargo build --locked --features server-runtime,experimental-cypher-engine --bin graph-node
 
 ROOT="${GRAPH_RUNTIME_SMOKE_ROOT:-/tmp/sgk-runtime-smoke}"
 if [[ "$ROOT" != /tmp/sgk-runtime-smoke ]]; then

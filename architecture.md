@@ -198,12 +198,16 @@ for diagnostics or targeted failure tests.
 
 Explicit transactions spanning multiple `RUN` requests are not exposed. Each
 accepted mutation is executed and committed as one bounded server operation.
-graph-node and the turbolay proxy accept a transaction that holds a single
-statement, the shape a driver's `execute_query` sends, and run that statement
-as an auto-commit unit: COMMIT returns its bookmark, a second statement is
-refused, and ROLLBACK after a write fails because the write already committed.
+The HydraDB proxy accepts a transaction that holds a single statement, the
+shape a driver's `execute_query` sends, and runs that statement as an
+auto-commit unit: COMMIT returns its bookmark, a second statement is refused,
+and ROLLBACK after a write fails because the write already committed.
+graph-node's own Bolt listener serves single-statement transactions the same
+way, so a direct `bolt://` connection accepts them too.
 
 ## Query Execution
+
+The DataFusion route uses Arrow batches and the shared graph provider contracts.
 
 ### Common Pipeline
 

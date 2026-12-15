@@ -2,13 +2,15 @@ FROM ubuntu:24.04 AS chef
 
 ARG RUST_VERSION=1.99.0
 ARG CARGO_CHEF_VERSION=0.1.77
+ARG CARGO_BUILD_JOBS=2
 ENV DEBIAN_FRONTEND=noninteractive \
     CARGO_HOME=/usr/local/cargo \
     RUSTUP_HOME=/usr/local/rustup \
     RUSTUP_TOOLCHAIN=${RUST_VERSION} \
     PATH=/usr/local/cargo/bin:${PATH}
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=bind,source=scripts/apt-install.sh,target=/usr/local/bin/apt-install \
+    apt-install \
       build-essential ca-certificates clang cmake curl libclang-dev \
       libcypher-parser-dev libffi-dev libgraphblas-dev pkg-config && \
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
@@ -72,23 +74,24 @@ RUN cargo build --locked --release \
     strip target/release/graph-indexer \
       target/release/import
 
-# The turbolay proxy. It links none of the native graph libraries,
+# The HydraDB proxy. It links none of the native graph libraries,
 # so its image is small and its build never touches graph-node's dependency
 # graph beyond the shared lockfile. BoringSSL builds from source here, which is
 # what the chef image's cmake and libclang are for. boring-sys applies its
 # patches to the BoringSSL sources through git, so this stage adds git.
 FROM chef AS proxy-builder
 
-RUN apt-get update && apt-get install -y --no-install-recommends git && \
+RUN --mount=type=bind,source=scripts/apt-install.sh,target=/usr/local/bin/apt-install \
+    apt-install git && \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=planner /workspace/recipe.json recipe.json
 RUN cargo chef cook --locked --release --recipe-path recipe.json \
-      -p turbolay-proxy --features k8s,boringssl
+      -p hydradb-proxy --features k8s,boringssl
 
 COPY . .
-RUN cargo build --locked --release -p turbolay-proxy --features k8s,boringssl && \
-    strip target/release/turbolay-proxy
+RUN cargo build --locked --release -p hydradb-proxy --features k8s,boringssl && \
+    strip target/release/hydradb-proxy
 
 FROM ubuntu:24.04 AS proxy
 
@@ -97,19 +100,20 @@ LABEL org.opencontainers.image.revision="${GIT_SHA}"
 ENV DEBIAN_FRONTEND=noninteractive \
     RUST_LOG=info
 
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
+RUN --mount=type=bind,source=scripts/apt-install.sh,target=/usr/local/bin/apt-install \
+    apt-install ca-certificates && \
     rm -rf /var/lib/apt/lists/* && \
     groupadd --gid 10001 graph && \
     useradd --uid 10001 --gid graph --no-create-home --shell /usr/sbin/nologin graph
 
-COPY --from=proxy-builder /workspace/target/release/turbolay-proxy /usr/local/bin/turbolay-proxy
+COPY --from=proxy-builder /workspace/target/release/hydradb-proxy /usr/local/bin/hydradb-proxy
 
 USER 10001:10001
 EXPOSE 7687 8443 9090
-ENTRYPOINT ["/usr/local/bin/turbolay-proxy"]
+ENTRYPOINT ["/usr/local/bin/hydradb-proxy"]
 
 # The usage-report receiver behind telemetry.hydradb.com. HydraDB runs one
-# copy for every install, so it is not part of charts/hydradb. Like the proxy it
+# copy for every install, so it is not part of a node deployment. Like the proxy it
 # links none of the native graph libraries.
 FROM chef AS telemetry-receiver-builder
 
@@ -131,7 +135,8 @@ LABEL org.opencontainers.image.revision="${GIT_SHA}"
 ENV DEBIAN_FRONTEND=noninteractive \
     QUERY_TELEMETRY_ADDR=0.0.0.0:18500
 
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
+RUN --mount=type=bind,source=scripts/apt-install.sh,target=/usr/local/bin/apt-install \
+    apt-install ca-certificates && \
     rm -rf /var/lib/apt/lists/* && \
     groupadd --gid 10001 graph && \
     useradd --uid 10001 --gid graph --no-create-home --shell /usr/sbin/nologin graph
@@ -149,11 +154,15 @@ FROM ubuntu:24.04 AS runtime-base
 # OpenCypher async futures overflow the default 2 MiB thread stack, and the
 # node can abort on a normal query. Same value as the justfile and CI.
 # https://github.com/hydra-db/hydradb/issues/177
+# The image runs the experimental Cypher engine unless GRAPH_CYPHER_ENGINE is
+# set to `legacy` or `datafusion` at `docker run`.
 ENV DEBIAN_FRONTEND=noninteractive \
     RUST_LOG=info \
-    RUST_MIN_STACK=33554432
+    RUST_MIN_STACK=33554432 \
+    GRAPH_CYPHER_ENGINE=experimental
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=bind,source=scripts/apt-install.sh,target=/usr/local/bin/apt-install \
+    apt-install \
       ca-certificates libcypher-parser-dev libgraphblas-dev && \
     rm -rf /var/lib/apt/lists/* && \
     groupadd --gid 10001 graph && \

@@ -1,7 +1,7 @@
 use std::fmt;
 
 use hydradb_placement::NodeAddresses;
-use turbolay_proxy_types::{NodeId, NodeInfo, Roles};
+use hydradb_proxy_types::{NodeId, NodeInfo, Roles};
 
 /// A membership configuration the proxy refuses to start with.
 #[derive(Clone, Debug, Eq, PartialEq)]

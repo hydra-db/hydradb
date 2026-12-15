@@ -109,6 +109,3 @@ pub fn adopt_remote_parent(span: &tracing::Span, traceparent: Option<&str>) {
 /// shared, because sharing them is the dependency this module exists to avoid.
 #[cfg(any(feature = "query-transport", feature = "bolt-server"))]
 const TRACEPARENT_LEN: usize = 55;
-
-// The bridge is only reachable through a transport, so with neither feature on
-// there is nothing here to exercise.

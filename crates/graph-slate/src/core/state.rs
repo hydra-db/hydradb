@@ -1,5 +1,6 @@
-use crate::core::config::collect_storage_metrics;
 use crate::core::memory_diagnostics::{MemoryDiagnosticGuard, MemoryStage, TrackedMemory};
+use crate::core::metrics::collect_storage_metrics;
+pub use crate::core::metrics::{GraphStorageMetricsSnapshot, ObjectStoreRequestsByComponent};
 use crate::{
     graph_now_millis, open_graph_db, open_graph_reader, GraphCacheConfig, GraphDurabilityConfig, GraphError, GraphIndexPolicy,
     GraphMemoryConfig, GraphOpenOptions, GraphOperationalMetrics, GraphStorageMemoryConfig, Result, SharedSlateDbCache,
@@ -7,7 +8,6 @@ use crate::{
 use hydradb_placement::cell_writer;
 use slatedb::bytes::Bytes;
 use slatedb::config::{ReadOptions, ScanOptions};
-use slatedb::db_cache::DbCache;
 use slatedb::object_store::{memory::InMemory, path::Path, ObjectStore};
 use slatedb::{Db, DbReader, DbReaderSnapshot, DbSnapshot, ErrorKind};
 use slatedb_common::metrics::DefaultMetricsRecorder;
@@ -110,16 +110,20 @@ fn account_range_scan() {
 }
 
 pub struct SlateMutationState {
-    pub graph_write_gate: Arc<Semaphore>,
-    /// Permits `graph_write_gate` was created with; a semaphore cannot report it.
-    pub graph_write_permit_capacity: usize,
     pub write_pipeline_gate: Arc<Semaphore>,
+    /// Bounds running write transactions when `GRAPH_SCOPE_WRITE_CONCURRENCY`
+    /// is below the admission limit; see `write_pipeline::scope_write_concurrency`.
+    pub write_execution_gate: Option<Arc<Semaphore>>,
     pub index_policy: GraphIndexPolicy,
     pub await_durable_writes: bool,
     pub write_authority: GraphWriteAuthority,
-    pub local_write_guard: Arc<Mutex<()>>,
     pub operation_metrics: Arc<GraphOperationalMetrics>,
-    pub xlog_floor_ensured: Arc<StdRwLock<std::collections::HashSet<String>>>,
+    /// Which topology marks this process knows exist; see [`crate::topology_marks`].
+    pub topology_marks: Arc<crate::topology_marks::TopologyMarks>,
+    /// Relationship ids this writer process has handed out, per cell.
+    pub relationship_ids: crate::relationship_ids::RelationshipIds,
+    /// Commit sequences for this scope's writer, committed in order.
+    pub sequencer: Arc<crate::sequencer::Sequencer>,
 }
 
 #[derive(Clone)]
@@ -392,6 +396,25 @@ async fn close_reader_after_snapshots(reader: Arc<TrackedMemory<DbReader>>, _dia
     }
 }
 
+/// The task owns the reader through shutdown even if a caller awaiting close is
+/// cancelled. An active snapshot takes over cleanup until its scan has drained.
+fn schedule_reader_close(runtime: &tokio::runtime::Handle, reader: Arc<TrackedMemory<DbReader>>) -> tokio::task::JoinHandle<Result<()>> {
+    runtime.spawn(async move {
+        let diagnostic = MemoryDiagnosticGuard::new(MemoryStage::StorageReaderClose, 0);
+        match reader.close().await {
+            Ok(()) => Ok(()),
+            Err(error) if is_active_reader_snapshot_error(&error) => {
+                tokio::spawn(close_reader_after_snapshots(reader, diagnostic));
+                Ok(())
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to close SlateDB reader");
+                Err(error.into())
+            }
+        }
+    })
+}
+
 /// The floor of the retry ladder, and the value a fence resets it to.
 const FENCE_BACKOFF_FLOOR: Duration = Duration::from_secs(1);
 
@@ -548,6 +571,11 @@ impl ProcessWriterState {
 
 impl Drop for SlateGraphStoreInner {
     fn drop(&mut self) {
+        // Cancellation can bypass the owner's explicit close. SlateDB's manifest
+        // poller otherwise keeps running and renewing its checkpoint.
+        if let Some(reader) = self.reader.get_mut().take() {
+            drop(schedule_reader_close(&self.runtime_handle, reader));
+        }
         if !self.writer_owner_active.swap(false, Ordering::AcqRel) {
             return;
         }
@@ -676,18 +704,18 @@ impl SlateGraphStore {
         )?;
         let slatedb_cache = crate::process_slate_db_cache_with_config(&object_store, options.cache.slatedb_cache_config())?;
         let slatedb_cache = slatedb_cache.scoped(path.as_ref());
-        let graph_write_permit_capacity = options.backpressure_policy.max_concurrent_graph_writes.max(1);
+        let operation_metrics = Arc::new(GraphOperationalMetrics::default());
         Ok(Self {
             mutation: Arc::new(SlateMutationState {
-                graph_write_gate: Arc::new(Semaphore::new(graph_write_permit_capacity)),
-                graph_write_permit_capacity,
-                write_pipeline_gate: Arc::new(Semaphore::new(crate::write_pipeline::MAX_PENDING_DURABLE_WRITES)),
+                write_pipeline_gate: Arc::new(Semaphore::new(crate::write_pipeline::write_pipeline_depth())),
+                write_execution_gate: crate::write_pipeline::write_execution_gate(),
                 index_policy: options.index_policy,
                 await_durable_writes: options.durability.await_durable_writes,
                 write_authority,
-                local_write_guard: Arc::new(Mutex::new(())),
-                operation_metrics: Arc::new(GraphOperationalMetrics::default()),
-                xlog_floor_ensured: Arc::new(StdRwLock::new(std::collections::HashSet::new())),
+                operation_metrics: Arc::clone(&operation_metrics),
+                topology_marks: Default::default(),
+                relationship_ids: Default::default(),
+                sequencer: Arc::new(crate::sequencer::Sequencer::new(operation_metrics)),
             }),
             inner: Arc::new(SlateGraphStoreInner {
                 path,
@@ -1092,7 +1120,7 @@ impl SlateGraphStore {
             &self.inner.cache,
             &self.inner.storage_memory,
             &self.inner.durability,
-            Arc::clone(&self.inner.slatedb_cache) as Arc<dyn DbCache>,
+            Arc::clone(&self.inner.slatedb_cache),
         )
         .await?;
         let writer = TrackedMemory::new(writer, MemoryStage::StorageWriter);
@@ -1140,7 +1168,7 @@ impl SlateGraphStore {
             &self.inner.cache,
             self.inner.reader_mode,
             self.inner.reader_manifest_poll_interval,
-            Arc::clone(&self.inner.slatedb_cache) as Arc<dyn DbCache>,
+            Arc::clone(&self.inner.slatedb_cache),
         )
         .await
         {
@@ -1247,7 +1275,13 @@ impl SlateGraphStore {
         self.inner.retiring.store(true, Ordering::Release);
         let _reader_guard = self.inner.reader_open_gate.lock().await;
 
-        let reader = self.inner.reader.write().await.take();
+        let reader_close = self
+            .inner
+            .reader
+            .write()
+            .await
+            .take()
+            .map(|reader| schedule_reader_close(&self.inner.runtime_handle, reader));
 
         let close_writer = async {
             if self.inner.writer_owner_active.swap(false, Ordering::AcqRel) {
@@ -1269,15 +1303,11 @@ impl SlateGraphStore {
         };
 
         let close_reader = async {
-            if let Some(reader) = reader {
-                let diagnostic = MemoryDiagnosticGuard::new(MemoryStage::StorageReaderClose, 0);
-                match reader.close().await {
-                    Ok(()) => {}
-                    Err(error) if is_active_reader_snapshot_error(&error) => {
-                        tokio::spawn(close_reader_after_snapshots(reader, diagnostic));
-                    }
-                    Err(error) => return Err(error.into()),
-                }
+            if let Some(task) = reader_close {
+                task.await.map_err(|error| GraphError::CorruptValue {
+                    key: format!("reader/{}", self.inner.path),
+                    reason: format!("reader cleanup task stopped: {error}"),
+                })??;
             }
             Ok(())
         };
@@ -1686,136 +1716,6 @@ impl SlateGraphStore {
 
     pub fn remember_snapshot_readable_cell(cell: &str) {
         let _ = SNAPSHOT_READABLE_CELLS.try_with(|state| state.borrow_mut().insert(cell));
-    }
-}
-
-/// SlateDB storage-engine counters and gauges, snapshotted from the recorder
-/// each `Db`/`DbReader` was opened with. These describe the LSM the write and
-/// read paths sit on top of — most importantly `l0_sst_count`, the number of
-/// L0 SSTs a prefix scan has to consult. Legacy SSTs and prefixes outside the
-/// configured incident-prefix extractor cannot use Bloom filters to skip
-/// files. Newly built incident-prefix filters expose their pruning through
-/// `sst_filter_prefix_negatives`. Values are
-/// best-effort: a scope with no open writer or reader reports zeroes.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct GraphStorageMetricsSnapshot {
-    /// Live count of L0 SSTs across the store. Gauge, updated on manifest poll.
-    pub l0_sst_count: u64,
-    /// Live count of compacted sorted runs. Gauge, updated on manifest poll.
-    /// Its change over a window is the net of runs written and runs merged.
-    pub sorted_run_count: u64,
-    /// Live count of SSTs across the store, L0 and sorted runs. Gauge.
-    pub sst_count: u64,
-    /// Largest L0 SST count in any single segment tree. Gauge.
-    pub segment_max_l0_sst_count: u64,
-    /// Immutable memtables flushed to L0 over the store's life. Counter.
-    pub immutable_memtable_flushes: u64,
-    /// SlateDB `get` requests served (point lookups). Counter.
-    pub get_requests: u64,
-    /// SlateDB `scan` requests served (range scans). Counter.
-    pub scan_requests: u64,
-    /// Total in-memory size (memtables + immutable memtables), bytes. Gauge.
-    pub total_mem_size_bytes: u64,
-    /// Point lookups where an SST's bloom said "might be present" (the SST had
-    /// to be opened). Counter.
-    pub sst_filter_point_positives: u64,
-    /// Point lookups where an SST's bloom proved absence — the SST was skipped
-    /// with zero I/O. Counter. The whole benefit of a point-lookup index over a
-    /// prefix scan lives in this counter.
-    pub sst_filter_point_negatives: u64,
-    /// Point-lookup filter positives that found nothing after opening the SST
-    /// (bloom false-positive rate, numerator). Counter.
-    pub sst_filter_point_false_positives: u64,
-    /// Prefix scans where an SST's filter allowed the read. With no prefix
-    /// extractor applicable this counts every SST every scan consults, making
-    /// `sst_filter_prefix_positives / scan_requests` the average number of
-    /// SSTs a single prefix scan opens. Counter.
-    pub sst_filter_prefix_positives: u64,
-    /// Prefix scans where an SST was skipped by a filter. Legacy SSTs and
-    /// unsupported prefixes receive no prefix-filter help. Counter.
-    pub sst_filter_prefix_negatives: u64,
-    /// Prefix-scan filter positives that yielded no matching key — SSTs opened
-    /// purely to prove emptiness (wasted I/O, measured directly). Counter.
-    pub sst_filter_prefix_false_positives: u64,
-    /// Writes throttled because unflushed bytes exceeded `max_unflushed_bytes`.
-    /// Counter.
-    pub backpressure_writes: u64,
-    /// Writes stalled waiting on L0 (too many L0 SSTs, either globally or per
-    /// key range). Counter, both stall types summed.
-    pub l0_write_stalls: u64,
-    /// Bytes written into output SSTs by compaction, all workers summed.
-    /// Counter.
-    pub compaction_bytes: u64,
-    /// Compaction jobs currently executing, all workers summed. Gauge.
-    pub running_compactions: u64,
-    /// Unix timestamp (seconds) of the last completed compaction. Gauge; the
-    /// distance from `now` is the compaction lag.
-    pub last_compaction_timestamp_sec: u64,
-    /// Bytes of collapsed key-value data written into memtables — the
-    /// write-amplification denominator. Counter.
-    pub memtable_write_bytes: u64,
-    /// Bytes flushed to the WAL. Counter (write-amp numerator term).
-    pub wal_flush_bytes: u64,
-    /// WAL object upload attempts, including retries and failures. Counter.
-    /// `write_commits / wal_buffer_flushes` approximates how many committed
-    /// transactions share one upload (group commit size).
-    pub wal_buffer_flushes: u64,
-    /// WAL flush requests (timer, size and explicit triggers). Counter.
-    pub wal_buffer_flush_requests: u64,
-    /// Bytes flushed from immutable memtables into L0 SSTs. Counter
-    /// (write-amp numerator term).
-    pub l0_flush_bytes: u64,
-    /// Block-cache hits on data blocks. Counter.
-    pub block_cache_data_hits: u64,
-    /// Block-cache misses on data blocks. Counter.
-    pub block_cache_data_misses: u64,
-    /// Block-cache hits on filter blocks (a bloom probe that cost no I/O).
-    /// Counter.
-    pub block_cache_filter_hits: u64,
-    /// Block-cache misses on filter blocks. Counter.
-    pub block_cache_filter_misses: u64,
-    /// Object-store GET-family requests (get, get_range, head, …) across every
-    /// component of the store. Counter — the actual I/O bill.
-    pub object_store_get_requests: u64,
-    /// Object-store PUT-family requests. Counter.
-    pub object_store_put_requests: u64,
-    /// [`Self::object_store_get_requests`] by the SlateDB component that made
-    /// them, so foreground reads (`db`, `reader`) can be told from the
-    /// compactor's and the garbage collector's. Counters.
-    pub object_store_get_requests_by_component: ObjectStoreRequestsByComponent,
-    /// [`Self::object_store_put_requests`] by component. Counters.
-    pub object_store_put_requests_by_component: ObjectStoreRequestsByComponent,
-    /// Disk-cache part reads answered from the node's volume. Counter.
-    /// `disk_cache_part_accesses - disk_cache_part_hits` is the parts that went
-    /// to the object store.
-    pub disk_cache_part_hits: u64,
-    /// Disk-cache part reads, hit or miss. Counter.
-    pub disk_cache_part_accesses: u64,
-    /// Bytes the disk cache holds on the node's volume. Gauge.
-    pub disk_cache_bytes: u64,
-    /// Bytes the disk cache has evicted to stay under its budget. Counter.
-    pub disk_cache_evicted_bytes: u64,
-}
-
-/// Object-store requests of one op family by the SlateDB component that made
-/// them: the `component` label of SlateDB's request counter. The writer `Db`
-/// serves reads and writes its WAL and manifests as `db`, a `DbReader` reads
-/// as `reader`, and the compactor and the garbage collector run beside them.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct ObjectStoreRequestsByComponent {
-    pub db: u64,
-    pub reader: u64,
-    pub compactor: u64,
-    pub gc: u64,
-}
-
-impl ObjectStoreRequestsByComponent {
-    /// The `component` label values, in the order [`Self::by_label`] lists them.
-    pub const COMPONENTS: [&'static str; 4] = ["db", "reader", "compactor", "gc"];
-
-    pub fn by_label(&self) -> [(&'static str, u64); 4] {
-        let [db, reader, compactor, gc] = Self::COMPONENTS;
-        [(db, self.db), (reader, self.reader), (compactor, self.compactor), (gc, self.gc)]
     }
 }
 

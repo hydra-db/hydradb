@@ -76,21 +76,25 @@ fn emit(key: &str, value: Option<&str>) {
 /// that does not exist makes cargo re-run the script on *every* build, which
 /// would re-stamp the timestamp and recompile this crate each time.
 fn watch_git_head() {
-    let Some(git_dir) = git(&["rev-parse", "--absolute-git-dir"]) else {
-        return;
-    };
-    let git_dir = std::path::Path::new(&git_dir);
-    for path in [git_dir.join("HEAD"), git_dir.join("packed-refs")] {
-        if path.is_file() {
-            println!("cargo:rerun-if-changed={}", path.display());
-        }
-    }
-    // The symbolic ref itself, so a commit on the current branch is seen even
-    // though `HEAD` keeps pointing at the same ref name.
+    // `HEAD` itself, plus the branch ref it points at so a commit on the
+    // current branch is seen even though `HEAD` keeps naming the same ref, plus
+    // `packed-refs` for a ref that is packed rather than loose.
+    let mut names = vec!["HEAD".to_string(), "packed-refs".to_string()];
     if let Some(reference) = git(&["symbolic-ref", "--quiet", "HEAD"]) {
-        let path = git_dir.join(&reference);
-        if path.is_file() {
-            println!("cargo:rerun-if-changed={}", path.display());
+        names.push(reference);
+    }
+    // Each path is resolved with `--git-path`, never joined onto
+    // `--absolute-git-dir`: in a linked worktree that is
+    // `.git/worktrees/<name>/`, which holds `HEAD` but not branch refs or
+    // `packed-refs` (those live in the common `.git/`). Joining there watched
+    // two paths that never exist, so a commit in a worktree left the old sha
+    // stamped until something else forced a rebuild.
+    for name in &names {
+        let Some(path) = git(&["rev-parse", "--path-format=absolute", "--git-path", name]) else {
+            continue;
+        };
+        if std::path::Path::new(&path).is_file() {
+            println!("cargo:rerun-if-changed={path}");
         }
     }
 }

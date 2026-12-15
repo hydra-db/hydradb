@@ -1,6 +1,8 @@
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
+use hydradb_cypher_numeric::ExactInteger;
+
 use crate::{CypherValue, MapValue, PointValue, RelationshipIdentity, RelationshipRef};
 
 /// Compare two values using Cypher semantics rather than representation-level
@@ -309,33 +311,11 @@ fn relationship_identity_eq(left: &RelationshipRef, right: &RelationshipRef) -> 
 }
 
 fn integer_float_equal(integer: i128, float: f64) -> bool {
-    const I128_LOWER: f64 = -170141183460469231731687303715884105728.0;
-    const I128_UPPER_EXCLUSIVE: f64 = 170141183460469231731687303715884105728.0;
-    float.is_finite() && float.fract() == 0.0 && (I128_LOWER..I128_UPPER_EXCLUSIVE).contains(&float) && float as i128 == integer
+    ExactInteger(integer) == float
 }
 
 fn compare_integer_float(integer: i128, float: f64) -> Ordering {
-    const I128_LOWER: f64 = -170141183460469231731687303715884105728.0;
-    const I128_UPPER_EXCLUSIVE: f64 = 170141183460469231731687303715884105728.0;
-    if float.is_nan() {
-        return if float.is_sign_negative() {
-            Ordering::Greater
-        } else {
-            Ordering::Less
-        };
-    }
-    if float < I128_LOWER {
-        return Ordering::Greater;
-    }
-    if float >= I128_UPPER_EXCLUSIVE {
-        return Ordering::Less;
-    }
-    let truncated = float as i128;
-    match integer.cmp(&truncated) {
-        Ordering::Equal if float.fract() > 0.0 => Ordering::Less,
-        Ordering::Equal if float.fract() < 0.0 => Ordering::Greater,
-        ordering => ordering,
-    }
+    ExactInteger(integer).total_cmp(&float)
 }
 
 fn hash_float_semantic<H: Hasher>(value: f64, state: &mut H) {
@@ -435,21 +415,21 @@ fn decimal_parts(value: &str) -> Option<DecimalParts> {
     Some(DecimalParts { negative, digits, scale })
 }
 
-fn decimal_cmp(left: &str, right: &str) -> Ordering {
+pub(crate) fn decimal_cmp(left: &str, right: &str) -> Ordering {
     match (decimal_parts(left), decimal_parts(right)) {
         (Some(left), Some(right)) => compare_decimal_parts(&left, &right),
         _ => left.cmp(right),
     }
 }
 
-fn decimal_cmp_integer(decimal: &str, integer: i128) -> Ordering {
+pub(crate) fn decimal_cmp_integer(decimal: &str, integer: i128) -> Ordering {
     match decimal_parts(decimal) {
         Some(decimal) => compare_decimal_parts(&decimal, &decimal_parts(&integer.to_string()).expect("integer is decimal")),
         None => decimal.cmp(&integer.to_string()),
     }
 }
 
-fn decimal_cmp_float(decimal: &str, float: f64) -> Ordering {
+pub(crate) fn decimal_cmp_float(decimal: &str, float: f64) -> Ordering {
     if float.is_nan() {
         return if float.is_sign_negative() {
             Ordering::Greater

@@ -17,6 +17,7 @@
 //! [`QueryFailureReason`] bucket the legacy engine reports.
 
 use antlr4_runtime::{RuleNodeView, Token as _};
+use hydradb_cypher_ast::string::decode_unicode_escape;
 use hydradb_cypher_ast::{
     BinaryOperator, CallClause, Clause, CreateClause, CypherDialect, CypherVersion, DeleteClause, Direction, Document, ElementTest,
     Expression, FilterClause, FloatSize, ForPosition, ForeachClause, Identifier, IntegerSize, IntervalField, IntervalQualifier,
@@ -30,20 +31,25 @@ use hydradb_cypher_ast::{
 use crate::generated::cypher25_parser as grammar;
 use crate::Cypher25ValidatedTree;
 
-pub(super) fn lower_cypher25(source: &str, syntax: &Cypher25ValidatedTree) -> Document {
+pub(super) fn lower_cypher25(source: &str, syntax: &Cypher25ValidatedTree, lower_exponentiation: bool) -> Document {
     let root = Cst(syntax.tree().rule_node());
     let mut lowering = Lowering {
         source,
+        lower_exponentiation,
         context: QueryFailureReason::UntypedStatement,
         open_query: false,
         rejection: None,
+        unsupported_construct: None,
     };
     let statement = match lowering.statements(root) {
         Ok(query) => Statement::Query(query),
-        Err(reason) => Statement::Syntax(match lowering.rejection {
-            Some(status) => SyntaxFragment::rejected(source, reason, status),
-            None => SyntaxFragment::unsupported(source, reason),
-        }),
+        Err(reason) => Statement::Syntax(
+            match lowering.rejection {
+                Some(status) => SyntaxFragment::rejected(source, reason, status),
+                None => SyntaxFragment::unsupported(source, reason),
+            }
+            .with_unsupported_construct(lowering.unsupported_construct),
+        ),
     };
     Document::new(CypherDialect::Neo4j(CypherVersion::V25), vec![statement])
 }
@@ -149,18 +155,29 @@ impl<'tree> Cst<'tree> {
 
 struct Lowering<'source> {
     source: &'source str,
+    lower_exponentiation: bool,
     /// The clause being read, so a failure can be reported against it rather
     /// than as an untyped statement. Set on entering each clause.
     context: QueryFailureReason,
     /// Lowering an `EXISTS` subquery, whose clauses need not end in RETURN.
     open_query: bool,
     rejection: Option<hydradb_cypher_ast::GqlStatus>,
+    unsupported_construct: Option<&'static str>,
 }
 
 impl Lowering<'_> {
     /// Stop lowering, attributing the stop to the clause being read.
     fn refuse<T>(&self) -> Lowered<T> {
         Err(self.context)
+    }
+
+    fn refuse_path_function<T>(&mut self, pattern: Cst<'_>) -> Lowered<T> {
+        self.unsupported_construct = Some(if pattern.has(grammar::ALL_SHORTEST_PATHS) {
+            "allShortestPaths"
+        } else {
+            "shortestPath"
+        });
+        self.refuse()
     }
 
     fn statements(&mut self, root: Cst<'_>) -> Lowered<Query> {
@@ -681,6 +698,9 @@ impl Lowering<'_> {
     fn path_factor(&mut self, node: Cst<'_>) -> Lowered<hydradb_cypher_ast::PathFactor> {
         use hydradb_cypher_ast::PathFactor;
         let anonymous = node.required(grammar::RULE_ANONYMOUS_PATTERN)?;
+        if let Some(function) = anonymous.first(grammar::RULE_SHORTEST_PATH_PATTERN) {
+            return self.refuse_path_function(function);
+        }
         let terms = anonymous.rules(grammar::RULE_PATTERN_ELEMENT).collect::<Vec<_>>();
         let factors = terms.into_iter().map(|term| self.term_factor(term)).collect::<Lowered<Vec<_>>>()?;
         match factors.len() {
@@ -2031,10 +2051,12 @@ impl Lowering<'_> {
         })
     }
 
-    /// `expression4: expression3 (POW expression3)*`. Exponentiation has no
-    /// executor yet.
+    /// `expression4: expression3 (POW expression3)*`.
     fn expression4(&mut self, node: Cst<'_>) -> Lowered<Expression> {
-        self.left_fold(node, grammar::RULE_EXPRESSION3, Self::expression3, |_| None)
+        let lower_exponentiation = self.lower_exponentiation;
+        self.left_fold(node, grammar::RULE_EXPRESSION3, Self::expression3, |kind| {
+            (lower_exponentiation && kind == grammar::POW).then_some(BinaryOperator::Power)
+        })
     }
 
     /// `expression3: expression2 | (PLUS | MINUS) expression2`.
@@ -2119,6 +2141,7 @@ impl Lowering<'_> {
                 distinct: false,
                 arguments: vec![Expression::Syntax(SyntaxFragment::new("*"))],
             }),
+            grammar::RULE_SHORTEST_PATH_EXPRESSION => self.refuse_path_function(primary.required(grammar::RULE_SHORTEST_PATH_PATTERN)?),
             grammar::RULE_FUNCTION_INVOCATION => self.function(primary),
             grammar::RULE_EXISTS_EXPRESSION => self.exists(primary),
             // §20.6 GQ18: the subquery must end in RETURN.
@@ -2768,23 +2791,7 @@ fn unquote_string(text: &str) -> String {
             't' => value.push('\t'),
             'b' => value.push('\u{8}'),
             'f' => value.push('\u{c}'),
-            'u' | 'U' => {
-                let width = if escaped == 'u' { 4 } else { 8 };
-                let hex: String = characters.clone().take(width).collect();
-                match (hex.len() == width)
-                    .then(|| u32::from_str_radix(&hex, 16).ok())
-                    .flatten()
-                    .and_then(char::from_u32)
-                {
-                    Some(decoded) => {
-                        value.push(decoded);
-                        for _ in 0..width {
-                            characters.next();
-                        }
-                    }
-                    None => value.push(escaped),
-                }
-            }
+            'u' | 'U' => value.push(decode_unicode_escape(escaped, &mut characters).expect("Unicode escapes validated before lowering")),
             // `\\`, `\'`, `\"` and any other escaped character stand for
             // themselves.
             other => value.push(other),

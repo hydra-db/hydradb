@@ -11,7 +11,6 @@ use boltr::types::{BoltDict, BoltValue};
 use hydradb_bolt_server::{
     run_session, ConnectionGate, ConnectionPermit, Credentials, Interrupted, Outcome, SessionHandler, SessionIo, SessionLimits,
 };
-use hydradb_protocol::codes;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
@@ -30,12 +29,14 @@ use super::service::{
 use crate::query::opencypher::{opencypher_query_fingerprint, opencypher_query_shape_for_log};
 use crate::QueryFailureReason;
 use crate::{
-    GqlStatusReport, GraphError, GraphScope, QueryColumn, QueryCursorToken, QueryRow, QueryTransportAction,
+    GqlStatusReport, GraphError, GraphScope, QueryColumn, QueryCursorToken, QueryMutationCounters, QueryRow, QueryTransportAction,
     QueryTransportConnectionIdentity, QueryTransportTlsServerConfigProvider, Result,
 };
 
 mod routing;
+mod summary;
 mod values;
+use hydradb_protocol::codes;
 use routing::validate_bolt_routing_table;
 pub use routing::{BoltReadRouting, BoltRoutingServer, BoltRoutingTable, BoltRoutingTableProvider, ObjectStoreBoltRoutingTableProvider};
 use values::{bolt_parameter_to_query_value, graph_error_to_bolt, highest_matching_bookmark, query_value_to_bolt};
@@ -483,10 +484,28 @@ impl BoltConnectionContext {
 struct BoltProtocolSession {
     id: String,
     authenticated: Option<ClientQuerySession>,
-    database: Option<String>,
     next_query: u64,
     pending: Option<PendingBoltResult>,
     transaction: Option<BoltTransaction>,
+}
+
+/// An explicit transaction, served as one auto-commit unit, the way the
+/// HydraDB proxy serves one (`crates/proxy/bolt/src/transaction.rs`).
+///
+/// Nothing is held open in storage. BEGIN is answered at once and its extra
+/// (`db`, `mode`, `bookmarks`, `tx_metadata`, `tx_timeout`) is kept for the
+/// transaction's one RUN, which runs exactly as an auto-commit RUN does and
+/// commits when its result is consumed. COMMIT then only hands back that
+/// statement's bookmark. What would need a real transaction is refused
+/// rather than served with other semantics: a second statement, and a
+/// ROLLBACK after a write, which cannot undo what already committed.
+enum BoltTransaction {
+    /// BEGIN was answered; its extra waits for the RUN.
+    Begun(BoltDict),
+    /// The RUN was accepted and its result is still open.
+    Running,
+    /// The statement's result was consumed: it committed.
+    Completed { read: bool, bookmark: Option<String> },
 }
 
 impl BoltProtocolSession {
@@ -494,7 +513,6 @@ impl BoltProtocolSession {
         Self {
             id: format!("bolt-{}", NEXT_BOLT_SESSION_ID.fetch_add(1, Ordering::Relaxed)),
             authenticated: None,
-            database: None,
             next_query: 1,
             pending: None,
             transaction: None,
@@ -541,30 +559,7 @@ struct PendingBoltResult {
     /// The outcome's GQL-status objects, from the first page that carries
     /// them; sent as `statuses` in the final SUCCESS.
     statuses: Vec<GqlStatusReport>,
-}
-
-/// An explicit transaction, served as one auto-commit statement.
-///
-/// No transaction is held open. BEGIN is answered at once and its extra (mode,
-/// db, bookmarks, tx_metadata, tx_timeout) is kept. The transaction's RUN takes
-/// that extra, since inside a transaction BEGIN is what carries it, and runs as
-/// an ordinary auto-commit RUN. The statement commits when its result ends, so
-/// COMMIT only hands back the statement's bookmark.
-///
-/// That serves a client whose transactions hold one statement, such as a
-/// driver's `execute_query`, `execute_read` or `execute_write`. What would need
-/// a real transaction is refused rather than served with other semantics: a
-/// second statement, and a ROLLBACK after a write, which cannot undo what
-/// already committed. This is the rule the turbolay proxy applies in
-/// `crates/proxy/bolt/src/transaction.rs`, so a client sees the same behavior
-/// through the proxy and on a direct connection.
-enum BoltTransaction {
-    /// BEGIN was answered. Its extra waits for the transaction's RUN.
-    Begun(BoltDict),
-    /// The transaction's RUN was accepted. `read` is the statement's own
-    /// access, as the final summary's `type` reports it, not the mode the
-    /// client declared. `bookmark` is set when the result ends.
-    Ran { read: bool, bookmark: Option<ClientBookmark> },
+    mutation_counters: Option<Box<QueryMutationCounters>>,
 }
 
 type PageAwaitResult = Interrupted<Result<Box<ClientQueryPage>>>;
@@ -576,8 +571,7 @@ enum BoltRecordDisposition {
 }
 
 /// graph-node's half of one Bolt connection: authentication against the
-/// query service, RUN, PULL, DISCARD and ROUTE, and single-statement
-/// transactions (see [`BoltTransaction`]).
+/// query service, and RUN, PULL, DISCARD and ROUTE.
 struct BoltConnectionHandler {
     context: Arc<BoltConnectionContext>,
     session: BoltProtocolSession,
@@ -613,11 +607,10 @@ impl SessionHandler for BoltConnectionHandler {
 
     fn logoff(&mut self) {
         self.session.authenticated = None;
-        self.session.database = None;
     }
 
+    /// RESET, LOGOFF and GOODBYE also end any transaction.
     async fn clear_pending_result(&mut self) {
-        // RESET, LOGOFF and GOODBYE end an open transaction too.
         self.session.transaction = None;
         clear_pending_result(&self.context, &mut self.session).await;
     }
@@ -627,40 +620,35 @@ impl SessionHandler for BoltConnectionHandler {
         W: AsyncWrite + Unpin + Send,
     {
         match message {
-            ClientMessage::Run { query, parameters, extra } => match self.session.transaction.take() {
-                None => self.run(query, parameters, extra, io).await,
-                Some(BoltTransaction::Begun(begin)) => {
-                    // BEGIN's keys win: a transaction's database, mode and
-                    // bookmarks are fixed when it begins.
-                    let mut extra = extra;
-                    extra.extend(begin);
-                    // Counted as a write until the statement is prepared, so
-                    // a ROLLBACK can never undo a write it did not see.
-                    self.session.transaction = Some(BoltTransaction::Ran {
-                        read: false,
-                        bookmark: None,
-                    });
-                    self.run(query, parameters, extra, io).await
-                }
-                Some(ran @ BoltTransaction::Ran { .. }) => {
-                    self.session.transaction = Some(ran);
-                    io.failure(&BoltError::Query {
-                        code: codes::REQUEST_INVALID.to_string(),
-                        message: "only single-statement transactions are supported; \
-                                  commit this transaction and run the next statement in a new one"
-                            .to_string(),
-                    })
-                    .await?;
-                    Ok(Outcome::Failed)
-                }
-            },
+            ClientMessage::Run { query, parameters, extra } => {
+                let extra = match self.session.transaction.take() {
+                    None => extra,
+                    Some(BoltTransaction::Begun(begin)) => {
+                        self.session.transaction = Some(BoltTransaction::Running);
+                        with_begin_extra(extra, begin)
+                    }
+                    Some(_) => {
+                        return refuse(
+                            io,
+                            codes::REQUEST_INVALID,
+                            "only single-statement transactions are supported; \
+                             commit this transaction and run the next statement in a new one",
+                        )
+                        .await;
+                    }
+                };
+                self.run(query, parameters, extra, io).await
+            }
             ClientMessage::Pull { extra } => self.consume(&extra, "PULL", BoltRecordDisposition::Send, io).await,
             ClientMessage::Discard { extra } => self.consume(&extra, "DISCARD", BoltRecordDisposition::Discard, io).await,
-            ClientMessage::Route { .. } | ClientMessage::Begin { .. } if self.session.transaction.is_some() => {
-                invalid_in_transaction_state(io).await
+            ClientMessage::Route { .. } if self.session.transaction.is_some() => {
+                refuse(io, codes::REQUEST_INVALID, "ROUTE is not valid inside a transaction").await
             }
             ClientMessage::Route { bookmarks, extra, .. } => self.route(bookmarks, extra, io).await,
             ClientMessage::Begin { extra } => {
+                if self.session.transaction.is_some() {
+                    return refuse(io, codes::REQUEST_INVALID, "a transaction is already open on this connection").await;
+                }
                 self.session.transaction = Some(BoltTransaction::Begun(extra));
                 io.success(BoltDict::new()).await?;
                 Ok(Outcome::Ready)
@@ -671,49 +659,55 @@ impl SessionHandler for BoltConnectionHandler {
                     io.success(BoltDict::new()).await?;
                     Ok(Outcome::Ready)
                 }
-                // The statement committed when its result ended.
-                Some(BoltTransaction::Ran { bookmark, .. }) => {
-                    let metadata = match bookmark {
-                        Some(bookmark) => BoltDict::from([("bookmark".to_string(), BoltValue::String(bookmark.encode()))]),
-                        None => BoltDict::new(),
-                    };
+                Some(BoltTransaction::Completed { bookmark, .. }) => {
+                    let metadata = bookmark
+                        .map(|bookmark| BoltDict::from([("bookmark".to_string(), BoltValue::String(bookmark))]))
+                        .unwrap_or_default();
                     io.success(metadata).await?;
                     Ok(Outcome::Ready)
                 }
-                None => invalid_in_transaction_state(io).await,
+                Some(BoltTransaction::Running) | None => refuse(io, codes::REQUEST_INVALID, "no transaction to commit").await,
             },
             ClientMessage::Rollback => match self.session.transaction.take() {
-                // Nothing ran, or only a read ran: there is nothing to undo.
-                Some(BoltTransaction::Begun(_) | BoltTransaction::Ran { read: true, .. }) => {
+                // Nothing written, so there is nothing to undo.
+                Some(BoltTransaction::Begun(_)) | Some(BoltTransaction::Completed { read: true, .. }) => {
                     io.success(BoltDict::new()).await?;
                     Ok(Outcome::Ready)
                 }
-                Some(BoltTransaction::Ran { read: false, .. }) => {
-                    io.failure(&BoltError::Query {
-                        code: codes::TRANSACTION_ROLLBACK_FAILED.to_string(),
-                        message: "the transaction's write already committed and cannot be rolled back; \
-                                  each transaction runs its statement as an auto-commit unit"
-                            .to_string(),
-                    })
-                    .await?;
-                    Ok(Outcome::Failed)
+                Some(BoltTransaction::Completed { read: false, .. }) => {
+                    refuse(
+                        io,
+                        codes::TRANSACTION_ROLLBACK_FAILED,
+                        "the transaction's write already committed and cannot be rolled back; \
+                         each transaction runs its statement as an auto-commit unit",
+                    )
+                    .await
                 }
-                None => invalid_in_transaction_state(io).await,
+                Some(BoltTransaction::Running) | None => refuse(io, codes::REQUEST_INVALID, "no transaction to roll back").await,
             },
             // The session hands over nothing else.
-            _ => invalid_in_transaction_state(io).await,
+            _ => refuse(io, codes::REQUEST_INVALID, "message is invalid in the current Bolt state").await,
         }
     }
 }
 
-/// A transaction message that the session's transaction state does not allow:
-/// COMMIT or ROLLBACK with no transaction, or BEGIN or ROUTE inside one.
-async fn invalid_in_transaction_state<W>(io: &mut SessionIo<W>) -> std::result::Result<Outcome, BoltError>
+/// A transaction's RUN as the auto-commit RUN it becomes: BEGIN's extra added
+/// to the RUN's own. BEGIN's keys win, since inside a transaction BEGIN is what
+/// carries `db`, `mode`, `bookmarks`, `tx_metadata` and `tx_timeout`.
+fn with_begin_extra(mut run: BoltDict, begin: BoltDict) -> BoltDict {
+    run.extend(begin);
+    run
+}
+
+async fn refuse<W>(io: &mut SessionIo<W>, code: &str, message: &str) -> std::result::Result<Outcome, BoltError>
 where
     W: AsyncWrite + Unpin + Send,
 {
-    io.failure(&BoltError::Protocol("message is invalid in the current Bolt state".to_string()))
-        .await?;
+    io.failure(&BoltError::Query {
+        code: code.to_string(),
+        message: message.to_string(),
+    })
+    .await?;
     Ok(Outcome::Failed)
 }
 
@@ -735,6 +729,7 @@ impl BoltConnectionHandler {
         // with the right error; there is nothing useful to say about it
         // twice.
         let inbound_traceparent = bolt_traceparent(&extra).ok().flatten();
+        let read_only = extra.get("mode").and_then(BoltValue::as_str) == Some("r");
         let query_fingerprint = opencypher_query_fingerprint(&query);
         // Kept for the preparation-failure arm below, which names the
         // statement it could not run; `query` itself moves into the
@@ -747,7 +742,7 @@ impl BoltConnectionHandler {
         // Opened before anything can reject the request, and from the
         // `db` name alone, so that a RUN which never becomes a
         // statement is still attributed to the tenant that sent it.
-        let run_span = bolt_run_span(session, context, &extra);
+        let run_span = bolt_run_span(context, &extra);
         run_span.record("hydradb.query.fingerprint", query_fingerprint.as_str());
         crate::core::trace_context::adopt_remote_parent(&run_span, inbound_traceparent.as_deref());
         let (authenticated, database, request) = match run_span.in_scope(|| prepare_bolt_run(session, context, query, parameters, extra)) {
@@ -770,34 +765,33 @@ impl BoltConnectionHandler {
             Err(error) => {
                 run_span.record("error.class", error.class());
                 run_span.in_scope(|| {
-                    // A query-class failure (unsupported, parse,
-                    // missing parameter) is about the statement, so the
-                    // line names it: the literal-free shape plus the
-                    // same closed reason the failure counter uses.
-                    // Everything else -- timeouts, freshness, storage
-                    // -- is not, and keeps the short line.
-                    match error.failure_reason() {
-                        Some(reason) => tracing::warn!(
+                    // Query errors can contain bound values. Log the literal-free shape
+                    // and the same closed reason the failure counter uses, when available.
+                    let failure_reason = error.failure_reason().map(|reason| reason.as_str());
+                    if failure_reason.is_some() || error.class() == "query" {
+                        tracing::warn!(
                             target: "hydradb",
-                            error = %error,
-                            failure_reason = reason.as_str(),
+                            error_len = error.to_string().len(),
+                            failure_reason = failure_reason,
                             cypher_engine = context.service.cypher_engine().as_str(),
                             query_shape = %query_shape,
                             "Bolt RUN preparation failed"
-                        ),
-                        None => tracing::warn!(
-                            target: "hydradb",
-                            error = %error,
-                            "Bolt RUN preparation failed"
-                        ),
+                        );
+                    } else {
+                        tracing::warn!(target: "hydradb", error = %error, "Bolt RUN preparation failed");
                     }
                 });
                 send_bolt_graph_failure(io, error).await?;
                 return Ok(Outcome::Failed);
             }
         };
-        if let Some(BoltTransaction::Ran { read, .. }) = session.transaction.as_mut() {
-            *read = matches!(prepared.action, QueryTransportAction::Read);
+        if read_only && prepared.action != QueryTransportAction::Read {
+            io.failure(&BoltError::Query {
+                code: "Neo.ClientError.Statement.AccessMode".to_string(),
+                message: "Writing in read access mode not allowed".to_string(),
+            })
+            .await?;
+            return Ok(Outcome::Failed);
         }
         let query_deadline = Instant::now()
             + Duration::from_millis(
@@ -837,6 +831,7 @@ impl BoltConnectionHandler {
             next_cursor: None,
             bookmark: None,
             statuses: Vec::new(),
+            mutation_counters: None,
         });
         Ok(Outcome::Streaming)
     }
@@ -883,12 +878,23 @@ impl BoltConnectionHandler {
             Ok(PageAwaitResult::Complete(Ok(_))) => {
                 let pending = session.pending.as_ref().expect("PULL and DISCARD keep pending state until summary");
                 let has_more = !pending.rows.is_empty() || pending.next_cursor.is_some();
-                io.success(bolt_result_summary_metadata(pending, has_more)).await?;
+                let metadata = match bolt_result_summary_metadata(pending, has_more) {
+                    Ok(metadata) => metadata,
+                    Err(error) => {
+                        io.failure(&error).await?;
+                        clear_pending_result(context, session).await;
+                        return Ok(Outcome::Failed);
+                    }
+                };
+                io.success(metadata).await?;
                 if has_more {
                     return Ok(Outcome::Streaming);
                 }
-                if let Some(BoltTransaction::Ran { bookmark, .. }) = session.transaction.as_mut() {
-                    bookmark.clone_from(&pending.bookmark);
+                if matches!(session.transaction, Some(BoltTransaction::Running)) {
+                    session.transaction = Some(BoltTransaction::Completed {
+                        read: pending.prepared.action == QueryTransportAction::Read,
+                        bookmark: pending.bookmark.as_ref().map(ClientBookmark::encode),
+                    });
                 }
                 clear_pending_result(context, session).await;
                 Ok(Outcome::Ready)
@@ -899,7 +905,8 @@ impl BoltConnectionHandler {
                 Ok(Outcome::Failed)
             }
             Ok(PageAwaitResult::Reset) => {
-                // The session answered RESET while this page was awaited.
+                // The session answered the RESET itself; it ends the
+                // transaction as well as the result.
                 session.transaction = None;
                 clear_pending_result(context, session).await;
                 Ok(Outcome::Ready)
@@ -912,7 +919,7 @@ impl BoltConnectionHandler {
     where
         W: AsyncWrite + Unpin + Send,
     {
-        let route_span = bolt_route_span(&self.session, &self.context, &extra);
+        let route_span = bolt_route_span(&self.context, &extra);
         match prepare_bolt_route(&self.session, &self.context, bookmarks, &extra)
             .instrument(route_span.clone())
             .await
@@ -954,15 +961,11 @@ fn bolt_client_credentials(credentials: Credentials) -> ClientQueryCredentials {
     }
 }
 
-fn selected_bolt_database(
-    session: &BoltProtocolSession,
-    context: &BoltConnectionContext,
-    extra: &BoltDict,
-) -> std::result::Result<String, BoltError> {
+fn selected_bolt_database(context: &BoltConnectionContext, extra: &BoltDict) -> std::result::Result<String, BoltError> {
     match extra.get("db") {
         Some(BoltValue::String(database)) => Ok(database.clone()),
         Some(_) => Err(BoltError::Protocol("db metadata must be a string".to_string())),
-        None => Ok(session.database.clone().unwrap_or_else(|| context.default_database.clone())),
+        None => Ok(context.default_database.clone()),
     }
 }
 
@@ -996,8 +999,8 @@ macro_rules! bolt_ingress_span {
 /// real error arrives a line later with its own message. A malformed `db`
 /// simply leaves the fields absent, which is the honest answer: there is no
 /// tenant to name.
-fn record_bolt_ingress_scope(span: &tracing::Span, session: &BoltProtocolSession, context: &BoltConnectionContext, extra: &BoltDict) {
-    let Ok(database) = selected_bolt_database(session, context, extra) else {
+fn record_bolt_ingress_scope(span: &tracing::Span, context: &BoltConnectionContext, extra: &BoltDict) {
+    let Ok(database) = selected_bolt_database(context, extra) else {
         return;
     };
     let Ok(target) = context.database_resolver.resolve_database(Some(&database)) else {
@@ -1020,9 +1023,9 @@ fn record_bolt_ingress_scope(span: &tracing::Span, session: &BoltProtocolSession
 ///
 /// It is deliberately short: it closes as soon as the statement is prepared,
 /// and `client.query` takes over as the root of the statement's own trace.
-fn bolt_run_span(session: &BoltProtocolSession, context: &BoltConnectionContext, extra: &BoltDict) -> tracing::Span {
+fn bolt_run_span(context: &BoltConnectionContext, extra: &BoltDict) -> tracing::Span {
     let span = bolt_ingress_span!("bolt.run");
-    record_bolt_ingress_scope(&span, session, context, extra);
+    record_bolt_ingress_scope(&span, context, extra);
     span
 }
 
@@ -1032,9 +1035,9 @@ fn bolt_run_span(session: &BoltProtocolSession, context: &BoltConnectionContext,
 /// have no tenancy anywhere. It is also the message a driver sends *first* and
 /// the one that fails when a tenant's grant is wrong, so a forbidden ROUTE with
 /// no tenant on it is a support ticket with nothing to grep for.
-fn bolt_route_span(session: &BoltProtocolSession, context: &BoltConnectionContext, extra: &BoltDict) -> tracing::Span {
+fn bolt_route_span(context: &BoltConnectionContext, extra: &BoltDict) -> tracing::Span {
     let span = bolt_ingress_span!("bolt.route");
-    record_bolt_ingress_scope(&span, session, context, extra);
+    record_bolt_ingress_scope(&span, context, extra);
     span
 }
 
@@ -1047,7 +1050,7 @@ fn prepare_bolt_run(
 ) -> std::result::Result<(ClientQuerySession, String, ClientQueryRequest), BoltError> {
     let authenticated = session.authenticated()?;
     validate_bolt_run_extra(&extra)?;
-    let database = selected_bolt_database(session, context, &extra)?;
+    let database = selected_bolt_database(context, &extra)?;
     let target = context
         .database_resolver
         .resolve_database(Some(&database))
@@ -1116,23 +1119,19 @@ fn bolt_query_request(
 /// key the channel has carried in production, and its handling below is
 /// unchanged by the allowlist that now surrounds it.
 const TX_METADATA_CONSISTENCY: &str = "hydradb.consistency";
-const LEGACY_TX_METADATA_CONSISTENCY: &str = "turbolay.consistency";
 
 /// `tx_metadata` key carrying the caller's own request identifier — the field
 /// that makes a HydraDB log line and an ingestion log line joinable.
 const TX_METADATA_CORRELATION_ID: &str = "hydradb.correlation_id";
-const LEGACY_TX_METADATA_CORRELATION_ID: &str = "turbolay.correlation_id";
 
 /// `tx_metadata` key carrying the caller's operation label, e.g. which step of
 /// a multi-step workflow issued this query.
 const TX_METADATA_CALLER_STEP: &str = "hydradb.caller.step";
-const LEGACY_TX_METADATA_CALLER_STEP: &str = "turbolay.caller.step";
 
 /// Optional caller-owned mutation identity. A caller that retries the same
 /// logical write must preserve this value across attempts. When absent, Bolt
 /// generates a globally unique identity for this RUN request.
 const TX_METADATA_IDEMPOTENCY_KEY: &str = "hydradb.idempotency_key";
-const LEGACY_TX_METADATA_IDEMPOTENCY_KEY: &str = "turbolay.idempotency_key";
 
 /// Every `tx_metadata` key HydraDB reads.
 ///
@@ -1142,13 +1141,9 @@ const LEGACY_TX_METADATA_IDEMPOTENCY_KEY: &str = "turbolay.idempotency_key";
 /// and the idempotency key controls durable write deduplication.
 const TX_METADATA_ALLOWLIST: &[&str] = &[
     TX_METADATA_CONSISTENCY,
-    LEGACY_TX_METADATA_CONSISTENCY,
     TX_METADATA_CORRELATION_ID,
-    LEGACY_TX_METADATA_CORRELATION_ID,
     TX_METADATA_CALLER_STEP,
-    LEGACY_TX_METADATA_CALLER_STEP,
     TX_METADATA_IDEMPOTENCY_KEY,
-    LEGACY_TX_METADATA_IDEMPOTENCY_KEY,
     TX_METADATA_TRACEPARENT,
 ];
 
@@ -1204,10 +1199,8 @@ fn bolt_caller_metadata(extra: &BoltDict) -> std::result::Result<BoltCallerMetad
         );
     }
     Ok(BoltCallerMetadata {
-        correlation_id: allowlisted_caller_value(metadata, TX_METADATA_CORRELATION_ID)
-            .or_else(|| allowlisted_caller_value(metadata, LEGACY_TX_METADATA_CORRELATION_ID)),
-        caller_step: allowlisted_caller_value(metadata, TX_METADATA_CALLER_STEP)
-            .or_else(|| allowlisted_caller_value(metadata, LEGACY_TX_METADATA_CALLER_STEP)),
+        correlation_id: allowlisted_caller_value(metadata, TX_METADATA_CORRELATION_ID),
+        caller_step: allowlisted_caller_value(metadata, TX_METADATA_CALLER_STEP),
     })
 }
 
@@ -1215,7 +1208,7 @@ fn bolt_mutation_idempotency_key(extra: &BoltDict) -> std::result::Result<Option
     let Some(metadata) = bolt_tx_metadata(extra)? else {
         return Ok(None);
     };
-    let Some(value) = aliased_metadata_value(metadata, TX_METADATA_IDEMPOTENCY_KEY, LEGACY_TX_METADATA_IDEMPOTENCY_KEY)? else {
+    let Some(value) = metadata.get(TX_METADATA_IDEMPOTENCY_KEY) else {
         return Ok(None);
     };
     let BoltValue::String(value) = value else {
@@ -1259,24 +1252,10 @@ fn allowlisted_caller_value(metadata: &BoltDict, key: &str) -> Option<String> {
     }
 }
 
-fn aliased_metadata_value<'a>(
-    metadata: &'a BoltDict,
-    canonical_key: &str,
-    legacy_key: &str,
-) -> std::result::Result<Option<&'a BoltValue>, BoltError> {
-    match (metadata.get(canonical_key), metadata.get(legacy_key)) {
-        (Some(canonical), Some(legacy)) if canonical != legacy => Err(BoltError::Protocol(format!(
-            "conflicting Bolt metadata values for {canonical_key} and {legacy_key}"
-        ))),
-        (Some(value), _) | (_, Some(value)) => Ok(Some(value)),
-        (None, None) => Ok(None),
-    }
-}
-
 fn bolt_read_consistency(extra: &BoltDict) -> std::result::Result<Option<ClientReadConsistency>, BoltError> {
     let direct = extra.get("consistency");
     let metadata = match bolt_tx_metadata(extra)? {
-        Some(metadata) => aliased_metadata_value(metadata, TX_METADATA_CONSISTENCY, LEGACY_TX_METADATA_CONSISTENCY)?,
+        Some(metadata) => metadata.get(TX_METADATA_CONSISTENCY),
         None => None,
     };
     let value = match (direct, metadata) {
@@ -1495,6 +1474,9 @@ where
                     pending.statuses = page.page.statuses;
                 }
                 pending.bookmark = page.bookmark;
+                if pending.mutation_counters.is_none() {
+                    pending.mutation_counters = page.page.mutation_counters;
+                }
             }
             PageAwaitResult::Complete(Err(error)) => {
                 page_span.record("error.class", error.class());
@@ -1523,29 +1505,31 @@ fn remaining_bolt_runtime_ms(deadline: Instant) -> std::result::Result<u64, Bolt
     Ok(u64::try_from(remaining.as_millis().max(1)).unwrap_or(u64::MAX))
 }
 
-fn bolt_result_summary_metadata(pending: &PendingBoltResult, has_more: bool) -> BoltDict {
+fn bolt_result_summary_metadata(pending: &PendingBoltResult, has_more: bool) -> std::result::Result<BoltDict, BoltError> {
     let mut metadata = BoltDict::from([("has_more".to_string(), BoltValue::Boolean(has_more))]);
-    if !has_more {
-        if let Some(bookmark) = &pending.bookmark {
-            metadata.insert("bookmark".to_string(), BoltValue::String(bookmark.encode()));
-        }
-        metadata.insert("db".to_string(), BoltValue::String(pending.database.clone()));
-        metadata.insert("t_last".to_string(), BoltValue::Integer(0));
-        // The statement's own access, classified from its text, not the
-        // client's declared mode: graph-node does not refuse a write sent in
-        // read mode. The turbolay proxy allows a ROLLBACK only after "r".
-        let query_type = match pending.prepared.action {
-            QueryTransportAction::Read => "r",
-            QueryTransportAction::Write | QueryTransportAction::Cancel | QueryTransportAction::Admin => "rw",
-        };
-        metadata.insert("type".to_string(), BoltValue::String(query_type.to_string()));
-        // GQL-status objects (ISO/IEC 39075 §4.9), in the shape Bolt 5.6
-        // gives `statuses`. A driver of an older protocol ignores the key.
-        if !pending.statuses.is_empty() {
-            metadata.insert("statuses".to_string(), bolt_statuses(&pending.statuses));
-        }
+    if has_more {
+        return Ok(metadata);
     }
-    metadata
+    if let Some(bookmark) = &pending.bookmark {
+        metadata.insert("bookmark".to_string(), BoltValue::String(bookmark.encode()));
+    }
+    metadata.insert("db".to_string(), BoltValue::String(pending.database.clone()));
+    metadata.insert("t_last".to_string(), BoltValue::Integer(0));
+    let query_type = match pending.prepared.action {
+        QueryTransportAction::Read => "r",
+        QueryTransportAction::Write if pending.columns.is_empty() => "w",
+        QueryTransportAction::Write | QueryTransportAction::Cancel | QueryTransportAction::Admin => "rw",
+    };
+    metadata.insert("type".to_string(), BoltValue::String(query_type.to_string()));
+    if let Some(counters) = pending.mutation_counters.as_deref().filter(|counters| counters.contains_updates()) {
+        metadata.insert("stats".to_string(), summary::mutation_stats(counters)?);
+    }
+    // GQL-status objects (ISO/IEC 39075 §4.9), in the shape Bolt 5.6
+    // gives `statuses`. A driver of an older protocol ignores the key.
+    if !pending.statuses.is_empty() {
+        metadata.insert("statuses".to_string(), bolt_statuses(&pending.statuses));
+    }
+    Ok(metadata)
 }
 
 /// GQL-status objects as Bolt 5.6's `statuses` list.
@@ -1603,7 +1587,7 @@ async fn prepare_bolt_route(
     if extra.contains_key("imp_user") {
         return Err(BoltError::Forbidden("Bolt user impersonation is not supported".to_string()));
     }
-    let database = selected_bolt_database(session, context, extra)?;
+    let database = selected_bolt_database(context, extra)?;
     let target = context
         .database_resolver
         .resolve_database(Some(&database))

@@ -8,8 +8,8 @@ pub type StorageResult<T> = Result<T, StorageError>;
 
 /// A failure a storage backend reported while the engine was reading.
 ///
-/// A backend may attach its own typed error. The engine never inspects it;
-/// it rides along so the backend's caller can take it back with
+/// A backend may attach its own typed error. An attached engine error is
+/// restored; other attachments stay opaque so the backend's caller can recover them with
 /// [`EngineError::into_backend_error`] and answer with the error it would
 /// have raised itself -- a timeout, an exhausted budget, a corrupt record --
 /// rather than a gap in the query language, which is what a bare message
@@ -70,7 +70,7 @@ pub enum EngineError {
     #[error(transparent)]
     Plan(#[from] GraphPlanError),
     #[error(transparent)]
-    Storage(#[from] StorageError),
+    Storage(StorageError),
     #[error("invalid graph storage response: {0}")]
     InvalidStorageResponse(String),
     #[error("unsupported graph physical plan: {1}")]
@@ -79,6 +79,12 @@ pub enum EngineError {
     /// by zero, an operand of the wrong type.
     #[error("{status} {}: {message}", status.standard_description())]
     Data { status: GqlStatus, message: String },
+}
+
+impl From<StorageError> for EngineError {
+    fn from(error: StorageError) -> Self {
+        error.into_backend_error::<Self>().unwrap_or_else(Self::Storage)
+    }
 }
 
 impl EngineError {

@@ -42,6 +42,7 @@ impl From<String> for Identifier {
 pub struct SyntaxFragment {
     text: Box<str>,
     unsupported: Option<QueryFailureReason>,
+    construct: Option<&'static str>,
     rejection: Option<crate::GqlStatus>,
 }
 
@@ -50,6 +51,7 @@ impl SyntaxFragment {
         Self {
             text: text.into(),
             unsupported: None,
+            construct: None,
             rejection: None,
         }
     }
@@ -60,6 +62,7 @@ impl SyntaxFragment {
         Self {
             text: text.into(),
             unsupported: Some(reason),
+            construct: None,
             rejection: None,
         }
     }
@@ -77,8 +80,19 @@ impl SyntaxFragment {
         Self {
             text: text.into(),
             unsupported: Some(reason),
+            construct: None,
             rejection: Some(status),
         }
+    }
+
+    /// A grammar-recognized construct that prevented typed lowering.
+    pub fn with_unsupported_construct(mut self, construct: Option<&'static str>) -> Self {
+        self.construct = construct;
+        self
+    }
+
+    pub fn unsupported_construct(&self) -> Option<&'static str> {
+        self.construct
     }
 
     pub fn rejection_status(&self) -> Option<crate::GqlStatus> {

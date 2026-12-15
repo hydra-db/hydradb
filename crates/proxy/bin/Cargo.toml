@@ -1,9 +1,10 @@
 [package]
-name = "turbolay-proxy"
+license = "Elastic-2.0"
+name = "hydradb-proxy"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
-description = "The turbolay proxy: one Bolt and HTTP endpoint in front of every graph-node"
+description = "The HydraDB proxy: one Bolt and HTTP endpoint in front of every graph-node"
 publish = false
 
 # Wiring only: config, the pingora server, the admin endpoint and TLS. Every
@@ -28,11 +29,11 @@ tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-turbolay-proxy-bolt = { path = "../bolt" }
-turbolay-proxy-core = { path = "../core" }
-turbolay-proxy-http = { path = "../http" }
-turbolay-proxy-k8s = { path = "../k8s", optional = true }
-turbolay-proxy-topology = { path = "../topology" }
+hydradb-proxy-bolt = { path = "../bolt" }
+hydradb-proxy-core = { path = "../core" }
+hydradb-proxy-http = { path = "../http" }
+hydradb-proxy-k8s = { path = "../k8s", optional = true }
+hydradb-proxy-topology = { path = "../topology" }
 
 [dev-dependencies]
 reqwest = { workspace = true }
@@ -43,6 +44,6 @@ tokio = { workspace = true, features = ["test-util", "process"] }
 default = []
 # The EndpointSlice replica source. On in the image; off for local builds,
 # which use the static or file source and so never compile kube.
-k8s = ["dep:turbolay-proxy-k8s"]
+k8s = ["dep:hydradb-proxy-k8s"]
 # Downstream TLS for HTTP through BoringSSL. On in the image.
-boringssl = ["turbolay-proxy-http/boringssl"]
+boringssl = ["hydradb-proxy-http/boringssl"]

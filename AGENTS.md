@@ -29,7 +29,18 @@ into SlateDB — indexer workers publish immutable objects under
 compare-and-swap.
 
 Clients speak **Bolt 5.1-5.4** (Neo4j-driver compatible) or an **HTTPS query
-API**. Query language is OpenCypher, parsed through `libcypher-parser`.
+API**. Bolt is the default path: the README quickstart, `USING-HYDRADB.md`, and
+the checks below lead with a Neo4j driver and show HTTP second, for clients
+without one. Keep new examples in that order.
+
+The legacy OpenCypher route uses `libcypher-parser`; the experimental and
+DataFusion routes use the generated Cypher 25 frontend. The official image sets
+`GRAPH_CYPHER_ENGINE=experimental` in the Dockerfile; a binary built without the
+`experimental-cypher-engine` feature defaults to legacy. Override it with
+`GRAPH_CYPHER_ENGINE=legacy|datafusion`.
+
+The repository ships the source, the `Dockerfile`, and the docs. It has no Helm
+chart or Kubernetes manifests; do not add references to one.
 
 ## Layout
 
@@ -51,7 +62,6 @@ crates/cypher-engine/
                     isolated Cypher preparation and physical-plan interpreter
 scripts/           LAGraph install helper and the runtime smoke test
 query-language/    openCypher and GQL grammar, harness, and the TCK suite
-charts/hydradb/   production Helm chart
 architecture.md    system design and component flows
 ```
 
@@ -230,8 +240,8 @@ extra features mean another minute of compiling. Node log at
 source /tmp/sgk-env.sh && cd "$REPO_ROOT"   # for REPO_ROOT and the brew paths
 
 # Start from an empty store. Step 8 is not idempotent: each CREATE adds another
-# edge, and a second run makes the Bolt check below fail with
-# ResultNotSingleError. The cache directory holds state too, so wipe both.
+# edge, and a second run makes its Bolt check fail with ResultNotSingleError.
+# The cache directory holds state too, so wipe both.
 ROOT=/tmp/sgk-local
 rm -rf -- "$ROOT"
 mkdir -p "$ROOT/store" "$ROOT/cache"
@@ -306,43 +316,7 @@ curl -fsS http://127.0.0.1:19091/readyz && echo READY
 curl -fsS http://127.0.0.1:19091/metrics | grep graph_runtime_ready
 ```
 
-```bash
-TOKEN=local-dev-auth-token-32-characters-long
-
-curl -fsS -X POST http://127.0.0.1:18443/v1/graphs/default/query \
-  -H "Authorization: Bearer $TOKEN" -H 'X-Graph-Namespace: local' \
-  -H 'Content-Type: application/json' \
-  --data '{"cell_id":"cell-0","query":"CREATE (a {id: 1})-[:FOLLOWS]->(b {id: 2})"}'
-
-curl -fsS -X POST http://127.0.0.1:18443/v1/graphs/default/query \
-  -H "Authorization: Bearer $TOKEN" -H 'X-Graph-Namespace: local' \
-  -H 'Content-Type: application/json' \
-  --data '{"cell_id":"cell-0","query":"MATCH (a {id: 1})-[:FOLLOWS]->(b) RETURN b.id AS id"}'
-```
-
-The `CREATE` returns an envelope with no rows — `"columns":[]`, `"rows":[]`,
-`"read_epoch":null`. That is correct for a mutation, not a failure.
-
-The `MATCH` is the real check. What matters is that its `rows` contain exactly
-one row holding `{"type":"vertex_id","value":2}`:
-
-```json
-{"query_id":"http-query-2","columns":["id"],
- "rows":[[{"type":"vertex_id","value":2}]],
- "read_epoch":1,"next_cursor":null,
- "bookmark":"sgk:1:6c6f63616c:64656661756c74:63656c6c2d30:1"}
-```
-
-The `bookmark` is a SlateDB commit sequence with hex-encoded scope components;
-its exact value varies and is not part of the check.
-
-A listening port is not proof; a round-tripped write is. `X-Graph-Namespace`
-must match `GRAPH_NAMESPACE`.
-
-If `rows` holds **two** entries, the store was not empty and the `CREATE` ran a
-second time. Redo step 7 from its `rm -rf`.
-
-Over Bolt, with any Neo4j driver:
+Over Bolt, with the driver from step 5. Any Neo4j driver works the same way:
 
 ```bash
 source /tmp/sgk-env.sh
@@ -352,11 +326,41 @@ TOKEN = "local-dev-auth-token-32-characters-long"
 with GraphDatabase.driver("bolt://127.0.0.1:17687", auth=("neo4j", TOKEN)) as d:
     d.verify_connectivity()
     with d.session(database="default") as s:
+        s.run("CREATE (a {id: 1})-[:FOLLOWS]->(b {id: 2})").consume()
         print(dict(s.run("MATCH (a {id: 1})-[:FOLLOWS]->(b) RETURN b.id AS id").single(strict=True)))
 PY
 ```
 
-Prints `{'id': 2}`.
+Prints `{'id': 2}`. A listening port is not proof; a round-tripped write is.
+
+If it fails with `ResultNotSingleError`, the store was not empty and the
+`CREATE` ran a second time. Redo step 7 from its `rm -rf`.
+
+Without a driver, the same read over HTTP:
+
+```bash
+TOKEN=local-dev-auth-token-32-characters-long
+
+curl -fsS -X POST http://127.0.0.1:18443/v1/graphs/default/query \
+  -H "Authorization: Bearer $TOKEN" -H 'X-Graph-Namespace: local' \
+  -H 'Content-Type: application/json' \
+  --data '{"cell_id":"cell-0","query":"MATCH (a {id: 1})-[:FOLLOWS]->(b) RETURN b.id AS id"}'
+```
+
+Its `rows` must contain exactly one row holding `{"type":"vertex_id","value":2}`:
+
+```json
+{"query_id":"http-query-2","columns":["id"],
+ "rows":[[{"type":"vertex_id","value":2}]],
+ "read_epoch":1,"next_cursor":null,
+ "bookmark":"sgk:1:6c6f63616c:64656661756c74:63656c6c2d30:1"}
+```
+
+The `bookmark` is a SlateDB commit sequence with hex-encoded scope components;
+its exact value varies and is not part of the check. `X-Graph-Namespace` must
+match `GRAPH_NAMESPACE`. A mutation sent over HTTP returns an envelope with no
+rows (`"columns":[]`, `"rows":[]`, `"read_epoch":null`); that is correct, not a
+failure.
 
 All scratch paths above (`/tmp/sgk-*`) are disposable. `/tmp` is cleared on
 reboot; use a persistent directory for data you intend to keep.

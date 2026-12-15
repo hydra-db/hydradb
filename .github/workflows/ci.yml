@@ -1,0 +1,220 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+
+# A draft conversion cancels the PR's old run; the replacement skips its jobs.
+# Keep main-branch runs independent and never cancel them through this policy.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GRAPH_USAGE_REPORT_ENABLED: "false"
+
+jobs:
+  linux:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    name: Linux / ${{ matrix.shard }}
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [core, query, native, runtime, release]
+    # OpenCypher's async query futures exceed the 2 MiB default test-thread
+    # stack. Use enough headroom for different compiler profiles and runners,
+    # and keep the large feature matrix from filling the runner with
+    # incremental artifacts.
+    env:
+      CARGO_INCREMENTAL: 0
+      RUSTC_WRAPPER: sccache
+      RUST_MIN_STACK: 33554432
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_GHA_RW_MODE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'READ_ONLY' || 'READ_WRITE' }}
+    steps:
+      - uses: useblacksmith/checkout@v1
+      # The generated Cypher frontend brings in the ANTLR/RustPython build
+      # graph, which can exhaust the space on a stock Ubuntu runner before
+      # compilation finishes.
+      - name: Reclaim runner disk space
+        uses: ./.github/actions/reclaim-runner-space
+      - uses: dtolnay/rust-toolchain@1.99.0
+        with:
+          components: rustfmt, clippy
+      - uses: mozilla-actions/sccache-action@fd02668681acd5f960e1372061bee5e3e987195c # v0.0.11
+      # sccache owns compiler outputs. Keep only Cargo downloads here so one
+      # large target-directory archive does not duplicate the compiler cache.
+      # Same-repository PRs may warm their merge-ref cache for later pushes;
+      # fork PRs remain read-only in both cache layers.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-test
+          cache-targets: false
+          save-if: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository }}
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang libclang-dev cmake pkg-config libcypher-parser-dev libgraphblas-dev
+      - name: LAGraph
+        uses: ./.github/actions/lagraph
+      - name: Verify native dependencies
+        run: |
+          pkg-config --exists cypher-parser
+          ldconfig -p | grep -q libgraphblas
+      - name: Check formatting
+        if: matrix.shard == 'core'
+        run: cargo fmt --all --check
+      - name: Clippy
+        if: matrix.shard == 'core'
+        run: cargo clippy --locked --all-targets -- -D warnings
+      # Every other cargo line here is bare, so it selects the root package
+      # only. The workspace members need their own explicit -p lines or they
+      # are silently unlinted and untested.
+      - name: Clippy placement crate
+        if: matrix.shard == 'core'
+        run: cargo clippy --locked --all-targets -p hydradb-placement -- -D warnings
+      - name: Clippy buddy WAL crate
+        if: matrix.shard == 'core'
+        run: cargo clippy --locked --all-targets -p hydradb-buddy-wal --all-features -- -D warnings
+      - name: Clippy Cypher AST crate
+        if: matrix.shard == 'core'
+        run: cargo clippy --locked --all-targets -p hydradb-cypher-ast -- -D warnings
+      - name: Clippy ANTLR Cypher parser crate
+        if: matrix.shard == 'query'
+        run: cargo clippy --locked --all-targets -p hydradb-cypher-parser-antlr -- -D warnings
+      - name: Test ANTLR Cypher parser crate
+        if: matrix.shard == 'query'
+        run: cargo test --locked -p hydradb-cypher-parser-antlr
+      - name: Clippy graph plan crate
+        if: matrix.shard == 'query'
+        run: cargo clippy --locked --all-targets -p hydradb-graph-plan -- -D warnings
+      - name: Clippy isolated Cypher engine crate
+        if: matrix.shard == 'query'
+        run: cargo clippy --locked --all-targets -p hydradb-cypher-engine -- -D warnings
+      - name: Verify offline Neo4j oracle and ownership safeguards
+        if: matrix.shard == 'query'
+        run: |
+          python3 query-language/cypher/scripts/neo4j_parity_oracle.py self-test
+          python3 query-language/cypher/scripts/test_neo4j_oracle_server.py
+      - name: Test isolated Cypher engine crate
+        if: matrix.shard == 'query'
+        run: cargo test --locked -p hydradb-cypher-engine
+      - name: Clippy chaos harness
+        if: matrix.shard == 'runtime'
+        run: cargo clippy --locked --all-targets --features chaos-harness -- -D warnings
+      - name: Clippy OpenCypher feature set
+        if: matrix.shard == 'query'
+        run: cargo clippy --locked --all-targets --features opencypher -- -D warnings
+      - name: Clippy full native feature set
+        if: matrix.shard == 'native'
+        run: cargo clippy --locked --all-targets --features opencypher,query-transport,query-transport-tls,query-service-discovery,public-client-protocols -- -D warnings
+      - name: Clippy public client protocols
+        if: matrix.shard == 'native'
+        run: cargo clippy --locked --all-targets --features public-client-protocols -- -D warnings
+      - name: Clippy production runtime
+        if: matrix.shard == 'runtime'
+        run: cargo clippy --locked --all-targets --features server-runtime,indexer-runtime -- -D warnings
+      - name: Clippy query telemetry receiver
+        if: matrix.shard == 'runtime'
+        run: cargo clippy --locked --all-targets -p hydradb-query-telemetry --features receiver -- -D warnings
+      - name: Clippy optional query telemetry hooks
+        if: matrix.shard == 'runtime'
+        run: cargo clippy --locked --all-targets --features server-runtime,indexer-runtime,query-telemetry -- -D warnings
+      - name: Clippy usage report
+        if: matrix.shard == 'runtime'
+        run: cargo clippy --locked --all-targets -p hydradb-usage-report -p hydradb-pg-usage-report -- -D warnings
+      - name: Check standalone Bolt server
+        if: matrix.shard == 'native'
+        run: cargo check --locked --all-targets --features bolt-server
+      - name: Clippy extracted SlateDB storage
+        if: matrix.shard == 'core'
+        run: cargo clippy --locked --all-targets -p hydradb-graph-slate -- -D warnings
+      - name: Check graph storage dependency boundaries
+        if: matrix.shard == 'query'
+        run: python3 scripts/check_graph_provider_boundaries.py
+      - name: Clippy DataFusion graph crates
+        if: matrix.shard == 'query'
+        run: cargo clippy --locked --all-targets -p hydradb-cypher-numeric -p hydradb-graph-types -p hydradb-graph-provider -p hydradb-graph-datafusion -p hydradb-cypher-df -- -D warnings
+      - name: Clippy extracted SlateDB provider
+        if: matrix.shard == 'query'
+        run: cargo clippy --locked --all-targets -p hydradb-graph-slate --all-features -- -D warnings
+      - name: Test release feature combination
+        if: matrix.shard == 'release'
+        env:
+          CARGO_BUILD_JOBS: 2
+          CARGO_PROFILE_DEV_DEBUG: 0
+          CARGO_PROFILE_TEST_DEBUG: 0
+        run: cargo test --locked --workspace --features server-runtime,indexer-runtime,experimental-cypher-engine,datafusion-cypher-engine,otlp,client-api,opencypher --no-fail-fast
+      - name: Install Neo4j Python driver
+        if: matrix.shard == 'native' || matrix.shard == 'runtime'
+        run: python3 -m pip install 'neo4j>=6,<7'
+      - name: Test official Neo4j driver compatibility
+        if: matrix.shard == 'native'
+        run: bash scripts/bolt_neo4j_driver_smoke.sh
+      - name: Test production runtime lifecycle
+        if: matrix.shard == 'runtime'
+        run: bash scripts/runtime_smoke.sh
+      - name: Test DataFusion Cypher over Bolt and RustFS
+        if: matrix.shard == 'runtime'
+        run: |
+          cargo build --locked --features server-runtime,datafusion-cypher-engine --bin graph-node --example datafusion_rustfs_fixture
+          bash scripts/datafusion_rustfs_smoke.sh target/debug/graph-node target/debug/examples/datafusion_rustfs_fixture
+      - name: Check default examples
+        if: matrix.shard == 'core'
+        run: cargo check --locked --examples
+      - name: Check chaos harness example
+        if: matrix.shard == 'runtime'
+        run: cargo check --locked --examples --features chaos-harness
+      - name: Check native feature examples
+        if: matrix.shard == 'query'
+        run: cargo check --locked --examples --features opencypher
+
+  # The HydraDB proxy and the shared crates it links use no native graph
+  # library, so they skip the native installs above and run beside the Linux
+  # shards.
+  proxy:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    name: Proxy
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    env:
+      CARGO_INCREMENTAL: 0
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_GHA_RW_MODE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'READ_ONLY' || 'READ_WRITE' }}
+    steps:
+      - uses: useblacksmith/checkout@v1
+      - uses: dtolnay/rust-toolchain@1.99.0
+        with:
+          components: rustfmt, clippy
+      - uses: mozilla-actions/sccache-action@fd02668681acd5f960e1372061bee5e3e987195c # v0.0.11
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: proxy
+          cache-targets: false
+          save-if: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository }}
+      - name: Install just and cmake
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake clang libclang-dev
+          cargo install just --locked
+      - name: Lint and test the proxy
+        run: just test-proxy
+      - name: Lint and test the proxy image feature set
+        run: just test-proxy-image
+
+  # Preserve the existing aggregate `test` check for branch protection while
+  # the cached Linux workload runs in parallel above.
+  test:
+    name: test
+    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    needs: [linux, proxy]
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    steps:
+      - name: Require every Linux shard and the proxy to pass
+        env:
+          LINUX_RESULT: ${{ needs.linux.result }}
+          PROXY_RESULT: ${{ needs.proxy.result }}
+        run: test "$LINUX_RESULT" = success && test "$PROXY_RESULT" = success

@@ -1,4 +1,5 @@
-//! Skip SSTs that cannot contain the requested incident records or relationship pair.
+//! Skip SSTs that cannot contain the requested incident records, relationship
+//! pair, or relationship identity.
 use std::sync::Arc;
 
 use slatedb::{BloomFilterPolicy, FilterPolicy, PrefixExtractor, PrefixTarget};
@@ -20,6 +21,11 @@ pub fn graph_filter_policies() -> Vec<Arc<dyn FilterPolicy>> {
             BloomFilterPolicy::new(10)
                 .with_whole_key_filtering(false)
                 .with_prefix_extractor(Arc::new(RelationshipPairPrefixExtractor)),
+        ),
+        Arc::new(
+            BloomFilterPolicy::new(10)
+                .with_whole_key_filtering(false)
+                .with_prefix_extractor(Arc::new(RelationshipIdentityPrefixExtractor)),
         ),
     ]
 }
@@ -74,6 +80,38 @@ impl PrefixExtractor for RelationshipPairPrefixExtractor {
         // Require complete type, source AND destination components. A
         // shorter source/type scan cannot safely use this filter.
         for _ in 0..3 {
+            end += input[end..].iter().position(|byte| *byte == b'/')? + 1;
+        }
+        Some(end)
+    }
+}
+
+/// A relationship MERGE resolves its identity by scanning
+/// `rprop_idx/{type}/{property}/{value}/{src}/{dst}/` when the identity has no
+/// merge pointer, which is always true of a new relationship. Without a filter
+/// that scan opens every SST overlapping the prefix and almost always finds
+/// nothing. This policy hashes exactly that prefix, so the scan skips each SST
+/// that cannot hold the identity. Encoded values never contain `/` (they are
+/// digits, hex, or a one-letter tag), and type and property are validated
+/// components, so the five components are exact.
+struct RelationshipIdentityPrefixExtractor;
+
+impl PrefixExtractor for RelationshipIdentityPrefixExtractor {
+    fn name(&self) -> &str {
+        // Persisted in SST metadata. Change the name if extraction changes.
+        "hydradb-relationship-identity-prefix-v1"
+    }
+
+    fn prefix_len(&self, target: &PrefixTarget) -> Option<usize> {
+        let input = match target {
+            PrefixTarget::Point(input) | PrefixTarget::Prefix(input) => input.as_ref(),
+        };
+        let cell_len = crate::locality::locality_cell_prefix_len(input)?;
+        input[cell_len..].strip_prefix(b"rprop_idx/")?;
+        let mut end = cell_len + b"rprop_idx/".len();
+        // Require complete type, property, value, source AND destination. A
+        // shorter scan (every pair holding a value) cannot use this filter.
+        for _ in 0..5 {
             end += input[end..].iter().position(|byte| *byte == b'/')? + 1;
         }
         Some(end)

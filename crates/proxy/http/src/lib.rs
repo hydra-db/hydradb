@@ -1,4 +1,4 @@
-//! The turbolay proxy's HTTP adapter.
+//! The HydraDB proxy's HTTP adapter.
 //!
 //! A pingora [`ProxyHttp`]: the request head names the scope (graph id from
 //! the path, namespace from `x-graph-namespace`) and the access mode
@@ -21,14 +21,15 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use hydradb_protocol::http::{parse_access, HttpAccess, HttpErrorBody, HttpErrorEnvelope, GRAPH_ACCESS_HEADER, GRAPH_OWNER_HEADER};
-use hydradb_scope::http::{http_graph_scope, HttpScopeError, GRAPH_NAMESPACE_HEADER};
+use hydradb_proxy_core::{Permit, Placement, RendezvousPlacement, RetryClass, RouteOutcome, Router};
+use hydradb_proxy_types::{Access, NodeId, Operation, Outcome, Protocol, RetryDecision, RouteKey, RouteSnapshot};
+use hydradb_scope::http::{http_graph_scope, GRAPH_NAMESPACE_HEADER};
+use hydradb_scope::NamespacePath;
 use moka::sync::Cache;
 use pingora_core::upstreams::peer::HttpPeer;
 use pingora_error::{Error, ErrorType, Result};
 use pingora_http::{Method, ResponseHeader};
 use pingora_proxy::{ProxyHttp, Session};
-use turbolay_proxy_core::{Permit, Placement, RendezvousPlacement, RetryClass, RouteOutcome, Router};
-use turbolay_proxy_types::{Access, NodeId, Operation, Outcome, Protocol, RetryDecision, RouteKey, RouteSnapshot};
 
 /// HTTP adapter settings.
 #[derive(Clone, Debug)]
@@ -295,22 +296,29 @@ impl<P: Placement> ProxyHttp for HttpProxy<P> {
         };
         let graph_id = graph_id.into_owned();
         let header = session.req_header();
-        let namespace = header.headers.get(GRAPH_NAMESPACE_HEADER).and_then(|value| value.to_str().ok());
-        let key = http_graph_scope(namespace, &graph_id, self.config.allow_default_namespace)
-            .and_then(|scope| Ok(RouteKey::new(&scope, &self.config.cell_id)?));
+        let namespace = header
+            .headers
+            .get(GRAPH_NAMESPACE_HEADER)
+            .map(|value| NamespacePath::parse(value.as_bytes()))
+            .transpose();
+        let namespace = match namespace {
+            Ok(namespace) => namespace.or_else(|| self.config.allow_default_namespace.then(NamespacePath::default)),
+            Err(error) => return self.reject(session, 400, "invalid_request", error.to_string()).await,
+        };
+        let Some(namespace) = namespace else {
+            return self
+                .reject(
+                    session,
+                    400,
+                    "missing_namespace",
+                    format!("{GRAPH_NAMESPACE_HEADER} header is required"),
+                )
+                .await;
+        };
+        let key = http_graph_scope(namespace, &graph_id).and_then(|scope| RouteKey::new(&scope, &self.config.cell_id));
         let key = match key {
             Ok(key) => key,
-            Err(HttpScopeError::MissingNamespace) => {
-                return self
-                    .reject(
-                        session,
-                        400,
-                        "missing_namespace",
-                        format!("{GRAPH_NAMESPACE_HEADER} header is required"),
-                    )
-                    .await
-            }
-            Err(HttpScopeError::Invalid(error)) => return self.reject(session, 400, "invalid_request", error.to_string()).await,
+            Err(error) => return self.reject(session, 400, "invalid_request", error.to_string()).await,
         };
         let header = session.req_header();
         // A cancel goes to the scope's owner, where the cursor lives. If
@@ -496,7 +504,7 @@ impl<P: Placement> ProxyHttp for HttpProxy<P> {
 
 #[cfg(test)]
 mod tests {
-    use turbolay_proxy_types::{NodeInfo, Roles};
+    use hydradb_proxy_types::{NodeInfo, Roles};
 
     use super::*;
 

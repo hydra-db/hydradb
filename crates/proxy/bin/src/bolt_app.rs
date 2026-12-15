@@ -5,11 +5,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use hydradb_proxy_bolt::BoltProxy;
 use pingora_core::apps::ServerApp;
 use pingora_core::protocols::Stream;
 use pingora_core::server::ShutdownWatch;
 use tokio_rustls::TlsAcceptor;
-use turbolay_proxy_bolt::BoltProxy;
 
 pub struct BoltApp {
     pub proxy: Arc<BoltProxy>,

@@ -11,6 +11,27 @@ use common::compat::{columns, refusal, run, table};
 use hydradb_cypher_engine::{QueryValue, ScalarValue};
 
 #[tokio::test]
+async fn movies_head_preserves_the_first_value_and_null_semantics() {
+    let result = run("RETURN HEAD([1, 2]), head([null, 2]), head([]), head(null), head([[1], [2]])").await;
+    assert_eq!(table(&result), rows![["1", "null", "null", "null", "[1]"]]);
+    for query in ["RETURN head(1)", "RETURN head('abc')", "RETURN head()", "RETURN head([1], [2])"] {
+        assert!(!refusal(query).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn movies_case_insensitive_search_predicates() {
+    let result = run("MATCH (i:Item) WHERE toLower(i.name) CONTAINS toLower('APP') RETURN i.name ORDER BY i.name").await;
+    assert_eq!(table(&result), rows![["\"apple\""], ["\"apple\""]]);
+    let result = run("MATCH (i:Item) WHERE toUpper(i.name) STARTS WITH 'APP' RETURN i.name ORDER BY i.name").await;
+    assert_eq!(table(&result), rows![["\"apple\""], ["\"apple\""]]);
+    assert_eq!(
+        table(&run("RETURN coalesce(null, 7, 1 / 0), toLower(null), toUpper(null)").await),
+        rows![["7", "null", "null"]]
+    );
+}
+
+#[tokio::test]
 async fn coalesce_returns_the_first_argument_that_is_not_null() {
     let result = run("MATCH (i:Item) RETURN coalesce(i.name, 'unnamed') AS name ORDER BY name ASC").await;
     assert_eq!(columns(&result), ["name"]);
@@ -149,4 +170,91 @@ async fn grouped_coalesce_sorts_count_and_property_branches_numerically() {
 async fn nested_grouped_coalesce_keeps_a_count_as_a_scalar_integer() {
     let result = run("MATCH (i:Item) RETURN coalesce(null, coalesce(count(*), 0)) AS value").await;
     assert_eq!(result.rows[0].values, vec![QueryValue::Scalar(ScalarValue::Integer(6))]);
+}
+
+// the element functions `labels`, `type`, `keys`, `properties`,
+// `id` and `elementId`, as Neo4j answers them.
+
+#[tokio::test]
+async fn labels_and_type_name_the_element() {
+    let result = run("MATCH (h:Hub)-[r:HAS]->(i:Item {name: 'banana'}) RETURN labels(h) AS h, labels(i) AS i, type(r) AS t").await;
+    assert_eq!(table(&result), rows![["[\"Hub\"]", "[\"Item\"]", "\"HAS\""]]);
+}
+
+#[tokio::test]
+async fn keys_and_properties_of_a_node_include_its_id_and_skip_missing_properties() {
+    // Item 1003 has no name: it is not a key, and not a null-valued one.
+    let result = run("MATCH (i:Item {score: 5}) RETURN keys(i) AS k, properties(i) AS p").await;
+    assert_eq!(
+        table(&result),
+        rows![["[\"id\", \"kind\", \"score\"]", "{id: 1003, kind: \"veg\", score: 5}"]]
+    );
+    let result = run("MATCH (i:Item {score: 5}) RETURN properties(i).id AS id, properties(i).name AS name").await;
+    assert_eq!(table(&result), rows![["1003", "null"]]);
+}
+
+#[tokio::test]
+async fn keys_and_properties_of_a_relationship_are_its_stored_properties() {
+    let result = run("MATCH (:Hub)-[r:HAS]->(:Item {name: 'banana'}) RETURN keys(r) AS k, properties(r) AS p").await;
+    assert_eq!(table(&result), rows![["[\"weight\"]", "{weight: 1}"]]);
+    // A relationship with no properties has no keys; its id is not one.
+    let result = run("MATCH (:Node {name: 'loop'})-[r:R]->() RETURN keys(r) AS k, properties(r) AS p").await;
+    assert_eq!(table(&result), rows![["[]", "{}"]]);
+}
+
+#[tokio::test]
+async fn keys_and_properties_of_a_map_keep_null_fields() {
+    let result = run("RETURN keys({b: 1, a: null}) AS k, properties({b: 1, a: null}) AS p").await;
+    assert_eq!(table(&result), rows![["[\"a\", \"b\"]", "{a: null, b: 1}"]]);
+}
+
+#[tokio::test]
+async fn element_functions_of_null_are_null() {
+    let result = run("MATCH (h:Hub) OPTIONAL MATCH (h)-[r:MISSING]->(m) \
+         RETURN labels(m) AS l, type(r) AS t, keys(m) AS k, properties(r) AS p, id(m) AS i, elementId(r) AS e")
+    .await;
+    assert_eq!(table(&result), rows![["null", "null", "null", "null", "null", "null"]]);
+}
+
+#[tokio::test]
+async fn element_functions_refuse_the_wrong_kind_of_value() {
+    assert!(refusal("MATCH (:Hub)-[r:HAS]->() RETURN labels(r) AS x")
+        .await
+        .contains("labels takes a node"));
+    assert!(refusal("MATCH (h:Hub) RETURN type(h) AS x")
+        .await
+        .contains("type takes a relationship"));
+    assert!(refusal("RETURN keys(1) AS x")
+        .await
+        .contains("keys takes a node, a relationship or a map"));
+    assert!(refusal("RETURN properties('x') AS x")
+        .await
+        .contains("properties takes a node, a relationship or a map"));
+}
+
+#[tokio::test]
+async fn id_and_element_id_match_the_same_element_again() {
+    let result = run("MATCH (i:Item {name: 'banana'}) RETURN id(i) AS i, elementId(i) AS e").await;
+    assert_eq!(table(&result), rows![["1001", "\"node:1001\""]]);
+    let result = run("MATCH (:Hub)-[r:HAS]->(:Item {name: 'banana'}) RETURN id(r) AS i, elementId(r) AS e").await;
+    assert_eq!(table(&result), rows![["2", "\"edge:2\""]]);
+    // Each answer finds the element it came from.
+    let result = run("MATCH (i) WHERE elementId(i) = 'node:1001' RETURN i.name AS name").await;
+    assert_eq!(table(&result), rows![["\"banana\""]]);
+    let result = run("MATCH (i) WHERE id(i) = 1001 RETURN i.name AS name").await;
+    assert_eq!(table(&result), rows![["\"banana\""]]);
+    let result = run("MATCH ()-[r]->(i) WHERE elementId(r) = 'edge:2' RETURN i.name AS name, type(r) AS t").await;
+    assert_eq!(table(&result), rows![["\"banana\"", "\"HAS\""]]);
+    let result = run("MATCH ()-[r]->(i) WHERE id(r) = 2 RETURN i.name AS name").await;
+    assert_eq!(table(&result), rows![["\"banana\""]]);
+}
+
+#[tokio::test]
+async fn element_functions_read_carried_and_collected_elements() {
+    let result = run("MATCH (h:Hub)-[r:HAS]->(i:Item) WITH collect(r) AS rs, collect(i) AS items \
+         UNWIND items AS i RETURN labels(i) AS l, keys(rs[0]) AS k ORDER BY i.name LIMIT 1")
+    .await;
+    assert_eq!(table(&result), rows![["[\"Item\"]", "[\"weight\"]"]]);
+    let result = run("MATCH (i:Item) RETURN i.kind AS kind, collect(DISTINCT labels(i)) AS l ORDER BY kind").await;
+    assert_eq!(table(&result), rows![["\"fruit\"", "[[\"Item\"]]"], ["\"veg\"", "[[\"Item\"]]"]]);
 }

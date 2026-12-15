@@ -91,10 +91,10 @@ async fn main() -> ProfileResult<()> {
     }
 
     println!(
-        "mode,object_store,wal_flush_interval_ms,await_durable,index_policy,batch_size,batches,trusted_chunk_size,total_edges,total_ms,edges_per_s,p50_us_per_edge,p95_us_per_edge,p99_us_per_edge,mean_us_per_edge,bulk_profiled_batches,bulk_preflight_us_per_edge,bulk_batch_build_us_per_edge,bulk_counter_read_us_per_edge,bulk_commit_us_per_edge,bulk_commit_pct,epoch"
+        "mode,object_store,wal_flush_interval_ms,await_durable,index_policy,batch_size,batches,trusted_chunk_size,total_edges,total_ms,edges_per_s,p50_us_per_edge,p95_us_per_edge,p99_us_per_edge,mean_us_per_edge,bulk_profiled_batches,bulk_preflight_us_per_edge,bulk_batch_build_us_per_edge,bulk_commit_us_per_edge,bulk_commit_pct,epoch"
     );
     println!(
-        "{mode},{object_label},{wal_flush_interval_ms},{await_durable_writes},{index_policy:?},{batch_size},{batches},{trusted_chunk_size},{},{:.3},{:.2},{:.3},{:.3},{:.3},{:.3},{},{:.3},{:.3},{:.3},{:.3},{:.1},{epoch}",
+        "{mode},{object_label},{wal_flush_interval_ms},{await_durable_writes},{index_policy:?},{batch_size},{batches},{trusted_chunk_size},{},{:.3},{:.2},{:.3},{:.3},{:.3},{:.3},{},{:.3},{:.3},{:.3},{:.1},{epoch}",
         stats.total_edges,
         millis_f64(stats.total_elapsed),
         stats.edges_per_s(),
@@ -105,7 +105,6 @@ async fn main() -> ProfileResult<()> {
         breakdown.profiled_batches,
         breakdown.preflight_us_per_edge,
         breakdown.batch_build_us_per_edge,
-        breakdown.counter_read_us_per_edge,
         breakdown.commit_us_per_edge,
         breakdown.commit_pct,
     );
@@ -399,7 +398,6 @@ struct WriteProfileBreakdown {
     profiled_batches: u64,
     preflight_us_per_edge: f64,
     batch_build_us_per_edge: f64,
-    counter_read_us_per_edge: f64,
     commit_us_per_edge: f64,
     commit_pct: f64,
 }
@@ -408,12 +406,8 @@ impl WriteProfileBreakdown {
     fn from_metrics(before: &GraphOperationalMetricsSnapshot, after: &GraphOperationalMetricsSnapshot, total_edges: u64) -> Self {
         let preflight_us = after.bulk_import_preflight_us.saturating_sub(before.bulk_import_preflight_us);
         let batch_build_us = after.bulk_import_batch_build_us.saturating_sub(before.bulk_import_batch_build_us);
-        let counter_read_us = after.bulk_import_counter_read_us.saturating_sub(before.bulk_import_counter_read_us);
         let commit_us = after.bulk_import_commit_us.saturating_sub(before.bulk_import_commit_us);
-        let total_profiled_us = preflight_us
-            .saturating_add(batch_build_us)
-            .saturating_add(counter_read_us)
-            .saturating_add(commit_us);
+        let total_profiled_us = preflight_us.saturating_add(batch_build_us).saturating_add(commit_us);
         let edges = total_edges.max(1) as f64;
         Self {
             profiled_batches: after
@@ -421,7 +415,6 @@ impl WriteProfileBreakdown {
                 .saturating_sub(before.bulk_import_batches_profiled),
             preflight_us_per_edge: preflight_us as f64 / edges,
             batch_build_us_per_edge: batch_build_us as f64 / edges,
-            counter_read_us_per_edge: counter_read_us as f64 / edges,
             commit_us_per_edge: commit_us as f64 / edges,
             commit_pct: if total_profiled_us == 0 {
                 0.0

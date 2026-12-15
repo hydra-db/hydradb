@@ -10,12 +10,16 @@
 pub const NOT_A_LEADER: &str = "Neo.ClientError.Cluster.NotALeader";
 /// This node cannot serve right now; ask another router.
 pub const DATABASE_UNAVAILABLE: &str = "Neo.TransientError.General.DatabaseUnavailable";
+/// No database resolves from the requested name; another router cannot help.
+pub const DATABASE_NOT_FOUND: &str = "Neo.ClientError.Database.DatabaseNotFound";
 /// Credentials missing or wrong.
 pub const UNAUTHORIZED: &str = "Neo.ClientError.Security.Unauthorized";
 /// A message that is invalid in the current state, or malformed.
 pub const REQUEST_INVALID: &str = "Neo.ClientError.Request.Invalid";
-/// ROLLBACK of a transaction whose write already committed: graph-node and the
-/// proxy run a transaction's one statement as an auto-commit unit.
+/// A transaction could not be started.
+pub const TRANSACTION_START_FAILED: &str = "Neo.ClientError.Transaction.TransactionStartFailed";
+/// ROLLBACK of a transaction whose write already committed: the proxy runs a
+/// transaction's one statement as an auto-commit unit.
 pub const TRANSACTION_ROLLBACK_FAILED: &str = "Neo.DatabaseError.Transaction.TransactionRollbackFailed";
 /// A syntax or argument problem with the statement.
 pub const STATEMENT_INVALID_SYNTAX: &str = "Neo.ClientError.Statement.InvalidSyntax";

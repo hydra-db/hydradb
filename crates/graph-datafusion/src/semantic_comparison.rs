@@ -4,14 +4,14 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::{Arc, OnceLock};
 
-use datafusion::arrow::array::{Array, BooleanBuilder};
+use datafusion::arrow::array::{ArrayRef, BooleanBuilder};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use hydradb_graph_plan::GraphBinaryOperator;
-use hydradb_graph_types::{
-    canonical_value_data_type, semantic_cmp, semantic_eq_three_valued, semantic_list_membership, value_from_array, CypherValue, NodeId,
-};
+use hydradb_graph_types::{semantic_cmp, semantic_eq_three_valued, semantic_list_membership, CypherValue};
+
+use crate::value_decoding::decode_array_value;
 
 /// Build a comparison expression that uses canonical graph semantics.
 ///
@@ -152,17 +152,13 @@ impl ScalarUDFImpl for SemanticComparison {
 
 pub(crate) enum ComparisonOperand {
     Scalar(Option<CypherValue>),
-    Array(Arc<dyn Array>),
+    Array(ArrayRef),
 }
 
 impl ComparisonOperand {
     pub(crate) fn try_new(value: ColumnarValue) -> Result<Self> {
         match value {
-            ColumnarValue::Scalar(value) if value.data_type() == canonical_value_data_type() => {
-                let array = value.to_array_of_size(1)?;
-                Ok(Self::Scalar(array_value_to_graph(array.as_ref(), 0)?))
-            }
-            ColumnarValue::Scalar(value) => Ok(Self::Scalar(value_to_graph(value)?)),
+            ColumnarValue::Scalar(value) => Ok(Self::Scalar(non_null(decode_array_value(&value.to_array_of_size(1)?, 0)?))),
             ColumnarValue::Array(array) => Ok(Self::Array(array)),
         }
     }
@@ -173,94 +169,17 @@ impl ComparisonOperand {
 
     pub(crate) fn value_at(&self, row: usize) -> Result<Option<Cow<'_, CypherValue>>> {
         match self {
-            Self::Scalar(Some(value)) => Ok(Some(Cow::Borrowed(value))),
-            Self::Scalar(None) => Ok(None),
-            Self::Array(array) if array.is_null(row) => Ok(None),
-            Self::Array(array) if array.data_type() == &canonical_value_data_type() => {
-                Ok(array_value_to_graph(array.as_ref(), row)?.map(Cow::Owned))
-            }
-            Self::Array(array) => Ok(value_to_graph(ScalarValue::try_from_array(array.as_ref(), row)?)?.map(Cow::Owned)),
+            Self::Scalar(value) => Ok(value.as_ref().map(Cow::Borrowed)),
+            Self::Array(array) => Ok(non_null(decode_array_value(array, row)?).map(Cow::Owned)),
         }
     }
 }
 
-fn array_value_to_graph(array: &dyn Array, row: usize) -> Result<Option<CypherValue>> {
-    let value = value_from_array(array, row)
-        .map_err(|error| DataFusionError::Execution(format!("cannot decode canonical graph value: {error}")))?;
-    Ok(match value {
+fn non_null(value: CypherValue) -> Option<CypherValue> {
+    match value {
         CypherValue::Null | CypherValue::Missing => None,
         value => Some(value),
-    })
-}
-
-fn value_to_graph(value: ScalarValue) -> Result<Option<CypherValue>> {
-    let value = match value {
-        ScalarValue::Null
-        | ScalarValue::Boolean(None)
-        | ScalarValue::Float16(None)
-        | ScalarValue::Float32(None)
-        | ScalarValue::Float64(None)
-        | ScalarValue::Decimal32(None, _, _)
-        | ScalarValue::Decimal64(None, _, _)
-        | ScalarValue::Decimal128(None, _, _)
-        | ScalarValue::Decimal256(None, _, _)
-        | ScalarValue::Int8(None)
-        | ScalarValue::Int16(None)
-        | ScalarValue::Int32(None)
-        | ScalarValue::Int64(None)
-        | ScalarValue::UInt8(None)
-        | ScalarValue::UInt16(None)
-        | ScalarValue::UInt32(None)
-        | ScalarValue::UInt64(None)
-        | ScalarValue::Utf8(None)
-        | ScalarValue::Utf8View(None)
-        | ScalarValue::LargeUtf8(None)
-        | ScalarValue::Binary(None)
-        | ScalarValue::BinaryView(None)
-        | ScalarValue::LargeBinary(None) => return Ok(None),
-        ScalarValue::Boolean(Some(value)) => CypherValue::Boolean(value),
-        ScalarValue::Float16(Some(value)) => CypherValue::Float(f64::from(f32::from(value))),
-        ScalarValue::Float32(Some(value)) => CypherValue::Float(f64::from(value)),
-        ScalarValue::Float64(Some(value)) => CypherValue::Float(value),
-        ScalarValue::Decimal32(Some(value), _, scale) => CypherValue::Decimal(scaled_decimal(value, scale)),
-        ScalarValue::Decimal64(Some(value), _, scale) => CypherValue::Decimal(scaled_decimal(value, scale)),
-        ScalarValue::Decimal128(Some(value), _, scale) => CypherValue::Decimal(scaled_decimal(value, scale)),
-        ScalarValue::Decimal256(Some(value), _, scale) => CypherValue::Decimal(scaled_decimal(value, scale)),
-        ScalarValue::Int8(Some(value)) => CypherValue::Integer(value.into()),
-        ScalarValue::Int16(Some(value)) => CypherValue::Integer(value.into()),
-        ScalarValue::Int32(Some(value)) => CypherValue::Integer(value.into()),
-        ScalarValue::Int64(Some(value)) => CypherValue::Integer(value.into()),
-        ScalarValue::UInt8(Some(value)) => CypherValue::Integer(value.into()),
-        ScalarValue::UInt16(Some(value)) => CypherValue::Integer(value.into()),
-        ScalarValue::UInt32(Some(value)) => CypherValue::Integer(value.into()),
-        ScalarValue::UInt64(Some(value)) => CypherValue::Node(NodeId(value)),
-        ScalarValue::Utf8(Some(value)) | ScalarValue::Utf8View(Some(value)) | ScalarValue::LargeUtf8(Some(value)) => {
-            CypherValue::String(value)
-        }
-        ScalarValue::Binary(Some(value)) | ScalarValue::BinaryView(Some(value)) | ScalarValue::LargeBinary(Some(value)) => {
-            CypherValue::Bytes(value)
-        }
-        other => {
-            return Err(DataFusionError::NotImplemented(format!(
-                "semantic comparison does not support native scalar type {}",
-                other.data_type()
-            )));
-        }
-    };
-    Ok(Some(value))
-}
-
-fn scaled_decimal(value: impl ToString, scale: i8) -> String {
-    let value = value.to_string();
-    let (sign, digits) = value.strip_prefix('-').map_or(("", value.as_str()), |digits| ("-", digits));
-    if scale <= 0 {
-        return format!("{sign}{digits}{}", "0".repeat(scale.unsigned_abs().into()));
     }
-
-    let scale = usize::from(scale.unsigned_abs());
-    let padded = format!("{digits:0>width$}", width = scale + 1);
-    let decimal_point = padded.len() - scale;
-    format!("{sign}{}.{}", &padded[..decimal_point], &padded[decimal_point..])
 }
 
 fn compare_optional_values(

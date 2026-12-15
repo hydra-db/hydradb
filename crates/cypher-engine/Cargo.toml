@@ -1,4 +1,5 @@
 [package]
+license = "Elastic-2.0"
 name = "hydradb-cypher-engine"
 version = "0.1.0"
 edition = "2021"
@@ -12,6 +13,7 @@ chrono = { workspace = true }
 futures = { workspace = true }
 hydradb-cypher-ast = { path = "../cypher-ast" }
 hydradb-cypher-date = { path = "../cypher-date" }
+hydradb-cypher-numeric = { path = "../cypher-numeric" }
 indexmap = { workspace = true }
 hydradb-cypher-parser-antlr = { path = "../cypher-parser-antlr" }
 thiserror = { workspace = true }
@@ -19,6 +21,7 @@ tokio = { workspace = true }
 unicode-normalization = { workspace = true }
 
 [dev-dependencies]
+proptest = { workspace = true }
 tokio = { workspace = true }
 
 [[test]]

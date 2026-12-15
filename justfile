@@ -47,6 +47,8 @@ clippy-query-telemetry:
 clippy-usage-report:
     cargo clippy --locked -p hydradb-usage-report -p hydradb-pg-usage-report --all-targets -- -D warnings
 
+test-pg-graph *args:
+    cargo test --locked -p hydradb-pg-graph-core -p hydradb-pg-graph-csr -p hydradb-pg-graph-query -p hydradb-pg-usage-report {{args}}
 
 check-pg-graph:
     cargo clippy --locked -p hydradb-pg-graph-core -p hydradb-pg-graph-csr -p hydradb-pg-graph-query -p hydradb-pg-usage-report --all-targets -- -D warnings
@@ -231,10 +233,6 @@ test *args:
 test-opencypher:
     cargo test --locked --features opencypher --lib -p hydradb -p hydradb-graph-slate
 
-# `--all-targets`, not `--lib`, and it is load-bearing: `--lib` builds the client
-# stack as a plain dependency, so `src/client/service/tests.rs` never sees
-# `cfg(test)` and its tests silently do not exist. Mirrors `ci.yml`'s "Test full
-# native feature set" line exactly.
 # Run all targets with every native feature enabled.
 test-native:
     cargo test --locked --all-targets --features opencypher,query-transport,query-transport-tls,query-service-discovery,public-client-protocols
@@ -269,16 +267,24 @@ test-placement:
     cargo clippy --locked --all-targets -p hydradb-placement --no-default-features -- -D warnings
     cargo test --locked -p hydradb-placement --no-default-features
 
-proxy_crates := "-p hydradb-scope -p hydradb-protocol -p hydradb-bolt-server -p turbolay-proxy-types -p turbolay-proxy-topology -p turbolay-proxy-core -p turbolay-proxy-bolt -p turbolay-proxy-http -p turbolay-proxy"
+proxy_crates := "-p hydradb-scope -p hydradb-protocol -p hydradb-bolt-server -p hydradb-proxy-types -p hydradb-proxy-topology -p hydradb-proxy-core -p hydradb-proxy-bolt -p hydradb-proxy-http -p hydradb-proxy"
 
-# The turbolay proxy and the shared crates it links. No native libraries and
+# The HydraDB proxy and the shared crates it links. No native libraries and
 # no docker, so it runs without the native toolchain. `hydradb-protocol` is
 # linted without default features too, the way the kernel builds it.
-# Lint and test the turbolay proxy.
+# Lint and test the HydraDB proxy.
 test-proxy:
     cargo clippy --locked --all-targets {{proxy_crates}} -- -D warnings
     cargo clippy --locked --all-targets -p hydradb-protocol --no-default-features -- -D warnings
     cargo test --locked {{proxy_crates}}
+
+# kube and BoringSSL are only in the image build; this is the one place they
+# are compiled outside it.
+# Lint and test the proxy's k8s replica source and the image feature set.
+test-proxy-image:
+    cargo clippy --locked --all-targets -p hydradb-proxy-k8s -- -D warnings
+    cargo test --locked -p hydradb-proxy-k8s
+    cargo clippy --locked -p hydradb-proxy --features k8s,boringssl -- -D warnings
 
 
 
@@ -308,7 +314,7 @@ tck-local:
 
 # Execute every expanded official TCK case through one production adapter.
 tck-run engine corpus report:
-    test {{quote(engine)}} = legacy -o {{quote(engine)}} = experimental
+    test {{quote(engine)}} = legacy -o {{quote(engine)}} = experimental -o {{quote(engine)}} = datafusion
     python3 query-language/shared/scripts/run_cypher_tck.py {{quote(engine)}} {{quote(corpus)}} {{quote(report)}}
 
 # Require identical shard inventories, four verdict levels, and exact policy.
@@ -320,12 +326,16 @@ check-cypher-parser *args:
     cargo check --locked -p hydradb-cypher-parser-antlr {{args}}
 
 # Prepare and execute selected graph plans in the isolated Cypher engine.
-test-cypher-engine *args:
+test-cypher-numeric:
+    cargo clippy --locked --all-targets -p hydradb-cypher-numeric -- -D warnings
+    cargo test --locked -p hydradb-cypher-numeric
+
+test-cypher-engine *args: test-cypher-numeric
     cargo clippy --locked --all-targets -p hydradb-cypher-engine -- -D warnings
     cargo test --locked -p hydradb-cypher-engine {{args}}
 
 # Opt-in parser/planner/GraphShard route, including Bolt/HTTP preparation and
-# graph-node runtime switch tests. The default runtime remains legacy.
+# graph-node runtime switch tests.
 test-experimental-cypher:
     cargo clippy --locked --all-targets --features server-runtime,experimental-cypher-engine -- -D warnings
     cargo test --locked --all-targets --features server-runtime,experimental-cypher-engine
@@ -463,3 +473,5 @@ build-falkor-dump-import:
 import-falkor-dump snapshot *args:
     cargo run --locked --release -p falkor-dump-import --bin import -- --snapshot-root "{{snapshot}}" {{args}}
 
+check-graph-provider-boundaries:
+    python3 scripts/check_graph_provider_boundaries.py

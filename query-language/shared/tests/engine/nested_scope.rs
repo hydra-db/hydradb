@@ -1,6 +1,6 @@
 //! A projection below a result plan, and a UNION below a binding operator.
 //!
-//! These are the two operators `WITH` needs and the
+//!  Workstream 8. These are the two operators `WITH` needs and the
 //! executor refused: it required `Project` exactly at the root and rejected
 //! `Union` anywhere below one.
 //!

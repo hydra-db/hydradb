@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use http::Response;
+use hydradb_proxy_bolt::BoltProxy;
+use hydradb_proxy_core::Lifecycle;
 use nix::sys::resource::{getrusage, UsageWho};
 use nix::sys::time::TimeVal;
 use pingora_core::apps::http_app::ServeHttp;
@@ -12,8 +14,6 @@ use pingora_core::protocols::http::ServerSession;
 use prometheus::core::{Collector, Desc};
 use prometheus::proto::MetricFamily;
 use prometheus::{CounterVec, Opts, TEXT_FORMAT};
-use turbolay_proxy_bolt::BoltProxy;
-use turbolay_proxy_core::Lifecycle;
 
 pub struct AdminApp {
     pub proxy: Arc<BoltProxy>,
@@ -43,7 +43,7 @@ pub struct ProcessCpu {
 
 impl Default for ProcessCpu {
     fn default() -> Self {
-        let opts = Opts::new("turbolay_proxy_process_cpu_seconds_total", "Process CPU time, by mode.");
+        let opts = Opts::new("hydradb_proxy_process_cpu_seconds_total", "Process CPU time, by mode.");
         Self {
             template: CounterVec::new(opts.clone(), &["mode"]).expect("valid metric"),
             opts,

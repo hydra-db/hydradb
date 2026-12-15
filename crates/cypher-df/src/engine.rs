@@ -75,6 +75,28 @@ impl CypherDfEngine {
         capability_fingerprint: [u8; 32],
         mutation_policy: MutationPolicy,
     ) -> DfResult<Arc<PreparedTemplate>> {
+        self.prepare_with_id_properties(
+            query,
+            parameters,
+            schema_revision,
+            semantic_codec_version,
+            capability_fingerprint,
+            mutation_policy,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_with_id_properties(
+        &self,
+        query: &str,
+        parameters: &BTreeMap<String, CypherValue>,
+        schema_revision: u64,
+        semantic_codec_version: u32,
+        capability_fingerprint: [u8; 32],
+        mutation_policy: MutationPolicy,
+        id_properties: bool,
+    ) -> DfResult<Arc<PreparedTemplate>> {
         let key = TemplateKey::for_parameters(
             "neo4j-cypher-25",
             query,
@@ -83,7 +105,8 @@ impl CypherDfEngine {
             semantic_codec_version,
             capability_fingerprint,
             mutation_policy,
-        );
+        )
+        .with_id_properties(id_properties);
         let mut cache = self
             .templates
             .lock()
@@ -91,7 +114,7 @@ impl CypherDfEngine {
         if let Some(template) = cache.get(&key) {
             return Ok(template);
         }
-        let template = Arc::new(PreparedTemplate::compile(
+        let template = Arc::new(PreparedTemplate::compile_with_id_properties(
             query,
             parameters
                 .iter()
@@ -100,6 +123,7 @@ impl CypherDfEngine {
             semantic_codec_version,
             capability_fingerprint,
             mutation_policy,
+            id_properties,
         )?);
         cache.insert(key, Arc::clone(&template));
         Ok(template)
@@ -140,8 +164,10 @@ impl CypherDfEngine {
                 parameters: &parameters,
                 batch_size: self.batch_size,
                 mutation_policy,
+                id_properties: template.key().id_properties,
             },
-        )?;
+        )
+        .map_err(|error| error.with_rewrite(template.document()))?;
         let optimized = self.state.optimize(&logical)?;
         let physical = self
             .state
@@ -177,6 +203,10 @@ impl CypherDfEngine {
 }
 
 fn production_session_state(batch_size: usize) -> SessionState {
+    // One partition keeps rows in the order graph operators produce them.
+    // `collect` returns values in input order, so its result depends on this:
+    // with more partitions DataFusion would merge partial lists in partition
+    // order, which Cypher does not define.
     let mut config = SessionConfig::new()
         .with_batch_size(batch_size)
         .with_target_partitions(1)
@@ -276,10 +306,15 @@ fn collect_ir_parameters(ir: &GraphIr, output: &mut std::collections::BTreeSet<S
             collect_ir_parameters(input, output);
             collect_projection_parameters(items, output);
         }
-        GraphIrKind::Expand { input, .. }
-        | GraphIrKind::VariableExpand { input, .. }
-        | GraphIrKind::GraphHydrate { input, .. }
-        | GraphIrKind::Sort { input, .. } => collect_ir_parameters(input, output),
+        GraphIrKind::Expand { input, .. } | GraphIrKind::VariableExpand { input, .. } | GraphIrKind::GraphHydrate { input, .. } => {
+            collect_ir_parameters(input, output)
+        }
+        GraphIrKind::Sort { input, keys } => {
+            collect_ir_parameters(input, output);
+            for key in keys {
+                collect_expression_parameters(&key.expression, output);
+            }
+        }
         GraphIrKind::Exists { input, subquery, .. } => {
             collect_ir_parameters(input, output);
             collect_ir_parameters(subquery, output);

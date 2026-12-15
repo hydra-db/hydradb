@@ -52,7 +52,7 @@ CORPUS = (
         "columns": ["id"],
         "expected": [["gamma"], ["beta"]],
     },
-    # ordered windows whose predicate the string index cannot prove.
+    # : ordered windows whose predicate the string index cannot prove.
     # The index supplies order and a seek hint; the residual decides each row.
     {
         "name": "residual_window",
@@ -96,7 +96,7 @@ CORPUS = (
         "columns": ["name"],
         "expected": [["e106"], ["e104"]],
     },
-    # ordered windows on numeric keys. Integers and floats tie by
+    # : ordered windows on numeric keys. Integers and floats tie by
     # value (2, 2.0; 0, 0.0) and break ties by id; negatives and a float
     # keyset cursor exercise every numeric index stream.
     {
@@ -124,7 +124,7 @@ CORPUS = (
         "columns": ["name"],
         "expected": [["e103"], ["e107"], ["e106"]],
     },
-    # two-column keyset pages. The second key is another property,
+    # : two-column keyset pages. The second key is another property,
     # ranked inside each leading-value run; a missing value sorts as null.
     {
         "name": "keyset_window_property_tie",
@@ -144,7 +144,7 @@ CORPUS = (
         "columns": ["name"],
         "expected": [["e107"], ["e106"], ["e104"], ["e105"], ["e101"], ["e102"]],
     },
-    # a sort the index cannot provide, under SKIP + LIMIT. The window
+    # : a sort the index cannot provide, under SKIP + LIMIT. The window
     # edge falls inside the run of 'keep' rows, and the null kind sorts first
     # descending, so the bounded top-K must agree with a full sort on both.
     {
@@ -154,7 +154,7 @@ CORPUS = (
         "columns": ["name"],
         "expected": [["e100"], ["e102"], ["e104"]],
     },
-    # hash dedup. The DISTINCT window counts distinct rows (it used
+    # : hash dedup. The DISTINCT window counts distinct rows (it used
     # to cut the binding rows first and return one), and UNION deduplicates
     # its first arm as well as the rows later arms add.
     {
@@ -171,7 +171,7 @@ CORPUS = (
         "columns": ["kind"],
         "expected": [["keep"], ["drop"], [None], ["Bea"], ["Bo"], ["Gia"]],
     },
-    # a correlated join back through the same vertices. The second
+    # : a correlated join back through the same vertices. The second
     # MATCH re-reaches every b and c the first one hydrated, which the
     # per-request hydration identity map now serves without a second read.
     {
@@ -182,7 +182,7 @@ CORPUS = (
         "columns": ["a", "b", "c"],
         "expected": [["alpha", "Bea", "alpha"], ["beta", "Bo", "beta"], ["gamma", "Gia", "gamma"]],
     },
-    # ordered windows over a relationship property. NEXT weights are
+    # : ordered windows over a relationship property. NEXT weights are
     # 3, 1.5, 7 and 3, so descending windows tie at 3 and a keyset cursor
     # lands inside that tie.
     {

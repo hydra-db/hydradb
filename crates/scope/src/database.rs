@@ -131,6 +131,25 @@ fn unknown_database(database: &str) -> ScopeError {
     }
 }
 
+/// A client spelling that is invalid cannot select a database. Configuration
+/// and offline tools validate names with `DatabaseName::parse` instead.
+pub fn requested_database_name(database: &str) -> ScopeResult<DatabaseName> {
+    DatabaseName::parse(database).map_err(|_| unknown_database(database))
+}
+
+/// The text of an unknown-database refusal. With the server's default
+/// database it names that too: a client that copied Neo4j's `neo4j` learns
+/// the name to use instead. Graph-node and the Bolt proxy both write it, so a
+/// client sees one message either way.
+pub fn unknown_database_message(database: &str, default_database: Option<&str>) -> String {
+    match default_database {
+        Some(default_database) => {
+            format!("unknown graph database {database} (this server's default database is \"{default_database}\")")
+        }
+        None => format!("unknown graph database {database}"),
+    }
+}
+
 /// Decode a scope segment written by [`scoped_database_name`], for display.
 /// `None` for anything else, never a panic or an error.
 ///

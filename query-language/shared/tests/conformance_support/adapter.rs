@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use hydradb::{
     prepare_opencypher_query_with_parameters, validate_experimental_cypher_preparation, validate_opencypher_syntax, CypherEngineMode,
-    GraphError, GraphInspection, GraphShard, PreparedOpenCypherQuery, QueryColumn, QueryContext, QueryFloat, QueryOutput, QueryPath,
-    QueryPathNode, QueryPathRelationship, QueryResultSet, QueryRow, QueryValue, VertexPropertyValue,
+    GraphCluster, GraphError, GraphInspection, GraphShard, PreparedOpenCypherQuery, QueryColumn, QueryContext, QueryFloat, QueryOutput,
+    QueryPath, QueryPathNode, QueryPathRelationship, QueryResultSet, QueryRow, QueryValue, VertexPropertyValue,
 };
 use hydradb_cypher_ast::{
     BinaryOperator, Clause, Expression, Literal, PathPattern, PatternElement, ProjectionItems, Statement, UnaryOperator,
@@ -14,8 +14,8 @@ use hydradb_cypher_tck_harness::{
     values::{Direction, Node, Path, Relationship, Value},
 };
 use serde::Deserialize;
-use slatedb::object_store::memory::InMemory;
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use slatedb::object_store::{aws::AmazonS3Builder, memory::InMemory, ObjectStore};
+use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf, sync::Arc};
 use tempfile::TempDir;
 use tokio::time::{timeout, Duration};
 
@@ -28,12 +28,21 @@ pub struct HydraAdapter {
     corpus_root: PathBuf,
 }
 
+/// The graph is opened through a single-cell `GraphCluster` because the
+/// DataFusion route executes only on cluster-owned shards. Legacy and
+/// experimental queries still go straight to the shard.
 pub struct HydraSession {
-    shard: GraphShard,
+    cluster: GraphCluster,
     _directory: TempDir,
     scalar_parameters: BTreeMap<String, VertexPropertyValue>,
     list_parameters: BTreeMap<String, Vec<VertexPropertyValue>>,
     request_sequence: u64,
+}
+
+impl HydraSession {
+    fn shard(&self) -> &GraphShard {
+        self.cluster.shard(CELL_ID).expect("the session cluster owns the TCK cell")
+    }
 }
 
 impl HydraAdapter {
@@ -45,6 +54,17 @@ impl HydraAdapter {
     }
 
     fn execution_path(&self, query: &str, session: &HydraSession) -> &'static str {
+        // Classification parses without binding parameters or opening storage,
+        // so each executed statement is labelled from its own text at the cost
+        // of one parse, using the same rule the route applies before planning.
+        #[cfg(feature = "datafusion-cypher-engine")]
+        if self.mode == CypherEngineMode::DataFusion {
+            return match hydradb_cypher_df::classify_query(query) {
+                Ok(hydradb_cypher_df::QueryEffect::ReadOnly) => "DataFusion Cypher read",
+                Ok(hydradb_cypher_df::QueryEffect::Writes) => "DataFusion Cypher mutation",
+                Ok(hydradb_cypher_df::QueryEffect::Unknown) | Err(_) => "DataFusion Cypher unclassified statement",
+            };
+        }
         if self.mode == CypherEngineMode::Experimental {
             if matches!(
                 prepare_opencypher_query_with_parameters(query, &session.scalar_parameters, &session.list_parameters),
@@ -57,20 +77,30 @@ impl HydraAdapter {
         "legacy libcypher parser and shard executor"
     }
 
-    async fn execute_internal(&self, session: &mut HydraSession, query: &str) -> Result<QueryOutput, GraphError> {
+    fn context(&self, session: &mut HydraSession) -> QueryContext {
         session.request_sequence += 1;
-        let context = QueryContext::new(CELL_ID, format!("tck-{}-{}", self.mode.as_str(), session.request_sequence))
+        QueryContext::new(CELL_ID, format!("tck-{}-{}", self.mode.as_str(), session.request_sequence))
             .with_cypher_engine(self.mode)
             .with_timeout_ms(1_500)
             .with_parameters(session.scalar_parameters.clone())
-            .with_list_parameters(session.list_parameters.clone());
+            .with_list_parameters(session.list_parameters.clone())
+    }
+
+    async fn execute_internal(&self, session: &mut HydraSession, query: &str) -> Result<QueryOutput, GraphError> {
+        let context = self.context(session);
+        // The DataFusion route classifies and commits writes itself and
+        // answers every statement, mutations included, with rows.
+        #[cfg(feature = "datafusion-cypher-engine")]
+        if self.mode == CypherEngineMode::DataFusion {
+            return session.cluster.execute_cypher_rows(context, query).await.map(QueryOutput::Rows);
+        }
         if matches!(
             prepare_opencypher_query_with_parameters(query, &session.scalar_parameters, &session.list_parameters),
             Ok(PreparedOpenCypherQuery::Write(_))
         ) {
-            session.shard.execute_cypher(context, query).await
+            session.shard().execute_cypher(context, query).await
         } else {
-            session.shard.execute_cypher_rows(context, query).await.map(QueryOutput::Rows)
+            session.shard().execute_cypher_rows(context, query).await.map(QueryOutput::Rows)
         }
     }
 
@@ -102,7 +132,7 @@ impl HydraAdapter {
                 timeout(QUERY_TIMEOUT, self.execute_internal(session, statement))
                     .await
                     .map_err(|_| AdapterFailure::Timeout)?
-                    .map_err(|error| graph_operation_failure("fixture", Some(&script_path), error))?;
+                    .map_err(|error| graph_operation_failure(self.mode, "fixture", Some(&script_path), error))?;
             }
         }
         Ok(())
@@ -115,6 +145,34 @@ struct NamedGraph {
     scripts: Vec<String>,
 }
 
+fn scenario_store() -> Result<Arc<dyn ObjectStore>, AdapterFailure> {
+    let endpoint = match std::env::var("TCK_RUSTFS_ENDPOINT") {
+        Ok(endpoint) => endpoint,
+        Err(std::env::VarError::NotPresent) => return Ok(Arc::new(InMemory::new())),
+        Err(error) => return Err(AdapterFailure::Infrastructure(format!("TCK_RUSTFS_ENDPOINT: {error}"))),
+    };
+    let valid_endpoint = endpoint
+        .strip_prefix("http://")
+        .and_then(|host| host.parse::<SocketAddr>().ok())
+        .is_some_and(|address| address.ip().is_loopback() && address.port() > 0);
+    if !valid_endpoint {
+        return Err(AdapterFailure::Infrastructure(
+            "TCK_RUSTFS_ENDPOINT must be an HTTP loopback address with a port".into(),
+        ));
+    }
+    let required = |name| std::env::var(name).map_err(|error| AdapterFailure::Infrastructure(format!("{name}: {error}")));
+    let store = AmazonS3Builder::new()
+        .with_endpoint(endpoint)
+        .with_allow_http(true)
+        .with_bucket_name(required("AWS_BUCKET")?)
+        .with_region(std::env::var("AWS_DEFAULT_REGION").unwrap_or_else(|_| "us-east-1".to_owned()))
+        .with_access_key_id(required("AWS_ACCESS_KEY_ID")?)
+        .with_secret_access_key(required("AWS_SECRET_ACCESS_KEY")?)
+        .build()
+        .map_err(|error| AdapterFailure::Infrastructure(format!("configure local RustFS: {error}")))?;
+    Ok(Arc::new(store))
+}
+
 #[async_trait]
 impl Adapter for HydraAdapter {
     type Session = HydraSession;
@@ -122,11 +180,11 @@ impl Adapter for HydraAdapter {
     async fn create(&self) -> Result<Self::Session, AdapterFailure> {
         let directory = tempfile::tempdir().map_err(|error| AdapterFailure::Infrastructure(error.to_string()))?;
         let path = directory.path().join("slatedb");
-        let shard = GraphShard::open_standalone_writer(path.to_string_lossy().as_ref(), Arc::new(InMemory::new()))
+        let cluster = GraphCluster::open_cells_standalone_writers(path.to_string_lossy().as_ref(), [CELL_ID], scenario_store()?)
             .await
             .map_err(infrastructure)?;
         let session = HydraSession {
-            shard,
+            cluster,
             _directory: directory,
             scalar_parameters: BTreeMap::new(),
             list_parameters: BTreeMap::new(),
@@ -144,7 +202,7 @@ impl Adapter for HydraAdapter {
             .await
             .map_err(|_| AdapterFailure::Timeout)?
             .map(|_| ())
-            .map_err(|error| graph_operation_failure("setup", None, error))
+            .map_err(|error| graph_operation_failure(self.mode, "setup", None, error))
     }
 
     async fn parameters(&self, session: &mut Self::Session, values: &BTreeMap<String, Value>) -> Result<(), AdapterFailure> {
@@ -160,9 +218,7 @@ impl Adapter for HydraAdapter {
                     session.list_parameters.insert(name.clone(), storage);
                 }
                 Value::Map(_) | Value::Node(_) | Value::Relationship(_) | Value::Path(_) => {
-                    return Err(AdapterFailure::Unsupported(format!(
-                        "parameter ${name} uses a composite value unsupported by the production shard context"
-                    )));
+                    return Err(AdapterFailure::Unsupported(composite_parameter_rejection(self.mode, name, value)));
                 }
                 scalar => {
                     session
@@ -185,42 +241,52 @@ impl Adapter for HydraAdapter {
                 native_message: "production parser invocation suppressed before a known non-yielding input".into(),
             });
         }
-        match self.mode {
+        // Experimental mutations run on the legacy dispatcher, so they keep the
+        // legacy parser; every other experimental or DataFusion statement is
+        // parsed as Cypher 25.
+        let legacy_parser = match self.mode {
+            CypherEngineMode::Legacy => true,
+            CypherEngineMode::Experimental => matches!(
+                prepare_opencypher_query_with_parameters(query, &BTreeMap::new(), &BTreeMap::new()),
+                Ok(PreparedOpenCypherQuery::Write(_))
+            ),
             #[cfg(feature = "datafusion-cypher-engine")]
-            CypherEngineMode::DataFusion => Err(datafusion_adapter_not_supported()),
-            CypherEngineMode::Legacy => validate_opencypher_syntax(query).map_err(syntax_diagnostic),
-            CypherEngineMode::Experimental => {
-                if matches!(
-                    prepare_opencypher_query_with_parameters(query, &BTreeMap::new(), &BTreeMap::new()),
-                    Ok(PreparedOpenCypherQuery::Write(_))
-                ) {
-                    return validate_opencypher_syntax(query).map_err(syntax_diagnostic);
-                }
-                parse_cypher25_syntax(query).map(|_| ()).map_err(|error| Diagnostic {
-                    phase: "compile time".into(),
-                    error_type: "SyntaxError".into(),
-                    detail: format!("Cypher 25 parser: {error:?}"),
-                    stage: "parser".into(),
-                    native_code: None,
-                    native_message: format!("{error:?}"),
-                })
-            }
+            CypherEngineMode::DataFusion => false,
+        };
+        if legacy_parser {
+            return validate_opencypher_syntax(query).map_err(|error| syntax_diagnostic(self.mode, error));
         }
+        parse_cypher25_syntax(query).map(|_| ()).map_err(|error| Diagnostic {
+            phase: "compile time".into(),
+            error_type: "SyntaxError".into(),
+            detail: format!("Cypher 25 parser: {error:?}"),
+            stage: "parser".into(),
+            native_code: None,
+            native_message: format!("{error:?}"),
+        })
     }
 
     async fn prepare(&self, session: &mut Self::Session, query: &str) -> Result<(), Diagnostic> {
+        #[cfg(feature = "datafusion-cypher-engine")]
+        if self.mode == CypherEngineMode::DataFusion {
+            let context = self.context(session);
+            return session
+                .cluster
+                .prepare_datafusion_cypher(context, query)
+                .await
+                .map(|_| ())
+                .map_err(datafusion_preparation_diagnostic);
+        }
         let legacy = prepare_opencypher_query_with_parameters(query, &session.scalar_parameters, &session.list_parameters);
         match self.mode {
-            #[cfg(feature = "datafusion-cypher-engine")]
-            CypherEngineMode::DataFusion => Err(datafusion_adapter_not_supported()),
-            CypherEngineMode::Legacy => legacy.map(|_| ()).map_err(preparation_diagnostic),
             CypherEngineMode::Experimental => match legacy {
                 Ok(PreparedOpenCypherQuery::Write(_)) => Ok(()),
                 Ok(PreparedOpenCypherQuery::Read(_)) | Err(_) => {
                     validate_experimental_cypher_preparation(query, &session.scalar_parameters, &session.list_parameters)
-                        .map_err(preparation_diagnostic)
+                        .map_err(|error| preparation_diagnostic(self.mode, error))
                 }
             },
+            _ => legacy.map(|_| ()).map_err(|error| preparation_diagnostic(self.mode, error)),
         }
     }
 
@@ -230,10 +296,16 @@ impl Adapter for HydraAdapter {
             .await
             .map_err(|_| AdapterFailure::Timeout)?
         {
-            Ok(output) => rows_to_outcome(session, output, query)
-                .await
-                .map_err(|error| AdapterFailure::Unsupported(format!("{execution_path}: {error}")))?,
-            Err(error) => QueryOutcome::Error(diagnostic(error)),
+            Ok(output) => rows_to_outcome(session, output, query, self.mode).await.map_err(|error| {
+                let message = format!("{execution_path}: {error}");
+                #[cfg(feature = "datafusion-cypher-engine")]
+                if self.mode == CypherEngineMode::DataFusion {
+                    // Execution succeeded. A snapshot or result conversion failure is a harness error.
+                    return AdapterFailure::Infrastructure(message);
+                }
+                AdapterFailure::Unsupported(message)
+            })?,
+            Err(error) => execution_error_outcome(self.mode, error)?,
         };
         Ok(QueryObservation {
             engine: self.mode.as_str().into(),
@@ -246,14 +318,14 @@ impl Adapter for HydraAdapter {
     }
 
     async fn observe_graph(&self, session: &mut Self::Session) -> Result<GraphState, AdapterFailure> {
-        session.shard.refresh_storage_sequence(CELL_ID).await.map_err(infrastructure)?;
-        let snapshot = session.shard.snapshot(CELL_ID).await.map_err(infrastructure)?;
+        session.shard().refresh_storage_sequence(CELL_ID).await.map_err(infrastructure)?;
+        let snapshot = session.shard().snapshot(CELL_ID).await.map_err(infrastructure)?;
         let inspection = snapshot.inspect_graph().await.map_err(infrastructure)?;
         Ok(graph_state(&inspection))
     }
 
     async fn close(&self, session: Self::Session) -> Result<(), AdapterFailure> {
-        session.shard.close().await.map_err(infrastructure)
+        session.cluster.close().await.map_err(infrastructure)
     }
 }
 
@@ -295,9 +367,12 @@ fn collection_nesting_guard_ignores_quoted_delimiters() {
     );
 }
 
-async fn rows_to_outcome(session: &HydraSession, output: QueryOutput, query: &str) -> Result<QueryOutcome, String> {
+async fn rows_to_outcome(session: &HydraSession, output: QueryOutput, query: &str, mode: CypherEngineMode) -> Result<QueryOutcome, String> {
     let (result, explicit_hydration) = match output {
-        QueryOutput::Rows(result) => (result, None),
+        QueryOutput::Rows(result) => {
+            let hydration = (mode == CypherEngineMode::Experimental).then(|| vec![Hydration::Scalar; result.columns.len()]);
+            (result, hydration)
+        }
         QueryOutput::Mutation(mutation) => (mutation.into_result_set(), None),
         QueryOutput::Write(_) => (QueryResultSet::new(Vec::new(), Vec::new()), Some(Vec::new())),
         QueryOutput::Count(value) => (
@@ -320,18 +395,37 @@ async fn rows_to_outcome(session: &HydraSession, output: QueryOutput, query: &st
         ),
     };
     session
-        .shard
+        .shard()
         .refresh_storage_sequence(CELL_ID)
         .await
         .map_err(|error| error.to_string())?;
     let inspection = session
-        .shard
+        .shard()
         .snapshot(CELL_ID)
         .await
         .map_err(|error| error.to_string())?
         .inspect_graph()
         .await
         .map_err(|error| error.to_string())?;
+    // DataFusion results are canonical graph values that carry their own
+    // provenance, so they need no hydration recovered from the query text.
+    #[cfg(feature = "datafusion-cypher-engine")]
+    if mode == CypherEngineMode::DataFusion {
+        let rows = result
+            .rows
+            .into_iter()
+            .map(|row| {
+                row.values
+                    .into_iter()
+                    .map(|value| query_value(value, &inspection, &Hydration::Scalar))
+                    .collect()
+            })
+            .collect::<Result<Vec<Vec<Value>>, String>>()?;
+        return Ok(QueryOutcome::Rows {
+            columns: result.columns.into_iter().map(|column| column.name).collect(),
+            rows,
+        });
+    }
     let hydration = explicit_hydration.unwrap_or_else(|| projection_hydration(query, &result.columns));
     let rows = result
         .rows
@@ -358,6 +452,8 @@ fn query_value(value: QueryValue, graph: &GraphInspection, hydration: &Hydration
             Hydration::Unknown => Err(format!("result vertex {id} has ambiguous scalar-or-node provenance")),
             _ => Ok(Value::Integer(i128::from(id))),
         },
+        #[cfg(feature = "experimental-cypher-engine")]
+        QueryValue::GraphValue(bytes) => cypher_value(hydradb_graph_types::decode_value(&bytes).map_err(|error| error.to_string())?, graph),
         QueryValue::Count(value) => Ok(Value::Integer(i128::from(value))),
         QueryValue::Bool(value) => Ok(Value::Boolean(value)),
         QueryValue::Float(value) => Ok(Value::Float(value.0.to_bits())),
@@ -394,18 +490,22 @@ fn query_value(value: QueryValue, graph: &GraphInspection, hydration: &Hydration
 }
 
 fn node_value(id: u64, graph: &GraphInspection) -> Result<Value, String> {
+    stored_node(id, graph).map(Value::Node)
+}
+
+fn stored_node(id: u64, graph: &GraphInspection) -> Result<Node, String> {
     let metadata = graph
         .vertices
         .get(&id)
         .ok_or_else(|| format!("result vertex {id} is absent from the committed graph"))?;
-    Ok(Value::Node(Node {
+    Ok(Node {
         labels: metadata.labels.iter().cloned().collect(),
         properties: metadata
             .properties
             .iter()
             .map(|(key, value)| Ok((key.clone(), property_value(value)?)))
             .collect::<Result<_, String>>()?,
-    }))
+    })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -421,7 +521,7 @@ enum Hydration {
 /// Recover graph-value provenance from the typed production AST.
 ///
 /// `QueryValue::VertexId` is the public numeric identity representation, but
-/// whole-node projections use the same runtime variant. The adapter therefore
+/// legacy whole-node projections use the same runtime variant. The adapter therefore
 /// follows proven node bindings through projections and nested containers. An
 /// ambiguous vertex value becomes an explicit capability limitation instead
 /// of being fabricated as either an integer or a node.
@@ -891,10 +991,74 @@ fn named_graph_scripts_follow_the_pinned_extension_convention() {
     assert_eq!(named_graph_script(directory, "custom.cypher"), directory.join("custom.cypher"));
 }
 
-fn diagnostic(error: GraphError) -> Diagnostic {
+/// Whether an engine error is a capability gap rather than a failed execution.
+///
+/// The DataFusion route reports every DataFusion runtime error as
+/// `UnsupportedQuery`. One whose cause is a DataFusion execution error ran and
+/// failed, so it is classified as an execution failure; a provider
+/// `UnsupportedCapability` is a capability gap.
+fn unsupported_error(mode: CypherEngineMode, error: &GraphError) -> bool {
+    #[cfg(feature = "datafusion-cypher-engine")]
+    if mode == CypherEngineMode::DataFusion {
+        return match error {
+            GraphError::UnsupportedQuery { feature, .. } => !feature.starts_with("Execution error:"),
+            GraphError::UnclassifiedQuery { .. }
+            | GraphError::DataFusionProvider(hydradb_graph_provider::GraphProviderError::UnsupportedCapability { .. }) => true,
+            _ => false,
+        };
+    }
+    let _ = mode;
+    matches!(error, GraphError::UnsupportedQuery { .. } | GraphError::UnclassifiedQuery { .. })
+}
+
+/// The message for a parameter the production shard context cannot carry.
+/// Legacy and experimental keep the wording their capability policy records;
+/// DataFusion names map parameters so they can be counted on their own.
+fn composite_parameter_rejection(mode: CypherEngineMode, name: &str, value: &Value) -> String {
+    #[cfg(feature = "datafusion-cypher-engine")]
+    if mode == CypherEngineMode::DataFusion && matches!(value, Value::Map(_)) {
+        return format!("parameter ${name} is a map value unsupported by the production shard context");
+    }
+    let _ = (mode, value);
+    format!("parameter ${name} uses a composite value unsupported by the production shard context")
+}
+
+/// The aggregate gate requires each recorded adapter failure to equal its
+/// capability entry's `observed_reason` exactly, so the adapter's parameter
+/// rejection must keep producing the recorded text for every listed engine.
+#[test]
+fn composite_parameter_rejections_match_the_capability_policy() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("query-language/cypher/tck/capabilities.json");
+    let policy: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("read capability policy")).expect("parse capability policy");
+    let mut checked = 0;
+    for entry in policy["unsupported"].as_array().expect("unsupported entries") {
+        let observed = entry["observed_reason"].as_str().expect("observed reason");
+        let Some(name) = observed
+            .strip_prefix("Unsupported(\"parameter $")
+            .and_then(|rest| rest.split_once(' '))
+            .map(|(name, _)| name)
+        else {
+            continue;
+        };
+        for engine in entry["engines"].as_array().expect("engines") {
+            let mode = match engine.as_str() {
+                Some("legacy") => CypherEngineMode::Legacy,
+                Some("experimental") => CypherEngineMode::Experimental,
+                other => panic!("unexpected capability engine {other:?}"),
+            };
+            let failure = AdapterFailure::Unsupported(composite_parameter_rejection(mode, name, &Value::Map(BTreeMap::new())));
+            assert_eq!(format!("{failure:?}"), observed, "{}", entry["case_id"]);
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "the capability policy records composite parameter rejections");
+}
+
+fn diagnostic(mode: CypherEngineMode, error: GraphError) -> Diagnostic {
     let error_type = match &error {
         GraphError::MissingQueryParameter { .. } => "ParameterMissing",
-        GraphError::UnsupportedQuery { .. } | GraphError::UnclassifiedQuery { .. } => "UnsupportedQuery",
+        error if unsupported_error(mode, error) => "UnsupportedQuery",
         _ => "ExecutionError",
     };
     Diagnostic {
@@ -907,16 +1071,16 @@ fn diagnostic(error: GraphError) -> Diagnostic {
     }
 }
 
-fn syntax_diagnostic(error: GraphError) -> Diagnostic {
-    let mut diagnostic = diagnostic(error);
+fn syntax_diagnostic(mode: CypherEngineMode, error: GraphError) -> Diagnostic {
+    let mut diagnostic = diagnostic(mode, error);
     diagnostic.phase = "compile time".into();
     diagnostic.error_type = "SyntaxError".into();
     diagnostic.stage = "parser".into();
     diagnostic
 }
 
-fn preparation_diagnostic(error: GraphError) -> Diagnostic {
-    let mut diagnostic = diagnostic(error);
+fn preparation_diagnostic(mode: CypherEngineMode, error: GraphError) -> Diagnostic {
+    let mut diagnostic = diagnostic(mode, error);
     diagnostic.phase = "compile time".into();
     diagnostic.stage = "semantics".into();
     diagnostic
@@ -926,7 +1090,48 @@ fn infrastructure(error: GraphError) -> AdapterFailure {
     AdapterFailure::Infrastructure(error.to_string())
 }
 
-fn graph_operation_failure(stage: &str, path: Option<&std::path::Path>, error: GraphError) -> AdapterFailure {
+fn engine_timeout(mode: CypherEngineMode, error: &GraphError) -> bool {
+    #[cfg(feature = "datafusion-cypher-engine")]
+    if mode == CypherEngineMode::DataFusion {
+        return error.class_index() == GraphError::CLASS_TIMEOUT;
+    }
+    let _ = (mode, error);
+    false
+}
+
+fn execution_error_outcome(mode: CypherEngineMode, error: GraphError) -> Result<QueryOutcome, AdapterFailure> {
+    if engine_timeout(mode, &error) {
+        return Err(AdapterFailure::Timeout);
+    }
+    Ok(QueryOutcome::Error(diagnostic(mode, error)))
+}
+
+#[cfg(feature = "datafusion-cypher-engine")]
+#[test]
+fn datafusion_deadlines_fail_execution_setup_and_fixture_stages() {
+    let mode = CypherEngineMode::DataFusion;
+    for deadline in [
+        || GraphError::QueryTimeout {
+            operation: "query",
+            elapsed_ms: 1500,
+            limit_ms: 1500,
+        },
+        || GraphError::DataFusionProvider(hydradb_graph_provider::GraphProviderError::DeadlineExceeded),
+    ] {
+        assert!(matches!(execution_error_outcome(mode, deadline()), Err(AdapterFailure::Timeout)));
+        for stage in ["setup", "fixture"] {
+            assert!(matches!(
+                graph_operation_failure(mode, stage, None, deadline()),
+                AdapterFailure::Timeout
+            ));
+        }
+    }
+}
+
+fn graph_operation_failure(mode: CypherEngineMode, stage: &str, path: Option<&std::path::Path>, error: GraphError) -> AdapterFailure {
+    if engine_timeout(mode, &error) {
+        return AdapterFailure::Timeout;
+    }
     let message = path.map_or_else(
         || format!("{stage}: {error}"),
         |path| {
@@ -935,22 +1140,111 @@ fn graph_operation_failure(stage: &str, path: Option<&std::path::Path>, error: G
         },
     );
     match error {
-        GraphError::UnsupportedQuery { .. } | GraphError::UnclassifiedQuery { .. } => AdapterFailure::Unsupported(message),
+        error if unsupported_error(mode, &error) => AdapterFailure::Unsupported(message),
         _ if stage == "fixture" => AdapterFailure::Fixture(message),
         _ => AdapterFailure::Setup(message),
     }
 }
 
-// This adapter deliberately compares the legacy and experimental routes. Do not
-// claim DataFusion conformance by silently running another engine's preparer.
+/// DataFusion preparation reports every template compiler error as
+/// `QueryParse`, carrying the compiler error's display text. The compiler's
+/// error prefixes recover its kind: an invalid query is a syntax error, an
+/// unsupported form a capability gap, and a missing parameter its own type.
 #[cfg(feature = "datafusion-cypher-engine")]
-fn datafusion_adapter_not_supported() -> Diagnostic {
-    Diagnostic {
-        phase: "compile time".into(),
-        error_type: "UnsupportedQuery".into(),
-        detail: "this TCK adapter supports legacy and experimental modes only".into(),
-        stage: "adapter-capability".into(),
-        native_code: None,
-        native_message: "DataFusion requires its own conformance adapter".into(),
+fn datafusion_preparation_diagnostic(error: GraphError) -> Diagnostic {
+    let error_type = match &error {
+        GraphError::QueryParse { reason, .. } if reason.starts_with("invalid Cypher query:") => Some("SyntaxError"),
+        GraphError::QueryParse { reason, .. } if reason.starts_with("unsupported Cypher form:") => Some("UnsupportedQuery"),
+        GraphError::QueryParse { reason, .. } if reason.starts_with("missing query parameter") => Some("ParameterMissing"),
+        _ => None,
+    };
+    let mut diagnostic = preparation_diagnostic(CypherEngineMode::DataFusion, error);
+    if let Some(error_type) = error_type {
+        diagnostic.error_type = error_type.into();
+    }
+    diagnostic
+}
+
+/// Convert a canonical graph value. Entity values carry their own labels,
+/// types and properties; bare node and relationship references and path
+/// members are resolved against the committed graph.
+#[cfg(feature = "experimental-cypher-engine")]
+fn cypher_value(value: hydradb_graph_types::CypherValue, graph: &GraphInspection) -> Result<Value, String> {
+    use hydradb_graph_types::{CypherValue, TraversalOrientation};
+
+    let map = |values: hydradb_graph_types::MapValue| {
+        values
+            .into_iter()
+            .map(|(key, value)| Ok((key, cypher_value(value, graph)?)))
+            .collect::<Result<BTreeMap<_, _>, String>>()
+    };
+    match value {
+        CypherValue::Null | CypherValue::Missing => Ok(Value::Null),
+        CypherValue::Boolean(value) => Ok(Value::Boolean(value)),
+        CypherValue::Integer(value) => Ok(Value::Integer(value)),
+        CypherValue::Float(value) => Ok(Value::Float(value.to_bits())),
+        CypherValue::String(value) => Ok(Value::String(value)),
+        CypherValue::List(values) => values
+            .into_iter()
+            .map(|value| cypher_value(value, graph))
+            .collect::<Result<_, _>>()
+            .map(Value::List),
+        CypherValue::Map(values) | CypherValue::Record(values) => map(values).map(Value::Map),
+        CypherValue::Node(id) => node_value(id.0, graph),
+        CypherValue::NodeEntity(node) => Ok(Value::Node(Node {
+            labels: node.labels.into_iter().collect(),
+            properties: map(node.properties)?,
+        })),
+        CypherValue::Relationship(relationship) => stored_relationship(relationship.identity(), graph).map(Value::Relationship),
+        CypherValue::RelationshipEntity(edge) => Ok(Value::Relationship(Relationship {
+            relationship_type: edge.identity.relationship_type().into(),
+            properties: map(edge.properties)?,
+        })),
+        CypherValue::Path(path) => {
+            let mut nodes = path.nodes().iter();
+            let start = nodes.next().ok_or_else(|| "query path has no start node".to_string())?;
+            let start = stored_node(start.0, graph)?;
+            let mut segments = Vec::with_capacity(path.relationships().len());
+            for (relationship, node) in path.relationships().iter().zip(nodes) {
+                let direction = match relationship.orientation() {
+                    TraversalOrientation::Forward => Direction::Outgoing,
+                    TraversalOrientation::Reverse => Direction::Incoming,
+                };
+                segments.push((
+                    direction,
+                    stored_relationship(relationship.identity(), graph)?,
+                    stored_node(node.0, graph)?,
+                ));
+            }
+            Ok(Value::Path(Path { start, segments }))
+        }
+        other => {
+            let property = hydradb_graph_slate::storage_property(&other).map_err(|error| format!("{other:?}: {error}"))?;
+            property_value(&property)
+        }
+    }
+}
+
+#[cfg(feature = "experimental-cypher-engine")]
+fn stored_relationship(identity: &hydradb_graph_types::RelationshipIdentity, graph: &GraphInspection) -> Result<Relationship, String> {
+    use hydradb_graph_types::RelationshipIdentity;
+
+    match identity {
+        RelationshipIdentity::Identified(id) => {
+            let record = graph
+                .relationships
+                .get(&id.0)
+                .ok_or_else(|| format!("result relationship {} is absent from the committed graph", id.0))?;
+            Ok(Relationship {
+                relationship_type: record.edge_type.clone(),
+                properties: record
+                    .metadata
+                    .properties
+                    .iter()
+                    .map(|(key, value)| Ok((key.clone(), property_value(value)?)))
+                    .collect::<Result<_, String>>()?,
+            })
+        }
+        RelationshipIdentity::Structural { .. } => Err("structural relationship identity carries no stored properties to compare".into()),
     }
 }

@@ -4,8 +4,8 @@ DataFusion logical extension nodes and physical planning/execution boundaries fo
 
 ## Integration contract
 
-- The workspace integration needs to add `crates/graph-datafusion` to the root Cargo workspace and add `hydradb-graph-types`, `hydradb-graph-provider`, and `hydradb-graph-plan` path dependencies to the relevant engine crates. This crate has a temporary standalone `[workspace]` stanza, matching the in-progress `graph-types` and `graph-provider` crates; remove the stanza when adding it to the root workspace.
-- DataFusion 55.2 is selected to match the proven extension-node prototype. It uses Arrow 59.2, matching `graph-provider` and `graph-types`.
+- This crate is a workspace member and uses local path dependencies on `hydradb-graph-types`, `hydradb-graph-provider`, and `hydradb-graph-plan`.
+- DataFusion 55.2 uses Arrow 59.2, matching `graph-provider` and `graph-types`.
 - Before opening a read view or a mutation session, the query engine should call `validate_plan_capabilities` with the prepared logical plan, provider capabilities, and request templates. It should then create `GraphExecutionContext::for_read` or `for_mutation` and install that context into the per-query `SessionConfig`.
 - Configure DataFusion's default planner with `graph_extension_planners()` (plus any other extension planners). Logical graph scans, seeks, expansions, hydration, existence, and correlated/optional apply dispatch through `GraphOperatorRuntime`. Its input plans are passed unstarted so a correlated apply implementation can set `CorrelationScopes` per outer row and run the inner branch for each binding.
 - Parameterized index seeks should use `GraphOperator::GraphSeekParameter` with a parameter name, then resolve the value from `GraphExecutionContext::parameter`; do not capture request values in reusable logical plans. `GraphSeek` remains available for expression-backed seek values.
