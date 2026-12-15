@@ -1,4 +1,4 @@
-//! Wire protocol pieces shared by graph-node and the turbolay proxy.
+//! Wire protocol pieces shared by graph-node and the HydraDB proxy.
 //!
 //! - [`bolt`] (feature `bolt`): framing, handshakes, strict message
 //!   validation, the summary and RUN-extra readers the proxy routes on, and

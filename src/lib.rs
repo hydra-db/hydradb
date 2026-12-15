@@ -2,10 +2,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use hydradb_graph_slate::ScopeTxn;
 use slatedb::bytes::Bytes;
-use slatedb::config::{ReadOptions, ScanOptions};
+
+use slatedb::config::ScanOptions;
 use slatedb::object_store::{path::Path, ObjectStore};
-use slatedb::{DbTransaction, IsolationLevel};
+use slatedb::DbTransaction;
+
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
 #[cfg(feature = "client-api")]
@@ -77,7 +80,6 @@ pub use core::metrics::{
 pub(crate) use core::metrics::{
     CumulativeOperationalCounters, CumulativeOperationalRegistration, GraphCacheMetrics, GraphOperationalMetrics, RelationshipImportProfile,
 };
-#[cfg(feature = "opencypher")]
 pub(crate) use core::model::RelationshipDeleteBatchResult;
 pub use core::model::{
     stored_relationship_id, BulkImportDuplicatePolicy, BulkImportOptions, BulkImportResult, CommitResult, DeleteResult,
@@ -111,8 +113,8 @@ pub use engine::{
     ObjectStoreWriterLeaseDirectory, PlacementConfig, PlacementRefreshHandle, PlacementView, PlannerStatistics,
     PlannerStatisticsBuildLimits, PlannerStatisticsPublish, PlannerStatisticsPublisher, PlannerStatisticsRequest, PropertyIndexStatistics,
     PropertySample, RemoteObjectStoreSnapshot, RemoteStorageProfile, RoutedGraphCluster, ScopedGraphShardRuntimeMetrics, SharedDiskCache,
-    SharedDiskCacheMetrics, TagRange, TraversalBackend, WriterLeaseOwner, WriterLeaseRenewalFailure, PLANNER_STATISTICS_FORMAT_VERSION,
-    PLANNER_STATISTICS_TOP_VALUES,
+    SharedDiskCacheMetrics, TagRange, TraversalBackend, WriterLeaseOwner, WriterLeaseRenewalFailure, PLANNER_STATISTICS_FLOOR_LEVEL,
+    PLANNER_STATISTICS_FORMAT_VERSION, PLANNER_STATISTICS_TOP_VALUES,
 };
 pub use hydradb_graph_plan::{
     explain_physical_plan, lower_cypher_ast, plan_physical, BoundValue, GraphLogicalPlan, GraphPhysicalPlan, GraphPlanError,
@@ -129,9 +131,10 @@ pub use query::algebra::{
     CypherEngineMode, LogicalQueryPlan, MutationAtomicityPolicy, OwnedRelationshipSetRequest, OwnedRelationshipSetResult,
     OwnedRelationshipTarget, PhysicalQueryPlan, QueryBatchConstrainedRelationshipMerge, QueryBatchEdge, QueryBatchIsolatedVertex,
     QueryBatchMergePolicy, QueryBatchOperation, QueryBatchRelationship, QueryBatchRelationshipMerge, QueryBatchVertex,
-    QueryCancellationToken, QueryColumn, QueryContext, QueryCursorToken, QueryMutationResult, QueryOutput, QueryParameterValue, QueryPath,
-    QueryPathNode, QueryPathRelationship, QueryPlan, QueryPlanner, QueryResultPage, QueryResultSet, QueryRow, QueryStatement, QueryValue,
-    QueryWindow, RowQueryAccess, RowQueryOptimizerPass, RowQueryPlan, RowQueryPlanGroup, RowQueryPlanPattern,
+    QueryCancellationToken, QueryColumn, QueryContext, QueryCursorToken, QueryMutationCounters, QueryMutationResult, QueryOutput,
+    QueryParameterValue, QueryPath, QueryPathNode, QueryPathRelationship, QueryPlan, QueryPlanner, QueryResultPage, QueryResultSet,
+    QueryRow, QueryStatement, QueryValue, QueryWindow, RowQueryAccess, RowQueryOptimizerPass, RowQueryPlan, RowQueryPlanGroup,
+    RowQueryPlanPattern,
 };
 #[cfg(feature = "query-service-discovery")]
 pub use query::coordination::{ConsulQueryServiceDiscovery, EtcdQueryServiceDiscovery, KubernetesQueryServiceDiscovery};
@@ -154,11 +157,6 @@ pub use query::coordination::{
     ReloadableQueryTransportTlsServerConfigProvider, StaticQueryTransportTlsClientConfigProvider,
     StaticQueryTransportTlsServerConfigProvider,
 };
-#[cfg(feature = "opencypher")]
-pub use query::corpus::{
-    parse_opencypher_tck_corpus, parse_opencypher_tck_corpus_dir, CypherTckCase, CypherTckCompatibilityReport, CypherTckCorpus,
-    CypherTckOutcome,
-};
 #[cfg(feature = "experimental-cypher-engine")]
 pub use query::experimental_cypher::validate_experimental_cypher_preparation;
 #[cfg(feature = "opencypher")]
@@ -166,8 +164,8 @@ pub use query::opencypher::{
     parse_opencypher_mutation_query_with_list_parameters, parse_opencypher_mutation_query_with_parameters, parse_opencypher_row_query,
     parse_opencypher_row_query_with_list_parameters, parse_opencypher_row_query_with_parameters, prepare_opencypher_query_with_parameters,
     validate_opencypher_syntax, EdgeDirection, ListParameters, MutationReturn, ParsedMutationQuery, ParsedRowQuery,
-    PreparedOpenCypherQuery, RowAggregateFunction, RowComparisonOp, RowEdgePattern, RowExpression, RowMatchGroup, RowMutationAction,
-    RowNodePattern, RowPattern, RowPredicate, RowProjection, RowSort, RowSortExpression,
+    PreparedOpenCypherQuery, RowAggregateArgument, RowAggregateFunction, RowBindingKind, RowComparisonOp, RowEdgePattern, RowExpression,
+    RowMatchGroup, RowMutationAction, RowNodePattern, RowPattern, RowPredicate, RowProjection, RowSort, RowSortExpression,
 };
 #[cfg(feature = "datafusion-cypher-engine")]
 pub use shard::datafusion_cypher::{new_slate_graph_provider, SlateGraphReadView};
@@ -211,7 +209,6 @@ impl ParsedRowQueryCacheKey {
 
 pub(crate) const GRAPH_TXN_MAX_RETRIES: usize = 32;
 pub(crate) const GRAPH_MAINTENANCE_BATCH_KEYS: usize = 512;
-pub(crate) const GRAPH_WRITE_LANES: usize = 64;
 
 mod codec;
 pub(crate) use codec::*;

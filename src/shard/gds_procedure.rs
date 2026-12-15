@@ -404,20 +404,16 @@ impl GraphShard {
         let key = keys::gds_projection(read.cell_id, &projection.graph_name);
         let value = record.encode();
         let cell_id = read.cell_id;
-        self.run_write_pipeline(async {
-            let _permit = self.acquire_graph_write_permit("gds_graph_project").await?;
-            let _writer = self.writer_lane(cell_id).lock().await;
-            let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        self.run_write_pipeline(self.transact(cell_id, "gds_graph_project", || async {
+            let txn = self.storage.begin_scope_txn().await?;
             self.validate_write_fence_txn(&txn, cell_id, "gds_graph_project").await?;
             txn.mark_read([key.as_bytes()])?;
             if txn.get_with_options(key.as_bytes(), &remote_read_options()).await?.is_some() {
                 return Err(exists());
             }
             txn.put(key.as_bytes(), value.as_slice())?;
-            commit_txn_strict(txn, self.await_durable_writes).await?;
-            self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        })
+            commit_txn_strict(txn, self.await_durable_writes).await
+        }))
         .await?;
         let project_millis = started.elapsed().as_millis() as u64;
         Ok(gds_row(columns, |field| match field {
@@ -443,10 +439,8 @@ impl GraphShard {
         // drops of one graph cannot both succeed, and a drop cannot delete a
         // replacement projected after it read the old record.
         let dropped = self
-            .run_write_pipeline(async {
-                let _permit = self.acquire_graph_write_permit("gds_graph_drop").await?;
-                let _writer = self.writer_lane(cell_id).lock().await;
-                let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+            .run_write_pipeline(self.transact(cell_id, "gds_graph_drop", || async {
+                let txn = self.storage.begin_scope_txn().await?;
                 self.validate_write_fence_txn(&txn, cell_id, "gds_graph_drop").await?;
                 let mut dropped = Vec::new();
                 for graph_name in graph_names {
@@ -468,10 +462,9 @@ impl GraphShard {
                 }
                 if !dropped.is_empty() {
                     commit_txn_strict(txn, self.await_durable_writes).await?;
-                    self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
                 }
                 Ok(dropped)
-            })
+            }))
             .await?;
         let database = context.scope.graph_id.to_string();
         Ok(dropped
@@ -891,11 +884,11 @@ impl GraphShard {
     async fn gds_collect_deletions(&self, read: DegreeRead<'_>, generations: &mut GenerationMatrices) -> Result<()> {
         for typed in &mut generations.matrices {
             let generation = &typed.generation;
-            let index_behind = || GraphError::UnsupportedQuery {
+            let index_behind = |detail: &str| GraphError::UnsupportedQuery {
                 reason: QueryFailureReason::IndexBehind,
                 dialect: "OpenCypher",
                 feature: format!(
-                    "index_behind: the WAL tail of type {} from its generation at {} to the read epoch {} cannot be read; \
+                    "index_behind: the WAL tail of type {} from its generation at {} to the read epoch {} cannot be used ({detail}); \
                      retry once the indexer publishes a newer generation",
                     generation.edge_type, generation.base_sequence, read.read_epoch
                 ),
@@ -905,11 +898,12 @@ impl GraphShard {
                 .await
             {
                 Ok(GraphTopologyTail::Complete(overlay)) => overlay,
-                Ok(GraphTopologyTail::Unavailable)
-                | Err(GraphError::AdmissionRejected {
-                    operation: "graph_index_wal_affected_edges",
-                    ..
-                }) => return Err(index_behind()),
+                Ok(GraphTopologyTail::Unavailable) => return Err(index_behind("tail unavailable")),
+                Ok(GraphTopologyTail::Oversized { affected_edges, limit }) => {
+                    return Err(index_behind(&format!(
+                        "overlay observed at least {affected_edges} affected pairs, limit {limit}"
+                    )));
+                }
                 Err(error) => return Err(error),
             };
             // Collected without a matrix lookup per pair: the walk that

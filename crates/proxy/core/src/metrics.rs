@@ -2,11 +2,10 @@
 //! `/metrics`. Other proxy crates register their own metrics into
 //! [`Metrics::registry`] so one scrape sees everything.
 
+use hydradb_proxy_types::{Access, NodeId, Protocol};
 use prometheus::{Encoder, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry, TextEncoder};
-use turbolay_proxy_types::{Access, NodeId, Protocol};
 
-use crate::nodes::NodeRegistry;
-use crate::router::ReadPolicy;
+use crate::read_policy::ReadPolicy;
 
 /// How one attempt at a node ended.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -110,52 +109,52 @@ impl NodeMetrics {
         Self {
             admit_queued: counter(
                 registry,
-                "turbolay_proxy_admit_queued_total",
+                "hydradb_proxy_admit_queued_total",
                 "Admissions that had to wait for a permit.",
             ),
             admit_queued_nanos: counter(
                 registry,
-                "turbolay_proxy_admit_queued_nanos_total",
+                "hydradb_proxy_admit_queued_nanos_total",
                 "Time admissions spent waiting for a permit, in nanoseconds.",
             ),
             admit_timeouts: counter(
                 registry,
-                "turbolay_proxy_admit_timeouts_total",
+                "hydradb_proxy_admit_timeouts_total",
                 "Admissions refused because no permit freed up in time.",
             ),
             units_in_flight: gauge_vec(
                 registry,
-                "turbolay_proxy_node_units_in_flight",
+                "hydradb_proxy_node_units_in_flight",
                 "Units admitted to a node and not yet finished, from this replica.",
                 &["node"],
             ),
             permits: gauge_vec(
                 registry,
-                "turbolay_proxy_node_permits",
+                "hydradb_proxy_node_permits",
                 "This replica's permit share for a node.",
                 &["node"],
             ),
             pool_waits: counter_vec(
                 registry,
-                "turbolay_proxy_pool_waits_total",
+                "hydradb_proxy_pool_waits_total",
                 "Backend connection checkouts.",
                 &["node"],
             ),
             pool_wait_nanos: counter_vec(
                 registry,
-                "turbolay_proxy_pool_wait_nanos_total",
+                "hydradb_proxy_pool_wait_nanos_total",
                 "Time spent checking out backend connections, in nanoseconds.",
                 &["node"],
             ),
             bytes_relayed: counter_vec(
                 registry,
-                "turbolay_proxy_bytes_relayed_total",
+                "hydradb_proxy_bytes_relayed_total",
                 "Response bytes relayed from a node.",
                 &["node"],
             ),
             attempts: counter_vec(
                 registry,
-                "turbolay_proxy_attempts_total",
+                "hydradb_proxy_attempts_total",
                 "Attempts at a node, by how they ended.",
                 &["node", "protocol", "access", "outcome"],
             ),
@@ -245,61 +244,61 @@ impl Default for Metrics {
         let metrics = Self {
             replicas: gauge(
                 &registry,
-                "turbolay_proxy_replicas",
+                "hydradb_proxy_replicas",
                 "Ready proxy replicas sharing each node's budget.",
             ),
             snapshot_changes: counter(
                 &registry,
-                "turbolay_proxy_snapshot_changes_total",
+                "hydradb_proxy_snapshot_changes_total",
                 "Route snapshots applied after the first.",
             ),
             client_connections: gauge_vec(
                 &registry,
-                "turbolay_proxy_client_connections",
+                "hydradb_proxy_client_connections",
                 "Open client connections.",
                 &["protocol"],
             ),
             client_connections_total: counter_vec(
                 &registry,
-                "turbolay_proxy_client_connections_total",
+                "hydradb_proxy_client_connections_total",
                 "Client connections accepted.",
                 &["protocol"],
             ),
             units: counter_vec(
                 &registry,
-                "turbolay_proxy_units_total",
+                "hydradb_proxy_units_total",
                 "Units of work received.",
                 &["protocol", "access"],
             ),
-            retries: counter_vec(&registry, "turbolay_proxy_retries_total", "Units retried, by why.", &["class"]),
+            retries: counter_vec(&registry, "hydradb_proxy_retries_total", "Units retried, by why.", &["class"]),
             reads_by_policy: counter_vec(
                 &registry,
-                "turbolay_proxy_reads_by_policy_total",
+                "hydradb_proxy_reads_by_policy_total",
                 "Reads routed, by read policy.",
                 &["policy"],
             ),
             owner_cache_hits: counter(
                 &registry,
-                "turbolay_proxy_owner_cache_hits_total",
+                "hydradb_proxy_owner_cache_hits_total",
                 "Writes routed by a learned owner.",
             ),
-            owner_cache_updates: counter(&registry, "turbolay_proxy_owner_cache_updates_total", "Owner hints learned."),
+            owner_cache_updates: counter(&registry, "hydradb_proxy_owner_cache_updates_total", "Owner hints learned."),
             owner_hints_unknown_node: counter(
                 &registry,
-                "turbolay_proxy_owner_hints_unknown_node_total",
+                "hydradb_proxy_owner_hints_unknown_node_total",
                 "Owner hints naming a node outside the snapshot.",
             ),
-            route_requests: counter(&registry, "turbolay_proxy_route_requests_total", "Bolt ROUTE requests answered."),
-            auth_failures: counter(&registry, "turbolay_proxy_auth_failures_total", "Client authentication failures."),
-            protocol_errors: counter(&registry, "turbolay_proxy_protocol_errors_total", "Client protocol errors."),
+            route_requests: counter(&registry, "hydradb_proxy_route_requests_total", "Bolt ROUTE requests answered."),
+            auth_failures: counter(&registry, "hydradb_proxy_auth_failures_total", "Client authentication failures."),
+            protocol_errors: counter(&registry, "hydradb_proxy_protocol_errors_total", "Client protocol errors."),
             multi_statement_transactions: counter(
                 &registry,
-                "turbolay_proxy_multi_statement_transactions_total",
+                "hydradb_proxy_multi_statement_transactions_total",
                 "Transactions refused a second statement.",
             ),
             rollbacks_after_write: counter(
                 &registry,
-                "turbolay_proxy_rollbacks_after_write_total",
+                "hydradb_proxy_rollbacks_after_write_total",
                 "ROLLBACKs refused because the transaction's write already committed.",
             ),
             nodes: NodeMetrics::new(&registry),
@@ -362,12 +361,12 @@ impl Metrics {
 
     /// Prometheus text exposition of the registry, with the gauges read from
     /// the per node state set first.
-    pub fn render(&self, nodes: &NodeRegistry, replicas: usize) -> String {
+    pub fn render(&self, nodes: impl IntoIterator<Item = (NodeId, usize, usize)>, replicas: usize) -> String {
         self.replicas.set(replicas as i64);
-        for node in nodes.all() {
-            let label = [node.id.as_str()];
-            self.nodes.units_in_flight.with_label_values(&label).set(node.in_flight() as i64);
-            self.nodes.permits.with_label_values(&label).set(node.share() as i64);
+        for (id, in_flight, share) in nodes {
+            let label = [id.as_str()];
+            self.nodes.units_in_flight.with_label_values(&label).set(in_flight as i64);
+            self.nodes.permits.with_label_values(&label).set(share as i64);
         }
         let mut out = Vec::new();
         TextEncoder::new()

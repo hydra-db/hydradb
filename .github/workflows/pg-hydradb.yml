@@ -1,0 +1,54 @@
+name: PostgreSQL graph extension
+
+on:
+  pull_request:
+    paths:
+      - 'crates/pg-graph-*/**'
+      - 'crates/pg-usage-report/**'
+      - 'crates/pg-hydradb/**'
+      - 'scripts/test_pg_hydradb.sh'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'justfile'
+      - '.github/workflows/pg-hydradb.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'crates/pg-graph-*/**'
+      - 'crates/pg-usage-report/**'
+      - 'crates/pg-hydradb/**'
+      - 'scripts/test_pg_hydradb.sh'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'justfile'
+      - '.github/workflows/pg-hydradb.yml'
+
+jobs:
+  postgres:
+    name: postgres (PostgreSQL ${{ matrix.pg }})
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        pg: [18]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@just
+      - name: Install PostgreSQL ${{ matrix.pg }} development dependencies
+        run: |
+          # Ubuntu 24.04 ships PostgreSQL 16 only; PGDG has the newer majors.
+          sudo apt-get update
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }} libclang-dev
+          echo /usr/lib/postgresql/${{ matrix.pg }}/bin >> "$GITHUB_PATH"
+      - name: Test replaceable graph components
+        run: just fmt-check && just test-pg-graph && just check-pg-graph
+      - name: Build and lint PostgreSQL adapter
+        run: just pg-build ${{ matrix.pg }} && just pg-check ${{ matrix.pg }}
+      - name: Install into disposable runner
+        run: |
+          sudo install -m 755 crates/pg-hydradb/target/release/libpg_hydradb.so "$(pg_config --pkglibdir)/pg_hydradb.so"
+          sudo install -m 644 crates/pg-hydradb/pg_hydradb.control crates/pg-hydradb/sql/pg_hydradb--0.1.0.sql "$(pg_config --sharedir)/extension/"
+      - name: Exercise transactions, isolation and recovery
+        run: just pg-test

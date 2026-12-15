@@ -2,9 +2,6 @@
 # `[workspace]` table, so every bare `cargo test --features …` in CI, the
 # justfile and scripts/ still resolves to the root package. A virtual manifest
 # would have broken all of them.
-#
-# `exclude` covers the vendored Quint/CosmWasm sample manifests under `docs/`,
-# which are gitignored but present in working trees.
 [workspace]
 members = [
     "crates/bolt-server",
@@ -13,6 +10,7 @@ members = [
     "crates/cypher-parser-antlr",
     "crates/cypher-ast",
     "crates/cypher-date",
+    "crates/cypher-numeric",
     "crates/graph-datafusion",
     "crates/graph-plan",
     "crates/graph-provider",
@@ -29,7 +27,7 @@ members = [
     "crates/scope",
     "crates/telemetry",
     "query-language/shared/harness",
-    # The turbolay proxy. Many small crates on purpose: heavy third-party
+    # The HydraDB proxy. Many small crates on purpose: heavy third-party
     # dependencies sit in leaf crates (`http` for pingora, `k8s` for kube), so
     # an edit rebuilds only its crate and what sits above it. None of them
     # links slatedb or the native graph libraries.
@@ -45,7 +43,17 @@ members = [
     "crates/pg-graph-query",
     "crates/pg-usage-report",
 ]
-exclude = ["docs", "crates/pg-hydradb"]
+exclude = ["crates/pg-hydradb"]
+
+# The release version. The root `hydradb` crate and `hydradb-telemetry` both
+# inherit it, so the version every binary reports -- `BUILD_INFO`, which lives
+# in the telemetry crate and feeds usage reports, heartbeats and OTel
+# `service.version` -- is the one the release tag names.
+# Before this, only the root crate was bumped and the telemetry crate stayed at
+# 0.1.0, so v0.4.0 reported `0.1.0+<sha>`. `release.yml` checks the tag against
+# this line, so it must stay the first `version = ` line in the file.
+[workspace.package]
+version = "0.6.0"
 
 # One place for every third-party version, so a member cannot drift from the
 # root. Members inherit with `{ workspace = true }`. Two rules worth knowing
@@ -136,9 +144,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 sha2 = "0.10"
-slatedb = { git = "https://github.com/hydra-db/slatedb.git", rev = "93239f30166ddc7fffd5a76f049cef0740bdb005", default-features = false, features = ["aws", "foyer", "zstd"] }
-slatedb-common = { git = "https://github.com/hydra-db/slatedb.git", rev = "93239f30166ddc7fffd5a76f049cef0740bdb005" }
-slatedb-txn-obj = { git = "https://github.com/hydra-db/slatedb.git", rev = "93239f30166ddc7fffd5a76f049cef0740bdb005" }
+slatedb = { git = "https://github.com/hydra-db/slatedb.git", rev = "dc109d0db774f8220366e9a766dccd3f4a335f05", default-features = false, features = ["aws", "foyer", "zstd"] }
+slatedb-common = { git = "https://github.com/hydra-db/slatedb.git", rev = "dc109d0db774f8220366e9a766dccd3f4a335f05" }
+slatedb-txn-obj = { git = "https://github.com/hydra-db/slatedb.git", rev = "dc109d0db774f8220366e9a766dccd3f4a335f05" }
 smallvec = "1.15.2"
 subtle = "2"
 tempfile = "3"
@@ -150,11 +158,12 @@ tracing = "0.1"
 tracing-opentelemetry = "0.33"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 ulid = "1"
+unicode-general-category = "=0.3.0"
 unicode-normalization = "0.1.25"
 
 [package]
 name = "hydradb"
-version = "0.5.0"
+version.workspace = true
 edition = "2021"
 rust-version = "1.99"
 description = "Object-store-native distributed graph database"
@@ -167,7 +176,7 @@ publish = false
 default = []
 # serde_json encodes the `gds.graph.project` record, which the native
 # procedures read and write under this feature.
-opencypher = ["dep:libcypher-parser-sys", "dep:serde_json", "hydradb-graph-slate/opencypher"]
+opencypher = ["dep:libcypher-parser-sys", "dep:serde_json", "dep:hydradb-graph-types", "dep:unicode-general-category", "hydradb-graph-slate/opencypher"]
 experimental-cypher-engine = ["hydradb-graph-slate/experimental-cypher-engine", "opencypher", "dep:hydradb-cypher-engine"]
 datafusion-cypher-engine = [
     "opencypher",
@@ -189,7 +198,7 @@ query-service-discovery = ["query-transport", "dep:reqwest"]
 client-api = ["query-transport", "hydradb-graph-slate/client-api"]
 query-telemetry = ["client-api", "dep:hydradb-query-telemetry"]
 bolt-server = ["client-api", "query-transport-tls", "dep:boltr", "dep:hydradb-bolt-server", "hydradb-protocol/bolt"]
-http-api = ["client-api", "query-transport-tls", "dep:axum", "dep:axum-server", "dep:tower-http"]
+http-api = ["client-api", "query-transport-tls", "dep:axum", "dep:axum-server", "dep:tower-http", "serde_json/raw_value"]
 public-client-protocols = ["bolt-server", "http-api"]
 server-runtime = [
     "public-client-protocols",
@@ -214,11 +223,7 @@ indexer-runtime = [
 
 # OTLP export, off by default and never enabled by another feature. Off, the
 # binaries still initialise telemetry and still emit JSON to stdout — they just
-# install no exporter, so a build without a collector is the normal build. This
-# is the one deviation from the telemetry crate design §1,
-# which claimed no root `[features]` entry would be needed: true of the library,
-# but the binaries are in this package, so shipping OTLP at all needs a switch
-# here. It is additive — no existing combination changes meaning.
+# install no exporter, so a build without a collector is the normal build.
 otlp = ["hydradb-telemetry/otlp"]
 
 [[bin]]
@@ -240,11 +245,6 @@ required-features = ["experimental-cypher-engine"]
 name = "fence_worker"
 path = "examples/fence_worker.rs"
 required-features = ["chaos-harness"]
-
-[[example]]
-name = "opencypher_tck_report"
-path = "query-language/cypher/examples/opencypher_tck_report.rs"
-required-features = ["opencypher"]
 
 [[example]]
 name = "query_bench"
@@ -310,6 +310,19 @@ name = "s3_bolt_benchmark_server"
 path = "examples/s3_bolt_benchmark_server.rs"
 required-features = ["server-runtime"]
 
+[[example]]
+name = "datafusion_rustfs_fixture"
+path = "examples/datafusion_rustfs_fixture.rs"
+required-features = ["datafusion-cypher-engine"]
+
+# SlateDB's deterministic simulation harness, for the write-concurrency
+# scenario (`just test-write-simulation`). Only builds with `--cfg dst`, so
+# ordinary test builds neither fetch it nor widen slatedb's features.
+[target.'cfg(dst)'.dev-dependencies]
+slatedb-dst = { git = "https://github.com/hydra-db/slatedb.git", rev = "dc109d0db774f8220366e9a766dccd3f4a335f05" }
+# The harness hands actors a `DbRand`; its `Rng` trait is rand 0.10.
+rand = "0.10.3"
+
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 pprof = { version = "0.15", optional = true, default-features = false, features = ["prost-codec"] }
 
@@ -346,6 +359,7 @@ foyer = { workspace = true }
 libc = { workspace = true }
 prometheus = { workspace = true }
 libcypher-parser-sys = { workspace = true, optional = true }
+unicode-general-category = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 rustls-pemfile = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
@@ -364,12 +378,13 @@ hydradb-placement = { path = "crates/placement" }
 hydradb-buddy-wal = { path = "crates/buddy-wal" }
 hydradb-graph-provider = { path = "crates/graph-provider", optional = true }
 hydradb-graph-slate = { path = "crates/graph-slate" }
+hydradb-cypher-numeric = { path = "crates/cypher-numeric" }
 hydradb-graph-types = { path = "crates/graph-types", optional = true }
 hydradb-scope = { path = "crates/scope" }
 # Owner-hint format and status codes in every build; the Bolt wire code only
 # with `bolt-server`, which turns on its `bolt` feature.
 hydradb-protocol = { path = "crates/protocol", default-features = false }
-# The Bolt connection session, shared with the turbolay proxy.
+# The Bolt connection session, shared with the HydraDB proxy.
 hydradb-bolt-server = { path = "crates/bolt-server", optional = true }
 hydradb-graph-plan = { path = "crates/graph-plan" }
 hydradb-cypher-engine = { path = "crates/cypher-engine", optional = true }
@@ -389,9 +404,9 @@ ulid = { workspace = true }
 hydradb-telemetry = { path = "crates/telemetry", optional = true }
 
 [dev-dependencies]
-hydradb-graph-slate = { path = "crates/graph-slate" }
+proptest = { workspace = true }
 slatedb-common = { workspace = true, features = ["test-util"] }
-# The engine parity matrix is JSON so a plain-stdlib reader can consume it
+# The  parity matrix is JSON so a plain-stdlib reader can consume it
 # too, which is how the AB client will read it once that coupling lands.
 # Dev-only: `json-properties` still owns the optional dependency for production
 # builds.

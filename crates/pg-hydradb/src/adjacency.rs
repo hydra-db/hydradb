@@ -8,18 +8,17 @@
 //! transaction's own writes.
 //!
 //! A hop reads only adjacency rows, from the covering index. Vertex rows are
-//! read when a query needs them: to order a layer that a limit cuts, so the
-//! traversal keeps the same vertices and edges a full load keeps, to check the
-//! vertices it reached exist, and to name them in the result. Each vertex's
-//! order key encodes `(sort_key, label, key)`, which compares as a full load's
-//! numbering does, and edge ids follow `(label, key)` among each vertex pair's
-//! parallel edges, so the vertices and edges kept at a limit are the same.
+//! read when a query needs them: to order vertices in a layer that a limit
+//! cuts, to check the vertices it reached exist, and to name them in the result.
+//! Each vertex's order key encodes `(sort_key, label, key)`. Edges rank by their own
+//! `(label, key)`, already loaded from the adjacency row, independently of
+//! their endpoints' sort keys.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use hydradb_pg_graph_core::{Direction, Edge, Expanded, GraphError, GraphRead, GraphSnapshot, Vertex};
 use hydradb_pg_graph_csr::{CsrGraph, Incident};
-use hydradb_pg_graph_query::{PathConfig, DEFAULT_PATH_LEN, MAX_PATH_LEN};
+use hydradb_pg_graph_query::{PathConfig, DEFAULT_PATH_LEN, MAX_SEARCH_BYTES, PATH_VERTEX_BYTES};
 use pgrx::{pg_sys, IntoDatum};
 use serde_json::{json, Value};
 
@@ -73,14 +72,14 @@ struct WorkCap {
 impl WorkCap {
     fn exceeded(&self, rows: u64) -> bool {
         let rows = if self.both { (self.earlier_rows + rows).div_ceil(2) } else { rows };
-        self.charged + rows > self.limit
+        self.charged.saturating_add(rows) > self.limit
     }
 
     /// native_paths' error for its visit past the limit.
     fn error(&self) -> GraphError {
         GraphError::LimitExceeded {
             operation: "native_path_edges",
-            actual: self.limit + 1,
+            actual: self.limit.saturating_add(1),
             limit: self.limit,
         }
     }
@@ -165,6 +164,14 @@ struct VertexEntry {
     details: Option<Details>,
 }
 
+/// An edge's stored identity and limit order: the C-collated table label's
+/// rank, then its typed key. Endpoint order is not part of edge identity.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct EdgeIdentity {
+    label: u16,
+    key: Key,
+}
+
 /// The error an exceeded byte budget raises, with what was loaded, as a full
 /// load reports it.
 fn budget_exceeded(byte_limit: usize, vertices: usize, edges: usize) -> GraphError {
@@ -191,8 +198,8 @@ pub struct AdjacencyGraph {
     vertex_entries: HashMap<i64, VertexEntry>,
     /// Edge id is the index.
     edges: Vec<Edge>,
-    edge_keys: Vec<(u16, Key)>,
-    edge_ids: HashMap<(u16, Key), i64>,
+    edge_keys: Vec<EdgeIdentity>,
+    edge_ids: HashMap<EdgeIdentity, i64>,
     /// Edge ids incident to a vertex, outgoing when the flag is set, in id order.
     lists: HashMap<(i64, bool), Vec<usize>>,
     /// Whether any edge table has a kind column.
@@ -291,11 +298,11 @@ impl AdjacencyGraph {
             return Err(source_error(format!("duplicate key {key} in vertex table {name}")));
         }
         if rows == 0 {
-            let edge = via.map(|id| self.edge_keys[id as usize].clone());
+            let edge = via.map(|id| &self.edge_keys[id as usize]);
             return Err(source_error(match edge {
-                Some((label, edge_key)) => format!(
-                    "edge {} {edge_key} refers to missing vertex {name} {key}",
-                    self.edge_labels[label as usize].name
+                Some(identity) => format!(
+                    "edge {} {} refers to missing vertex {name} {key}",
+                    self.edge_labels[identity.label as usize].name, identity.key
                 ),
                 None => format!("missing vertex {name} {key}"),
             }));
@@ -445,8 +452,7 @@ impl AdjacencyGraph {
         }
         struct Fetched {
             near: i64,
-            label: u16,
-            key: Key,
+            identity: EdgeIdentity,
             far: i64,
             kind: Option<String>,
             /// Not loaded before this lookup.
@@ -490,7 +496,8 @@ impl AdjacencyGraph {
                 let key = Key::parse(edge_labels[label as usize].kind, row.require(3)?)
                     .ok_or(GraphError::InconsistentGraph("edge key does not parse"))?;
                 let kind: Option<String> = row.get(5);
-                let new = !known.contains_key(&(label, key.clone()));
+                let identity = EdgeIdentity { label, key };
+                let new = !known.contains_key(&identity);
                 if new {
                     // Without a kind column, the edge's kind is a copy of its
                     // table's label, charged as a full load charges it. A kind
@@ -501,7 +508,7 @@ impl AdjacencyGraph {
                     } else {
                         field_limit("kind", kind_bytes)?
                     };
-                    new_bytes += EDGE_ROW_BYTES + field_limit("key", key_bytes(&key))? + 2 * INTEGER_BYTES + kind_size;
+                    new_bytes += EDGE_ROW_BYTES + field_limit("key", key_bytes(&identity.key))? + 2 * INTEGER_BYTES + kind_size;
                     if new_bytes > bytes_left {
                         return Err(budget_exceeded(byte_limit, vertices, edges + new_edges));
                     }
@@ -509,8 +516,7 @@ impl AdjacencyGraph {
                 }
                 fetched.push(Fetched {
                     near: row.require(1)?,
-                    label,
-                    key,
+                    identity,
                     far: row.require(4)?,
                     kind,
                     new,
@@ -522,18 +528,18 @@ impl AdjacencyGraph {
         // vertices arrives with the first load of either end, so ids order each
         // pair's parallel edges as a full load numbers them.
         let mut fresh = fetched.iter().filter(|edge| edge.new).collect::<Vec<_>>();
-        fresh.sort_unstable_by(|a, b| (a.label, &a.key).cmp(&(b.label, &b.key)));
-        fresh.dedup_by(|a, b| a.label == b.label && a.key == b.key);
+        fresh.sort_unstable_by(|a, b| a.identity.cmp(&b.identity));
+        fresh.dedup_by(|a, b| a.identity == b.identity);
         for edge in fresh {
             let (source, target) = if outgoing { (edge.near, edge.far) } else { (edge.far, edge.near) };
             // As at fetch time: the table's label when there is no kind.
             let kind_size = match &edge.kind {
                 Some(kind) => field_limit("kind", kind.len())?,
-                None => self.edge_labels[edge.label as usize].name.len(),
+                None => self.edge_labels[edge.identity.label as usize].name.len(),
             };
-            self.charge(EDGE_ROW_BYTES + field_limit("key", key_bytes(&edge.key))? + 2 * INTEGER_BYTES + kind_size)?;
+            self.charge(EDGE_ROW_BYTES + field_limit("key", key_bytes(&edge.identity.key))? + 2 * INTEGER_BYTES + kind_size)?;
             let id = self.edges.len() as i64;
-            let (source_label, target_label) = self.edge_ends[edge.label as usize];
+            let (source_label, target_label) = self.edge_ends[edge.identity.label as usize];
             self.add_vertex(edge.far, if outgoing { target_label } else { source_label }, Some(id))?;
             self.edges.push(Edge {
                 id,
@@ -542,17 +548,14 @@ impl AdjacencyGraph {
                 kind: edge
                     .kind
                     .clone()
-                    .unwrap_or_else(|| self.edge_labels[edge.label as usize].name.clone()),
+                    .unwrap_or_else(|| self.edge_labels[edge.identity.label as usize].name.clone()),
             });
-            self.edge_keys.push((edge.label, edge.key.clone()));
-            self.edge_ids.insert((edge.label, edge.key.clone()), id);
+            self.edge_keys.push(edge.identity.clone());
+            self.edge_ids.insert(edge.identity.clone(), id);
         }
         let mut lists = HashMap::<i64, Vec<usize>>::new();
         for edge in &fetched {
-            lists
-                .entry(edge.near)
-                .or_default()
-                .push(self.edge_ids[&(edge.label, edge.key.clone())] as usize);
+            lists.entry(edge.near).or_default().push(self.edge_ids[&edge.identity] as usize);
         }
         for id in missing {
             let mut list = lists.remove(&id).unwrap_or_default();
@@ -580,8 +583,8 @@ impl AdjacencyGraph {
 
     /// `{"label", "key"}` of an edge.
     pub fn edge_name(&self, id: i64) -> Value {
-        let (label, key) = &self.edge_keys[id as usize];
-        json!({ "label": self.edge_labels[*label as usize].name, "key": key.to_json() })
+        let identity = &self.edge_keys[id as usize];
+        json!({ "label": self.edge_labels[identity.label as usize].name, "key": identity.key.to_json() })
     }
 
     /// Loads a frontier's edges in `direction`, stopping with the path search's
@@ -617,7 +620,7 @@ impl AdjacencyGraph {
             Some(_) => return Ok(()),
         };
         let max_len = config.max_depth.unwrap_or(DEFAULT_PATH_LEN);
-        if max_len > MAX_PATH_LEN || !(1..=10_000_000).contains(&config.max_edge_visits) {
+        if config.max_edge_visits == 0 || !(1..=MAX_SEARCH_BYTES).contains(&config.max_search_bytes) {
             return Ok(());
         }
         let limit = config.max_edge_visits;
@@ -644,7 +647,7 @@ impl AdjacencyGraph {
             }
             Ok(())
         };
-        let max_len = max_len as usize;
+        let max_len = usize::try_from(max_len).unwrap_or(usize::MAX);
         let kinds = config.edge_kinds.iter().map(String::as_str).collect::<HashSet<_>>();
         let far = |vertex: i64, edge: &Edge| if edge.source == vertex { edge.target } else { edge.source };
         // native_paths makes one breadth-first pass: back from the targets
@@ -680,7 +683,7 @@ impl AdjacencyGraph {
                     if !kinds.is_empty() && !kinds.contains(edge.kind.as_str()) {
                         continue;
                     }
-                    // As native_paths counts them against max_candidates:
+                    // As native_paths charges them to max_search_bytes:
                     // only the vertices it will expand.
                     let neighbour = far(vertex, edge);
                     if depth + 1 < max_len && seen.insert(neighbour) {
@@ -688,7 +691,9 @@ impl AdjacencyGraph {
                     }
                 }
             }
-            if seen.len() > config.max_candidates {
+            // native_paths charges at least this much for these vertices, so
+            // past the budget it fails; loading more would be wasted.
+            if seen.len().saturating_mul(PATH_VERTEX_BYTES) > config.max_search_bytes {
                 break;
             }
             frontier = next;
@@ -781,6 +786,12 @@ impl GraphRead for AdjacencyGraph {
 
     fn edge(&self, id: i64) -> Option<&Edge> {
         self.edges.get(usize::try_from(id).ok()?)
+    }
+
+    fn edge_order_key(&self, edge: &Edge) -> Result<impl Ord + '_, GraphError> {
+        self.edge_keys
+            .get(usize::try_from(edge.id).map_err(|_| GraphError::InconsistentGraph("an edge to order has a negative id"))?)
+            .ok_or(GraphError::InconsistentGraph("an edge to order has no key"))
     }
 
     fn load_edges(&mut self, ids: &[i64], direction: Direction) -> Result<(), GraphError> {

@@ -1,11 +1,10 @@
 use crate::*;
 use slatedb::bytes::Bytes;
-use slatedb::config::{ReadOptions, ScanOptions, WriteOptions};
+
+use slatedb::config::{ReadOptions, ScanOptions, TracingOptions, WriteOptions};
 use slatedb::DbTransaction;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
-
-const GRAPH_WRITE_LANES: usize = 64;
 
 pub async fn read_txn_remote(txn: &DbTransaction, key: &str) -> Result<Option<Bytes>> {
     txn.mark_read([key.as_bytes()])?;
@@ -119,49 +118,26 @@ pub async fn out_segment_edges_for_src_txn(
 
 pub async fn read_counter_txn(txn: &DbTransaction, key: &str) -> Result<u64> {
     match read_txn_remote(txn, key).await? {
-        Some(value) => decode_u64(key, &value),
+        Some(value) => crate::counter::decode_counter(key, &value),
         None => Ok(0),
     }
 }
 
-pub async fn next_epoch_txn(txn: &DbTransaction, cell_id: &str) -> Result<StorageSequence> {
-    txn.seqnum().checked_add(1).ok_or_else(|| GraphError::CorruptValue {
-        key: format!("cell/{cell_id}/storage_sequence"),
-        reason: "SlateDB storage sequence overflow".to_string(),
-    })
+pub async fn commit_txn_strict(txn: ScopeTxn, await_durable: bool) -> Result<()> {
+    txn.commit(await_durable).await.map(|_| ())
 }
 
-pub async fn commit_txn_strict(txn: DbTransaction, await_durable: bool) -> Result<()> {
-    commit_txn_strict_with_sequence(txn, await_durable).await.map(|_| ())
+pub async fn commit_txn_strict_with_sequence(txn: ScopeTxn, await_durable: bool) -> Result<Option<crate::StorageSequence>> {
+    txn.commit(await_durable).await
 }
 
-pub async fn commit_txn_strict_with_sequence(txn: DbTransaction, await_durable: bool) -> Result<Option<crate::StorageSequence>> {
-    let sequence = txn.seqnum().checked_add(1).ok_or_else(|| GraphError::CorruptValue {
-        key: "storage_sequence".to_string(),
-        reason: "SlateDB storage sequence overflow".to_string(),
-    })?;
-    #[cfg(feature = "datafusion-cypher-engine")]
-    crate::provider::mutation::stage_legacy_statement_receipt(&txn, sequence).await?;
-    let options = WriteOptions { seqnum: sequence };
-    if await_durable {
-        if let Some(pipeline) = crate::write_pipeline::current() {
-            return pipeline.commit_local(txn, sequence).await;
-        }
-    }
-    let handle = txn.commit_with_options(&options).await?;
-    let Some(handle) = handle else {
-        return Ok(None);
-    };
-    if await_durable {
-        // Outside a pipeline a foreground write waits here under its graph
-        // permit. Maintenance commits without a permit land here too.
-        let _durability = crate::core::memory_diagnostics::MemoryDiagnosticGuard::new(
-            crate::core::memory_diagnostics::MemoryStage::ShardWriteDurabilityInline,
-            0,
-        );
-        handle.await_durable().await?;
-    }
-    Ok(Some(handle.seqnum()))
+/// Options that commit at exactly `sequence`. Built from `Default` because
+/// SlateDB's `cfg(dst)` builds add a field (see `just test-write-simulation`).
+#[allow(clippy::field_reassign_with_default, reason = "the field set differs under cfg(dst)")]
+pub fn pinned_write_options(sequence: StorageSequence) -> WriteOptions {
+    let mut options = WriteOptions::default();
+    options.seqnum = sequence;
+    options
 }
 
 pub fn remote_read_options() -> ReadOptions {
@@ -171,7 +147,7 @@ pub fn remote_read_options() -> ReadOptions {
     }
 }
 
-const MAX_CACHED_REMOTE_ITEMS: u64 = 1_024;
+pub(crate) const MAX_CACHED_REMOTE_ITEMS: u64 = 1_024;
 
 pub fn remote_read_options_for_expected_items(expected_items: u64) -> ReadOptions {
     let mut options = remote_read_options();
@@ -183,6 +159,21 @@ pub fn remote_scan_options() -> ScanOptions {
     ScanOptions::default()
         .with_durability_filter(crate::write_pipeline::read_durability())
         .with_cache_blocks(false)
+}
+
+/// [`remote_scan_options`] with SlateDB's read tracing on: the scan opens a
+/// `slatedb.read` span, and under it one span for each filter, index and
+/// block read of each SST it touches, carrying the SST id and level. The
+/// spans hold no keys and no values. `read` labels them with the caller's
+/// name for the scan; SlateDB calls that label `trace_id`, but it is not the
+/// trace's id -- the spans already belong to the trace of the span they are
+/// opened under.
+///
+/// A scan that never returns otherwise looks the same from outside whichever
+/// SST read it is waiting on. Each traced scan costs a handful of spans per
+/// SST, so this is for a scan under investigation, not a default.
+pub fn remote_scan_options_traced(read: &'static str) -> ScanOptions {
+    remote_scan_options().with_tracing_options(Some(TracingOptions::new(read)))
 }
 
 /// A full scan of one key range (every counter, label member or edge row of a
@@ -851,6 +842,26 @@ pub fn encode_out_edge_segment_records(destinations: &[VertexId]) -> Vec<u8> {
     value
 }
 
+/// Splits a tab-separated idempotency record and checks its tag and field count.
+///
+/// Every idempotency record is one UTF-8 line of `N` tab-separated fields whose
+/// first field names the layout. Callers keep their own conflict checks and
+/// field parsing; this only rejects a value that is not a `tag` record at all.
+fn split_idempotency_record<'a, const N: usize>(key: &str, tag: &str, value: &'a [u8]) -> Result<[&'a str; N]> {
+    let text = std::str::from_utf8(value).map_err(|err| GraphError::CorruptValue {
+        key: key.to_string(),
+        reason: err.to_string(),
+    })?;
+    let parts: Vec<&str> = text.trim_end_matches('\n').split('\t').collect();
+    match <[&str; N]>::try_from(parts) {
+        Ok(parts) if parts[0] == tag => Ok(parts),
+        _ => Err(GraphError::CorruptValue {
+            key: key.to_string(),
+            reason: format!("expected {tag} record with {N} fields"),
+        }),
+    }
+}
+
 pub fn encode_segment_compaction_idempotency(idempotency_key: &str, result: &SegmentCompactionResult) -> Vec<u8> {
     format!(
         "segment_compact1\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -871,17 +882,7 @@ pub fn decode_segment_compaction_idempotency(
     compacted_through_epoch: StorageSequence,
     value: &[u8],
 ) -> Result<SegmentCompactionResult> {
-    let text = std::str::from_utf8(value).map_err(|err| GraphError::CorruptValue {
-        key: key.to_string(),
-        reason: err.to_string(),
-    })?;
-    let parts: Vec<&str> = text.trim_end_matches('\n').split('\t').collect();
-    if parts.len() != 8 || parts[0] != "segment_compact1" {
-        return Err(GraphError::CorruptValue {
-            key: key.to_string(),
-            reason: "expected segment_compact1 record with 8 fields".to_string(),
-        });
-    }
+    let parts: [&str; 8] = split_idempotency_record(key, "segment_compact1", value)?;
     if parts[7] != idempotency_key {
         return Err(GraphError::IdempotencyConflict {
             operation: "segment-compact",
@@ -1112,17 +1113,7 @@ pub fn encode_relationship_create_idempotency(mutation: &EdgeMutation, fingerpri
 }
 
 pub fn decode_bulk_import_idempotency(key: &str, idempotency_key: &str, fingerprint: u64, value: &[u8]) -> Result<BulkImportResult> {
-    let text = std::str::from_utf8(value).map_err(|err| GraphError::CorruptValue {
-        key: key.to_string(),
-        reason: err.to_string(),
-    })?;
-    let parts: Vec<&str> = text.trim_end_matches('\n').split('\t').collect();
-    if parts.len() != 7 || parts[0] != "bulk_import1" {
-        return Err(GraphError::CorruptValue {
-            key: key.to_string(),
-            reason: "expected bulk_import1 record with 7 fields".to_string(),
-        });
-    }
+    let parts: [&str; 7] = split_idempotency_record(key, "bulk_import1", value)?;
     if parts[6] != idempotency_key {
         return Err(GraphError::IdempotencyConflict {
             operation: "bulk-import",
@@ -1151,17 +1142,7 @@ pub fn decode_relationship_import_idempotency(
     fingerprint: u64,
     value: &[u8],
 ) -> Result<RelationshipImportResult> {
-    let text = std::str::from_utf8(value).map_err(|err| GraphError::CorruptValue {
-        key: key.to_string(),
-        reason: err.to_string(),
-    })?;
-    let parts: Vec<&str> = text.trim_end_matches('\n').split('\t').collect();
-    if parts.len() != 9 || parts[0] != "relationship_import1" {
-        return Err(GraphError::CorruptValue {
-            key: key.to_string(),
-            reason: "expected relationship_import1 record with 9 fields".to_string(),
-        });
-    }
+    let parts: [&str; 9] = split_idempotency_record(key, "relationship_import1", value)?;
     // Split from one `||` into two arms so the reason can name which half
     // failed. The second is the signature of a caller whose keys are not
     // derived from what it is writing: the key replayed, a stored result came
@@ -1210,17 +1191,7 @@ pub fn decode_vertex_create_idempotency(
     fingerprint: u64,
     value: &[u8],
 ) -> Result<VertexCreateResult> {
-    let text = std::str::from_utf8(value).map_err(|err| GraphError::CorruptValue {
-        key: key.to_string(),
-        reason: err.to_string(),
-    })?;
-    let parts: Vec<&str> = text.trim_end_matches('\n').split('\t').collect();
-    if parts.len() != 5 || parts[0] != "vertex_create1" {
-        return Err(GraphError::CorruptValue {
-            key: key.to_string(),
-            reason: "expected vertex_create1 record with 5 fields".to_string(),
-        });
-    }
+    let parts: [&str; 5] = split_idempotency_record(key, "vertex_create1", value)?;
     if parse_u64(key, parts[2], "fingerprint")? != fingerprint || parts[3] != cell_id || parse_u64(key, parts[4], "vertex_id")? != vertex_id
     {
         return Err(GraphError::IdempotencyConflict {
@@ -1241,17 +1212,7 @@ pub fn decode_relationship_create_idempotency(
     fingerprint: u64,
     value: &[u8],
 ) -> Result<RelationshipCreateResult> {
-    let text = std::str::from_utf8(value).map_err(|err| GraphError::CorruptValue {
-        key: key.to_string(),
-        reason: err.to_string(),
-    })?;
-    let parts: Vec<&str> = text.trim_end_matches('\n').split('\t').collect();
-    if parts.len() != 10 || parts[0] != "relationship_create1" {
-        return Err(GraphError::CorruptValue {
-            key: key.to_string(),
-            reason: "expected relationship_create1 record with 10 fields".to_string(),
-        });
-    }
+    let parts: [&str; 10] = split_idempotency_record(key, "relationship_create1", value)?;
     if parse_u64(key, parts[5], "fingerprint")? != fingerprint
         || parts[6] != mutation.cell_id
         || parts[7] != mutation.edge_type
@@ -1273,17 +1234,7 @@ pub fn decode_relationship_create_idempotency(
 }
 
 pub fn decode_delete_idempotency(key: &str, mutation: &EdgeMutation, value: &[u8]) -> Result<DeleteResult> {
-    let text = std::str::from_utf8(value).map_err(|err| GraphError::CorruptValue {
-        key: key.to_string(),
-        reason: err.to_string(),
-    })?;
-    let parts: Vec<&str> = text.trim_end_matches('\n').split('\t').collect();
-    if parts.len() != 7 || parts[0] != "graph-delete-idempotency-v1" {
-        return Err(GraphError::CorruptValue {
-            key: key.to_string(),
-            reason: "expected graph-delete-idempotency-v1 record with 7 fields".to_string(),
-        });
-    }
+    let parts: [&str; 7] = split_idempotency_record(key, "graph-delete-idempotency-v1", value)?;
     ensure_idempotent_edge(key, "delete", mutation, &parts[3..7])?;
     let deleted = decode_bool_flag(key, parts[2], "deleted")?;
     Ok(DeleteResult {
@@ -1298,17 +1249,7 @@ pub fn decode_relationship_delete_idempotency(
     relationship_id: RelationshipId,
     value: &[u8],
 ) -> Result<DeleteResult> {
-    let text = std::str::from_utf8(value).map_err(|err| GraphError::CorruptValue {
-        key: key.to_string(),
-        reason: err.to_string(),
-    })?;
-    let parts: Vec<&str> = text.trim_end_matches('\n').split('\t').collect();
-    if parts.len() != 8 || parts[0] != "relationship_delete1" {
-        return Err(GraphError::CorruptValue {
-            key: key.to_string(),
-            reason: "expected relationship_delete1 record with 8 fields".to_string(),
-        });
-    }
+    let parts: [&str; 8] = split_idempotency_record(key, "relationship_delete1", value)?;
     if parts[3] != mutation.cell_id
         || parts[4] != mutation.edge_type
         || parse_u64(key, parts[5], "src")? != mutation.src
@@ -1334,17 +1275,7 @@ pub fn decode_vertex_delete_idempotency(
     idempotency_key: &str,
     value: &[u8],
 ) -> Result<VertexDeleteResult> {
-    let text = std::str::from_utf8(value).map_err(|err| GraphError::CorruptValue {
-        key: key.to_string(),
-        reason: err.to_string(),
-    })?;
-    let parts: Vec<&str> = text.trim_end_matches('\n').split('\t').collect();
-    if parts.len() != 7 || parts[0] != "vertex_delete1" {
-        return Err(GraphError::CorruptValue {
-            key: key.to_string(),
-            reason: "expected vertex_delete1 record with 7 fields".to_string(),
-        });
-    }
+    let parts: [&str; 7] = split_idempotency_record(key, "vertex_delete1", value)?;
     if parts[5] != cell_id || parse_u64(key, parts[6], "vertex_id")? != vertex_id {
         return Err(GraphError::IdempotencyConflict {
             operation: "vertex-delete",
@@ -1361,17 +1292,7 @@ pub fn decode_vertex_delete_idempotency(
 }
 
 pub fn decode_cell_drop_idempotency(key: &str, cell_id: &str, idempotency_key: &str, value: &[u8]) -> Result<GraphCellDropResult> {
-    let text = std::str::from_utf8(value).map_err(|err| GraphError::CorruptValue {
-        key: key.to_string(),
-        reason: err.to_string(),
-    })?;
-    let parts: Vec<&str> = text.trim_end_matches('\n').split('\t').collect();
-    if parts.len() != 7 || parts[0] != "cell_drop1" {
-        return Err(GraphError::CorruptValue {
-            key: key.to_string(),
-            reason: "expected cell_drop1 record with 7 fields".to_string(),
-        });
-    }
+    let parts: [&str; 7] = split_idempotency_record(key, "cell_drop1", value)?;
     if parts[5] != cell_id || parts[6] != idempotency_key {
         return Err(GraphError::IdempotencyConflict {
             operation: "cell-drop",
@@ -1388,17 +1309,7 @@ pub fn decode_cell_drop_idempotency(key: &str, cell_id: &str, idempotency_key: &
 }
 
 pub fn decode_commit_idempotency(key: &str, mutation: &EdgeMutation, value: &[u8]) -> Result<CommitResult> {
-    let text = std::str::from_utf8(value).map_err(|err| GraphError::CorruptValue {
-        key: key.to_string(),
-        reason: err.to_string(),
-    })?;
-    let parts: Vec<&str> = text.trim_end_matches('\n').split('\t').collect();
-    if parts.len() != 7 || parts[0] != "graph-commit-idempotency-v1" {
-        return Err(GraphError::CorruptValue {
-            key: key.to_string(),
-            reason: "expected graph-commit-idempotency-v1 record with 7 fields".to_string(),
-        });
-    }
+    let parts: [&str; 7] = split_idempotency_record(key, "graph-commit-idempotency-v1", value)?;
     ensure_idempotent_edge(key, "create", mutation, &parts[3..7])?;
     let already_existed = decode_bool_flag(key, parts[2], "already_existed")?;
     Ok(CommitResult {
@@ -1565,15 +1476,6 @@ pub fn bulk_import_chunk_order(src: VertexId, dst: VertexId) -> u64 {
 
 pub fn segment_compaction_idempotency_operation(edge_type: &str, src: VertexId) -> String {
     format!("segment-compact-{edge_type}-{src:020}")
-}
-
-pub fn writer_lane_index(cell_id: &str) -> usize {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in cell_id.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    (hash as usize) % GRAPH_WRITE_LANES
 }
 
 pub fn graph_now_millis() -> u64 {

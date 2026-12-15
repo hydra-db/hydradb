@@ -1,6 +1,6 @@
 //! `WITH` as a scope and projection boundary.
 //!
-//! These are positive correctness tests, not
+//!  Workstream 8. These are positive correctness tests, not
 //! differential ones, and that distinction is the point: legacy supports
 //! exactly one form of `WITH` - bare identifiers covering every in-scope
 //! binding - and treats even that as a no-op contributing nothing to the plan.

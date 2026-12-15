@@ -91,6 +91,15 @@ fn estimate_into(plan: &GraphPhysicalPlan, statistics: &dyn StatisticsProvider, 
             })
         }
         GraphPhysicalPlan::RelationshipPropertyRangeProbe { .. } | GraphPhysicalPlan::RelationshipTypeProbe { .. } => input,
+        // At most the window, and never more than the plan it replaced.
+        GraphPhysicalPlan::OrderedNeighborPage { skip, limit, .. } => {
+            let skip = match skip {
+                Some(skip) => constant_count(skip)?,
+                None => 0,
+            };
+            let window = constant_count(limit)?.saturating_add(skip);
+            Some(inputs.get(1).copied().flatten().map_or(window, |rows| rows.min(window)))
+        }
         GraphPhysicalPlan::Expand {
             input: source,
             relationship_types,

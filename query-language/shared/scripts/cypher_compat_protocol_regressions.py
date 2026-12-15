@@ -21,6 +21,8 @@ CASES = (
     case("boolean_case", "RETURN CASE (1=1) WHEN true THEN 'yes' ELSE 'no' END AS answer", [["yes"]]),
     case("boolean_case_reverse", "RETURN CASE true WHEN (1=1) THEN 'yes' ELSE 'no' END AS answer", [["yes"]]),
     case("bare_nested_count", "RETURN count(*)+1 AS answer", [[2]]),
+    case("entity_scalar_count_distinct", "MATCH (n:Entity {entity_id:'alpha'}) UNWIND [n,n.id] AS x RETURN count(DISTINCT x) AS answer", [[2]]),
+    case("entity_scalar_with_distinct", "MATCH (n:Entity {entity_id:'alpha'}) UNWIND [n,n.id] AS x WITH DISTINCT x RETURN count(x) AS answer", [[2]]),
     case("numeric_distinct", "UNWIND [1,1.0,2,2.0] AS x RETURN count(DISTINCT x) AS answer", [[2]]),
     case("float_spelling_distinct", "UNWIND [1.0,1.00] AS x RETURN count(DISTINCT x) AS answer", [[1]]),
     case("literal_unwind", "UNWIND [3,1,2] AS x RETURN x AS answer ORDER BY x", [[1], [2], [3]]),

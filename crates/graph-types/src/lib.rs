@@ -6,6 +6,7 @@
 mod arrow;
 mod codec;
 mod identity;
+mod order;
 mod semantics;
 mod value;
 
@@ -17,6 +18,7 @@ pub use codec::{decode_value, encode_value, encode_value_stable, CodecError, Cyp
 pub use identity::{
     NodeId, Path, PathError, PathRelationship, RelationshipId, RelationshipIdentity, RelationshipRef, TraversalOrientation,
 };
+pub use order::{cypher_order_cmp, encode_order_key, encode_string_order_key, OrderKeyError};
 pub use semantics::{hash_semantic, semantic_cmp, semantic_eq, semantic_eq_three_valued, semantic_list_membership};
 pub use value::{
     CypherTemporal, CypherValue, DateTimeValue, DateValue, DurationValue, ExtensionValue, LocalDateTimeValue, LocalTimeValue, MapValue,

@@ -27,7 +27,9 @@ pub(super) fn execute<'a>(
                 if let Some(row) = bound_seed_row(seed, binding, labels) {
                     return Ok(row);
                 }
-                let id = vertex_id_value(value)?;
+                let Some(id) = crate::model::vertex_id_from_scalar(&value.value) else {
+                    return Ok(Vec::new());
+                };
                 let rows = scan_vertex_point_rows(read, binding, labels, vec![id], row_limit).await?;
                 merge_seed_rows(rows, seed)
             }
@@ -38,7 +40,10 @@ pub(super) fn execute<'a>(
                     }
                     // Membership candidates were already normalized by the provider.
                     // Keep the existing batched request for ordinary IN/OR scans.
-                    let ids = values.iter().map(vertex_id_value).collect::<EngineResult<Vec<_>>>()?;
+                    let ids = values
+                        .iter()
+                        .filter_map(|value| crate::model::vertex_id_from_scalar(&value.value))
+                        .collect();
                     let rows = scan_vertex_point_rows(read, binding, labels, ids, row_limit).await?;
                     return merge_seed_rows(rows, seed);
                 }
@@ -49,7 +54,9 @@ pub(super) fn execute<'a>(
                 let mut rows = Vec::new();
                 for value in values {
                     read.checkpoint("cypher_vertex_lookup_id")?;
-                    let id = vertex_id_value(value)?;
+                    let Some(id) = crate::model::vertex_id_from_scalar(&value.value) else {
+                        continue;
+                    };
                     let found = scan_vertex_point_rows(read, binding, labels, vec![id], None).await?;
                     rows.extend(merge_seed_rows(found, seed)?);
                     read.check_intermediate_rows("cypher_point_scan_intermediate_rows", rows.len())?;
@@ -178,7 +185,7 @@ pub(super) fn execute<'a>(
                     let accepted = labels.iter().all(|label| vertex.labels.contains(label.as_str()))
                         && matches!(
                             vertex.properties.get(request.property.as_str()),
-                            Some(value) if request.accepts(value)
+                            Some(value) if request.accepts(value)?
                         )
                         && residual_accepts(residual.as_ref(), binding, vertex)?;
                     return Ok(accepted.then(|| seed.cloned()).flatten().into_iter().collect());
@@ -254,7 +261,7 @@ pub(super) fn execute<'a>(
                         if !labels.iter().all(|label| vertex.labels.contains(label.as_str()))
                             || !matches!(
                                 vertex.properties.get(request.property.as_str()),
-                                Some(value) if request.accepts(value)
+                                Some(value) if request.accepts(value)?
                             )
                         {
                             continue;
@@ -728,7 +735,7 @@ async fn range_seek_rows(read: &mut dyn GraphRead, range: RangeSeek<'_>) -> Engi
             if !range.labels.iter().all(|label| vertex.labels.contains(label.as_str()))
                 || !matches!(
                     vertex.properties.get(request.property.as_str()),
-                    Some(value) if request.accepts(value)
+                    Some(value) if request.accepts(value)?
                 )
             {
                 continue;
@@ -870,7 +877,7 @@ pub(super) async fn count_range_seek(read: &mut dyn GraphRead, count: &CountOnly
         let accepted = page.entries.into_iter().try_fold(0_u64, |accepted, (id, value)| {
             read.checkpoint("cypher_range_count_entry")?;
             // Defensive, as for the seek: a backend may return a superset.
-            if !request.accepts(&value) {
+            if !request.accepts(&value)? {
                 return Ok::<_, EngineError>(accepted);
             }
             let vertex = row.vertices.get_mut(binding).expect("the counted binding is bound");
@@ -1197,14 +1204,18 @@ async fn ordered_seed_rows(
         let hydrated = hydrate_rows(read, binding, labels, batch.to_vec(), None, Some(residual)).await?;
         // Hydration applied the labels and the residual; the window bounds
         // the scan would have enforced are still owed.
-        kept.extend(hydrated.into_iter().filter(|row| {
-            row.vertices.get(binding).is_some_and(|vertex| {
-                matches!(
-                    vertex.properties.get(request.property.as_str()),
-                    Some(value) if request.accepts(value)
-                )
-            })
-        }));
+        for row in hydrated {
+            let Some(value) = row
+                .vertices
+                .get(binding)
+                .and_then(|vertex| vertex.properties.get(request.property.as_str()))
+            else {
+                continue;
+            };
+            if request.accepts(value)? {
+                kept.push(row);
+            }
+        }
         kept = rank_seed_rows(kept, binding, items, request.ascending)?;
         truncate_to_limit(&mut kept, Some(target));
     }

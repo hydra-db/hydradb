@@ -1,6 +1,9 @@
 [package]
+license = "Elastic-2.0"
 name = "hydradb-telemetry"
-version = "0.1.0"
+# Inherited so `BUILD_INFO.package_version` is the release version; see the
+# root `[workspace.package]`.
+version.workspace = true
 edition = "2021"
 rust-version = "1.99"
 description = "OpenTelemetry logs and traces for the HydraDB graph-node and graph-indexer binaries"
@@ -9,9 +12,7 @@ publish = false
 # No dependency on `hydradb`, and the kernel must not gain one on
 # this crate. The kernel emits through the plain `tracing` facade, which is a
 # no-op with no subscriber installed; this crate owns only the *subscriber*
-# side. Keeping the arrow pointing this way is what lets OTel land without
-# touching a single `[features]` entry in the root manifest — see
-# the telemetry crate design §1.
+# side.
 #
 # `tracing` and `tracing-subscriber` are inherited from the root
 # `[workspace.dependencies]` so this crate cannot drift from the kernel.

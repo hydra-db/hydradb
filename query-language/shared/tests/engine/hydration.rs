@@ -1,5 +1,5 @@
 //! A request hydrates each vertex at most once, however many operators and
-//! rows reach it. Proven with the hydrated-vertices counter and the
+//! rows reach it. Proven with the  hydrated-vertices counter and the
 //! backend's own request log.
 
 mod common;

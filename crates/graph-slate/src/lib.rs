@@ -1,13 +1,19 @@
 pub mod cancellation;
 pub mod core;
+pub mod counter;
 pub mod keys;
 pub mod locality;
 pub mod prefix_filter;
-#[cfg(feature = "datafusion-cypher-engine")]
+#[cfg(feature = "opencypher")]
 mod property;
 #[cfg(feature = "datafusion-cypher-engine")]
 pub mod provider;
+pub mod relationship_ids;
+pub mod scope_txn;
+pub mod sequencer;
 pub mod sparse_kernel;
+
+pub mod topology_marks;
 pub mod write_pipeline;
 pub use cancellation::QueryCancellationToken;
 pub use core::cache_observe::*;
@@ -30,8 +36,10 @@ pub use codec::*;
 use slatedb::DbTransaction;
 pub mod write;
 pub use core::lifecycle;
-#[cfg(feature = "datafusion-cypher-engine")]
+pub use counter::{add_counter_txn, decode_counter, decrement_counter_txn, increment_counter_txn};
+#[cfg(feature = "opencypher")]
 pub use property::{property_to_cypher, storage_property};
 #[cfg(feature = "datafusion-cypher-engine")]
 pub use provider::SlateGraphReadView;
+pub use scope_txn::ScopeTxn;
 pub use write::*;

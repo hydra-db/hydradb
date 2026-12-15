@@ -128,6 +128,7 @@ pub struct ObjectStoreBoltRoutingTableProvider {
     routing_ttl_secs: i64,
     writer_leases: Option<Arc<ObjectStoreWriterLeaseDirectory>>,
     read_routing: BoltReadRouting,
+    discovery_address: Option<String>,
 }
 
 impl ObjectStoreBoltRoutingTableProvider {
@@ -156,7 +157,14 @@ impl ObjectStoreBoltRoutingTableProvider {
             routing_ttl_secs,
             writer_leases: None,
             read_routing: BoltReadRouting::default(),
+            discovery_address: None,
         })
+    }
+
+    /// Advertise a stable router for rediscovery while preserving per-node data routes.
+    pub fn with_discovery_address(mut self, address: Option<String>) -> Self {
+        self.discovery_address = address;
+        self
     }
 
     pub fn with_writer_lease_directory(mut self, writer_leases: Arc<ObjectStoreWriterLeaseDirectory>) -> Self {
@@ -282,7 +290,13 @@ impl BoltRoutingTableProvider for ObjectStoreBoltRoutingTableProvider {
             BoltRoutingTable::new(
                 self.routing_ttl_secs,
                 vec![
-                    BoltRoutingServer::new("ROUTE", live_addresses)?,
+                    BoltRoutingServer::new(
+                        "ROUTE",
+                        match &self.discovery_address {
+                            Some(address) => vec![address.clone()],
+                            None => live_addresses,
+                        },
+                    )?,
                     BoltRoutingServer::new("READ", read_addresses)?,
                     BoltRoutingServer::new("WRITE", [writer])?,
                 ],

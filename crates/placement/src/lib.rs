@@ -23,7 +23,7 @@
 //! # The modules
 //!
 //! [`addresses`] is the configured membership, `node-id=host:port,...`, parsed
-//! the same way by graph-node and the turbolay proxy.
+//! the same way by graph-node and the HydraDB proxy.
 //!
 //! [`hash`] is the frozen rendezvous score — pure functions over `&str`, and a
 //! wire format: changing the key encoding, the finalizer or the tie-break
@@ -56,7 +56,7 @@
 //!
 //! `store` (default) builds [`heartbeat`], [`cell_writer`] and [`liveness`],
 //! which need the object store. Without it only [`hash`] and [`addresses`] are
-//! built, which is what the turbolay proxy links: the same frozen score and
+//! built, which is what the HydraDB proxy links: the same frozen score and
 //! the same node list, no slatedb.
 
 pub mod addresses;

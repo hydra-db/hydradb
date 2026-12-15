@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tower_http::cors::{AllowOrigin, CorsLayer};
+use ulid::Ulid;
 
 use super::service::{
     ClientBookmark, ClientQueryCredentials, ClientQueryPage, ClientQueryRequest, ClientQueryService, ClientQuerySession, ClientQueryTarget,
@@ -27,29 +27,26 @@ use super::service::{
 };
 use crate::QueryFailureReason;
 use crate::{
-    GqlStatusReport, GraphError, GraphScope, QueryCursorToken, QueryFloat, QueryParameterValue, QueryPath,
-    QueryTransportConnectionIdentity, QueryTransportTlsServerConfigProvider, QueryValue, Result, VertexPropertyValue,
+    GqlStatusReport, GraphError, GraphScope, NamespacePath, QueryCursorToken, QueryFloat, QueryParameterValue, QueryPath,
+    QueryTransportConnectionIdentity, QueryTransportTlsServerConfigProvider, QueryValue, Result, VertexPropertyInteger, VertexPropertyList,
+    VertexPropertyValue,
 };
-#[cfg(feature = "datafusion-cypher-engine")]
+#[cfg(feature = "opencypher")]
 use hydradb_graph_types::{decode_value, CypherValue, RelationshipIdentity, RelationshipRef};
 
-use hydradb_scope::http::{HttpScopeError, GRAPH_NAMESPACE_HEADER};
+use hydradb_scope::http::GRAPH_NAMESPACE_HEADER;
 const NDJSON_CONTENT_TYPE: &str = "application/x-ndjson";
 const DEFAULT_HTTP_MAX_BODY_BYTES: usize = 1024 * 1024;
 const DEFAULT_HTTP_PAGE_SIZE: usize = 256;
 const DEFAULT_HTTP_GRACEFUL_SHUTDOWN: Duration = Duration::from_secs(30);
 const DEFAULT_TLS_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_HTTP_PARAMETER_DEPTH: usize = 16;
 /// How long a browser may reuse a preflight answer. Chrome caps it at two
 /// hours. It only caches the permission check, so a changed origin list takes
 /// effect in a browser within this long.
 const CORS_PREFLIGHT_MAX_AGE: Duration = Duration::from_secs(3600);
 const CORRELATION_ID_HEADER: &str = "x-hydradb-correlation-id";
 const CALLER_STEP_HEADER: &str = "x-hydradb-caller-step";
-
-/// One sequence for every HTTP listener in the process. Active queries are
-/// keyed by id across the whole query service, so two listeners must never
-/// issue the same one.
-static NEXT_HTTP_QUERY_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 pub struct HttpQueryServerConfig {
@@ -375,7 +372,7 @@ impl ClientHttpServer {
         let state = Arc::new(HttpServerState {
             service,
             default_page_size: config.default_page_size,
-            allow_default_namespace: config.allow_default_namespace,
+            default_namespace: config.allow_default_namespace.then(NamespacePath::default),
         });
         let mut api = Router::new()
             .route("/healthz", get(health))
@@ -460,7 +457,7 @@ fn http_tls_config(config: Arc<tokio_rustls::rustls::ServerConfig>) -> Arc<tokio
 struct HttpServerState {
     service: ClientQueryService,
     default_page_size: usize,
-    allow_default_namespace: bool,
+    default_namespace: Option<NamespacePath>,
 }
 
 #[derive(Deserialize)]
@@ -470,9 +467,9 @@ struct HttpQueryRequestBody {
     #[serde(default)]
     query_id: Option<String>,
     #[serde(default)]
-    parameters: BTreeMap<String, serde_json::Value>,
+    parameters: BTreeMap<String, Box<serde_json::value::RawValue>>,
     #[serde(default)]
-    typed_parameters: BTreeMap<String, serde_json::Value>,
+    typed_parameters: BTreeMap<String, Box<serde_json::value::RawValue>>,
     #[serde(default)]
     bookmark: Option<String>,
     #[serde(default)]
@@ -507,20 +504,21 @@ enum HttpQueryValue {
     Null,
     VertexId(u64),
     Integer(u64),
+    #[serde(rename = "integer")]
     SignedInteger(i64),
     Float(f64),
     Boolean(bool),
     String(String),
     List(Vec<HttpQueryValue>),
-    #[cfg(feature = "datafusion-cypher-engine")]
+    #[cfg(feature = "opencypher")]
     Map(BTreeMap<String, HttpQueryValue>),
-    #[cfg(feature = "datafusion-cypher-engine")]
+    #[cfg(feature = "opencypher")]
     Node {
         id: u64,
         labels: Vec<String>,
         properties: BTreeMap<String, HttpQueryValue>,
     },
-    #[cfg(feature = "datafusion-cypher-engine")]
+    #[cfg(feature = "opencypher")]
     Relationship {
         id: Option<u64>,
         start_node_id: u64,
@@ -542,7 +540,7 @@ enum HttpQueryValue {
     Decimal(String),
     /// A byte string (GQL §4.16.4) in hexadecimal.
     Bytes(String),
-    #[cfg(feature = "datafusion-cypher-engine")]
+    #[cfg(feature = "opencypher")]
     BigInteger(String),
     GraphValue(Vec<u8>),
 }
@@ -825,6 +823,7 @@ impl HttpApiError {
                 gql: None,
             },
             GraphError::InvalidKeyComponent { .. }
+            | GraphError::UnknownDatabase { .. }
             | GraphError::GraphScopeMismatch { .. }
             | GraphError::MissingQueryParameter { .. }
             | GraphError::QueryParse { .. }
@@ -839,6 +838,28 @@ impl HttpApiError {
                 authenticate: false,
                 gql: None,
             },
+            GraphError::CorruptValue { key, reason } => {
+                tracing::error!(target: "hydradb", key = %key, reason = %reason, "HTTP data corruption detected");
+                Self {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    code: "data_corruption",
+                    message: "internal data corruption detected".to_string(),
+                    owner: None,
+                    authenticate: false,
+                    gql: None,
+                }
+            }
+            GraphError::SparseKernel { backend, reason } => {
+                tracing::error!(target: "hydradb", backend = backend, reason = %reason, "HTTP sparse kernel execution failed");
+                Self {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    code: "kernel_error",
+                    message: "sparse traversal kernel execution error".to_string(),
+                    owner: None,
+                    authenticate: false,
+                    gql: None,
+                }
+            }
             _ => {
                 tracing::warn!(target: "hydradb", error = %error, "HTTP suppressed internal graph error");
                 Self {
@@ -856,7 +877,7 @@ impl HttpApiError {
 
 impl IntoResponse for HttpApiError {
     fn into_response(self) -> Response {
-        // The owner also goes in a header on a 421, so the turbolay proxy can
+        // The owner also goes in a header on a 421, so the HydraDB proxy can
         // retry at the owner from the response head, before any body is read.
         let owner_header = (self.status == StatusCode::MISDIRECTED_REQUEST)
             .then(|| self.owner.as_deref().and_then(|owner| HeaderValue::from_str(owner).ok()))
@@ -909,11 +930,13 @@ async fn execute_query_inner(
     body: HttpQueryRequestBody,
 ) -> std::result::Result<Response, HttpApiError> {
     let session = authenticate_http(&state.service, headers)?;
-    let scope = http_graph_scope(headers, graph_id, state.allow_default_namespace)?;
+    let scope = http_graph_scope(headers, graph_id, state.default_namespace.as_ref())?;
     let target = ClientQueryTarget::new(scope, body.cell_id).map_err(HttpApiError::from_graph)?;
-    let query_id = body
-        .query_id
-        .unwrap_or_else(|| format!("http-query-{}", NEXT_HTTP_QUERY_ID.fetch_add(1, Ordering::Relaxed)));
+    // A request without a query_id gets a ULID-based one. The id keys active
+    // queries and cursors across every listener of the service, and it is the
+    // durable mutation identity the node deduplicates by, so it must never be
+    // issued twice by any process on any node, including after a restart.
+    let query_id = body.query_id.unwrap_or_else(|| format!("http-query-{}", Ulid::new()));
     if let Some(name) = body.parameters.keys().find(|name| body.typed_parameters.contains_key(*name)) {
         return Err(HttpApiError {
             status: StatusCode::BAD_REQUEST,
@@ -927,12 +950,18 @@ async fn execute_query_inner(
     let mut parameters = body
         .parameters
         .iter()
-        .map(|(name, value)| Ok((name.clone(), http_parameter_to_query_value(name, value)?)))
+        .map(|(name, value)| {
+            let value = http_parameter_json(name, value, HttpParameterEncoding::Ordinary, 0)?;
+            Ok((name.clone(), http_parameter_to_query_value(name, &value)?))
+        })
         .collect::<std::result::Result<BTreeMap<_, _>, HttpApiError>>()?;
     parameters.extend(
         body.typed_parameters
             .iter()
-            .map(|(name, value)| Ok((name.clone(), http_typed_parameter_to_query_value(name, value)?)))
+            .map(|(name, value)| {
+                let value = http_typed_parameter_json(name, value)?;
+                Ok((name.clone(), http_typed_parameter_to_query_value(name, &value)?))
+            })
             .collect::<std::result::Result<BTreeMap<_, _>, HttpApiError>>()?,
     );
     let mut request = ClientQueryRequest::new(target, query_id, body.query).with_query_parameters(parameters);
@@ -1030,7 +1059,7 @@ async fn cancel_query(
 ) -> Response {
     let result = async {
         let session = authenticate_http(&state.service, &headers)?;
-        let scope = http_graph_scope(&headers, graph_id, state.allow_default_namespace)?;
+        let scope = http_graph_scope(&headers, graph_id, state.default_namespace.as_ref())?;
         state
             .service
             .cancel(&session, &scope, &query_id)
@@ -1059,19 +1088,26 @@ fn authenticate_http(service: &ClientQueryService, headers: &HeaderMap) -> std::
         .map_err(|_| HttpApiError::unauthenticated())
 }
 
-fn http_graph_scope(headers: &HeaderMap, graph_id: String, allow_default_namespace: bool) -> std::result::Result<GraphScope, HttpApiError> {
-    let namespace = headers.get(GRAPH_NAMESPACE_HEADER).and_then(|value| value.to_str().ok());
-    hydradb_scope::http::http_graph_scope(namespace, &graph_id, allow_default_namespace).map_err(|error| match error {
-        HttpScopeError::MissingNamespace => HttpApiError {
+fn http_graph_scope(
+    headers: &HeaderMap,
+    graph_id: String,
+    default_namespace: Option<&NamespacePath>,
+) -> std::result::Result<GraphScope, HttpApiError> {
+    let namespace = headers
+        .get(GRAPH_NAMESPACE_HEADER)
+        .map(|value| NamespacePath::parse(value.as_bytes()))
+        .transpose()
+        .map_err(|error| HttpApiError::from_graph(error.into()))?
+        .or_else(|| default_namespace.cloned())
+        .ok_or_else(|| HttpApiError {
             status: StatusCode::BAD_REQUEST,
             code: "missing_namespace",
             message: format!("{GRAPH_NAMESPACE_HEADER} header is required"),
             owner: None,
             authenticate: false,
             gql: None,
-        },
-        HttpScopeError::Invalid(error) => HttpApiError::from_graph(error.into()),
-    })
+        })?;
+    hydradb_scope::http::http_graph_scope(namespace, &graph_id).map_err(|error| HttpApiError::from_graph(error.into()))
 }
 
 fn accepts_ndjson(headers: &HeaderMap) -> bool {
@@ -1082,11 +1118,89 @@ fn accepts_ndjson(headers: &HeaderMap) -> bool {
     })
 }
 
+#[derive(Clone, Copy)]
+enum HttpParameterEncoding {
+    Ordinary,
+    Typed,
+}
+
+fn http_parameter_json(
+    name: &str,
+    raw: &serde_json::value::RawValue,
+    encoding: HttpParameterEncoding,
+    depth: usize,
+) -> std::result::Result<serde_json::Value, HttpApiError> {
+    if depth > MAX_HTTP_PARAMETER_DEPTH {
+        return Err(invalid_http_parameter(name));
+    }
+    match raw.get().as_bytes().first() {
+        Some(b'[') => serde_json::from_str::<Vec<&serde_json::value::RawValue>>(raw.get())
+            .map_err(|_| invalid_http_parameter(name))?
+            .into_iter()
+            .map(|value| http_parameter_json(name, value, encoding, depth + 1))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map(serde_json::Value::Array),
+        Some(b'{') => serde_json::from_str::<BTreeMap<String, &serde_json::value::RawValue>>(raw.get())
+            .map_err(|_| invalid_http_parameter(name))?
+            .into_iter()
+            .map(|(key, value)| Ok((key, http_parameter_json(name, value, encoding, depth + 1)?)))
+            .collect::<std::result::Result<serde_json::Map<_, _>, HttpApiError>>()
+            .map(serde_json::Value::Object),
+        _ => {
+            if matches!(encoding, HttpParameterEncoding::Ordinary) {
+                validate_http_integer_token(name, raw)?;
+            }
+            serde_json::from_str(raw.get()).map_err(|_| invalid_http_parameter(name))
+        }
+    }
+}
+
+fn http_typed_parameter_json(name: &str, raw: &serde_json::value::RawValue) -> std::result::Result<serde_json::Value, HttpApiError> {
+    validate_http_typed_integer_tokens(name, raw, 0)?;
+    http_parameter_json(name, raw, HttpParameterEncoding::Typed, 0)
+}
+
+fn validate_http_typed_integer_tokens(
+    name: &str,
+    raw: &serde_json::value::RawValue,
+    depth: usize,
+) -> std::result::Result<(), HttpApiError> {
+    if depth > MAX_HTTP_PARAMETER_DEPTH {
+        return Err(invalid_http_parameter(name));
+    }
+    let fields =
+        serde_json::from_str::<BTreeMap<String, &serde_json::value::RawValue>>(raw.get()).map_err(|_| invalid_http_parameter(name))?;
+    let kind = fields.get("type").ok_or_else(|| invalid_http_parameter(name))?;
+    let kind: String = serde_json::from_str(kind.get()).map_err(|_| invalid_http_parameter(name))?;
+    let value = fields.get("value").ok_or_else(|| invalid_http_parameter(name))?;
+    match kind.as_str() {
+        "integer" | "unsigned" => validate_http_integer_token(name, value),
+        "list" => {
+            let values =
+                serde_json::from_str::<Vec<&serde_json::value::RawValue>>(value.get()).map_err(|_| invalid_http_parameter(name))?;
+            values
+                .into_iter()
+                .try_for_each(|value| validate_http_typed_integer_tokens(name, value, depth + 1))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_http_integer_token(name: &str, raw: &serde_json::value::RawValue) -> std::result::Result<(), HttpApiError> {
+    let token = raw.get();
+    let integer_token = matches!(token.as_bytes().first(), Some(b'-' | b'0'..=b'9')) && !token.contains(['.', 'e', 'E']);
+    if integer_token && token.parse::<i64>().is_err() && token.parse::<u64>().is_err() {
+        return Err(http_integer_range_error(name, token));
+    }
+    Ok(())
+}
+
 fn http_parameter_to_property(name: &str, value: &serde_json::Value) -> std::result::Result<VertexPropertyValue, HttpApiError> {
     match value {
         serde_json::Value::Bool(value) => Ok(VertexPropertyValue::Bool(*value)),
         serde_json::Value::Number(value) => {
             if let Some(value) = value.as_u64() {
+                validate_http_integer_parameter(name, value)?;
                 return Ok(VertexPropertyValue::Integer(value));
             }
             if let Some(value) = value.as_i64() {
@@ -1105,7 +1219,40 @@ fn http_parameter_to_property(name: &str, value: &serde_json::Value) -> std::res
 }
 
 fn http_typed_parameter_to_property(name: &str, value: &serde_json::Value) -> std::result::Result<VertexPropertyValue, HttpApiError> {
-    VertexPropertyValue::from_typed_json_value(value).map_err(|_| invalid_http_parameter(name))
+    let value = VertexPropertyValue::from_typed_json_value(value).map_err(|_| invalid_http_parameter(name))?;
+    match &value {
+        VertexPropertyValue::Integer(value) => validate_http_integer_parameter(name, *value)?,
+        VertexPropertyValue::List(VertexPropertyList::Integer(values)) => {
+            for value in values {
+                if let VertexPropertyInteger::Unsigned(value) = value {
+                    validate_http_integer_parameter(name, *value)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(value)
+}
+
+fn validate_http_integer_parameter(name: &str, value: u64) -> std::result::Result<(), HttpApiError> {
+    i64::try_from(value)
+        .map(|_| ())
+        .map_err(|_| http_integer_range_error(name, &value.to_string()))
+}
+
+fn http_integer_range_error(name: &str, value: &str) -> HttpApiError {
+    HttpApiError {
+        status: StatusCode::BAD_REQUEST,
+        code: "invalid_request",
+        message: format!(
+            "parameter ${name}: integer {value} exceeds the signed 64-bit range ({}..={})",
+            i64::MIN,
+            i64::MAX
+        ),
+        owner: None,
+        authenticate: false,
+        gql: None,
+    }
 }
 
 fn http_typed_parameter_to_query_value(name: &str, value: &serde_json::Value) -> std::result::Result<QueryParameterValue, HttpApiError> {
@@ -1127,7 +1274,7 @@ fn http_parameter_to_query_value_at_depth(
     value: &serde_json::Value,
     depth: usize,
 ) -> std::result::Result<QueryParameterValue, HttpApiError> {
-    if depth > 16 {
+    if depth > MAX_HTTP_PARAMETER_DEPTH {
         return Err(invalid_http_parameter(name));
     }
     match value {
@@ -1150,7 +1297,7 @@ fn invalid_http_parameter(name: &str) -> HttpApiError {
         status: StatusCode::BAD_REQUEST,
         code: "invalid_parameter",
         message: format!(
-            "parameter ${name} must contain booleans, signed or unsigned integers, finite floats, strings, lists, or string-keyed maps"
+            "parameter ${name} must contain booleans, signed 64-bit integers, finite floats, strings, lists, or string-keyed maps"
         ),
         owner: None,
         authenticate: false,
@@ -1209,16 +1356,14 @@ fn http_query_value(value: &QueryValue) -> Result<HttpQueryValue> {
                 QueryTemporalKind::Duration { .. } => HttpQueryValue::Duration(text),
             })
         }
-        #[cfg(feature = "datafusion-cypher-engine")]
+        #[cfg(feature = "opencypher")]
         QueryValue::GraphValue(bytes) => {
             let value = decode_value(bytes).map_err(|error| GraphError::CorruptValue {
-                key: "query/datafusion/http_value".to_string(),
+                key: "query/graph/http_value".to_string(),
                 reason: error.to_string(),
             })?;
             http_graph_value(value)
         }
-        #[cfg(not(feature = "datafusion-cypher-engine"))]
-        QueryValue::GraphValue(bytes) => Ok(HttpQueryValue::GraphValue(bytes.clone())),
     }
 }
 
@@ -1260,7 +1405,7 @@ fn http_property_value(value: &VertexPropertyValue) -> Result<HttpQueryValue> {
     })
 }
 
-#[cfg(feature = "datafusion-cypher-engine")]
+#[cfg(feature = "opencypher")]
 fn http_graph_value(value: CypherValue) -> Result<HttpQueryValue> {
     match value {
         CypherValue::Null | CypherValue::Missing => Ok(HttpQueryValue::Null),
@@ -1322,7 +1467,7 @@ fn http_graph_value(value: CypherValue) -> Result<HttpQueryValue> {
         other => hydradb_graph_types::encode_value(&other)
             .map(HttpQueryValue::GraphValue)
             .map_err(|error| GraphError::CorruptValue {
-                key: "query/datafusion/http_value".to_string(),
+                key: "query/graph/http_value".to_string(),
                 reason: error.to_string(),
             }),
     }
@@ -1337,7 +1482,7 @@ fn http_date(days_since_epoch: i32) -> Result<HttpQueryValue> {
         })
 }
 
-#[cfg(feature = "datafusion-cypher-engine")]
+#[cfg(feature = "opencypher")]
 fn http_relationship_value(relationship: RelationshipRef, properties: BTreeMap<String, CypherValue>) -> Result<HttpQueryValue> {
     let id = match relationship.identity() {
         RelationshipIdentity::Identified(id) => Some(id.0),
@@ -1741,5 +1886,34 @@ mod tests {
             name: "x".into(),
         });
         assert_eq!(parse.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn corruption_and_kernel_errors_are_sanitized_and_classified() {
+        let cases = [
+            (
+                GraphError::CorruptValue {
+                    key: "secret-storage-key".into(),
+                    reason: "secret decoder detail".into(),
+                },
+                "data_corruption",
+                "internal data corruption detected",
+            ),
+            (
+                GraphError::SparseKernel {
+                    backend: "internal-backend",
+                    reason: "secret matrix dimensions".into(),
+                },
+                "kernel_error",
+                "sparse traversal kernel execution error",
+            ),
+        ];
+
+        for (error, code, message) in cases {
+            let api_error = HttpApiError::from_graph(error);
+            assert_eq!(api_error.status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(api_error.code, code);
+            assert_eq!(api_error.message, message);
+        }
     }
 }

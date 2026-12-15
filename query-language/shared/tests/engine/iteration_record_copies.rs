@@ -77,20 +77,20 @@ async fn ordinary_projections_do_not_copy_payloads_for_empty_fixed_frames() {
         let node = VertexRecord::new(1)
             .with_label("Payload")
             .with_property("payload", ScalarValue::String("x".repeat(PAYLOAD_BYTES).into()));
-        let engine = CypherEngine::new(MemoryStorage::with_graph([node], []));
+        let engine = CypherEngine::new(MemoryStorage::with_graph([node.clone()], []));
         let query = format!("MATCH (n:Payload) {} RETURN n", "WITH n ".repeat(depth));
         let prepared = engine.prepare(&query, &ParameterMap::new()).unwrap();
         let copies = PayloadCopies::start();
         let result = engine.execute_prepared(&prepared).await.unwrap();
         let copies = copies.finish();
         assert_eq!(result.rows.len(), 1);
-        assert_eq!(result.rows[0].values, [QueryValue::VertexId(1)]);
+        assert_eq!(result.rows[0].values, [QueryValue::Node(Box::new(node))]);
         eprintln!("projections={depth} payload_copies={copies}");
         measured.push((depth, copies));
     }
     for (depth, copies) in measured {
         assert!(
-            copies <= depth + 1,
+            copies <= depth + 2,
             "{depth} ordinary projections copied the node payload {copies} times"
         );
     }
@@ -126,7 +126,16 @@ async fn constrained_iteration_copies_node_payloads_linearly_in_depth() {
             if capture == "groups" {
                 assert_eq!(
                     result.rows[0].values[1],
-                    QueryValue::List((1..=depth).map(QueryValue::VertexId).collect())
+                    QueryValue::List(
+                        (1..=depth)
+                            .map(|id| QueryValue::Node(Box::new(
+                                VertexRecord::new(id)
+                                    .with_label("Chain")
+                                    .with_property("k", ScalarValue::Integer(i128::from(id)))
+                                    .with_property("payload", ScalarValue::String("x".repeat(PAYLOAD_BYTES).into()))
+                            )))
+                            .collect()
+                    )
                 );
             }
             if capture == "path" {

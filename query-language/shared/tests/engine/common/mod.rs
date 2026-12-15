@@ -128,15 +128,19 @@ impl MemoryRead<'_> {
     /// what it would in storage. The page ends at `required` rows or
     /// `max_index_entries` judged entries, and resumes after the last entry
     /// it judged.
-    fn entry_bounded_ordered_page(&self, request: &OrderedPropertyScanRequest, max_index_entries: usize) -> OrderedPropertyScanPage {
-        let mut index = self
-            .vertices
-            .values()
-            .filter_map(|vertex| match vertex.properties.get(&request.property) {
-                Some(value) if request.accepts(value) => Some((value.clone(), vertex)),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+    fn entry_bounded_ordered_page(
+        &self,
+        request: &OrderedPropertyScanRequest,
+        max_index_entries: usize,
+    ) -> StorageResult<OrderedPropertyScanPage> {
+        let mut index = self.vertices.values().try_fold(Vec::new(), |mut matching, vertex| {
+            if let Some(value) = vertex.properties.get(&request.property) {
+                if request.accepts(value).map_err(hydradb_cypher_engine::StorageError::from_backend)? {
+                    matching.push((value.clone(), vertex));
+                }
+            }
+            Ok::<_, hydradb_cypher_engine::StorageError>(matching)
+        })?;
         index.sort_by(|(left, left_vertex), (right, right_vertex)| {
             let by_value = compare_property_values(left, right);
             let by_value = if request.ascending { by_value } else { by_value.reverse() };
@@ -179,12 +183,12 @@ impl MemoryRead<'_> {
             }
         }
         *self.ordered_scan_entries.lock().unwrap() += judged;
-        OrderedPropertyScanPage {
+        Ok(OrderedPropertyScanPage {
             vertices,
             last,
             exhausted: entries.peek().is_none(),
             index_entries: Some(judged as u64),
-        }
+        })
     }
 }
 
@@ -272,7 +276,7 @@ impl GraphRead for MemoryRead<'_> {
     async fn scan_vertices_by_property_ordered(&mut self, request: &OrderedPropertyScanRequest) -> StorageResult<OrderedPropertyScanPage> {
         self.ordered_scan_requests.lock().unwrap().push(request.clone());
         if let Some(max_index_entries) = request.max_index_entries {
-            return Ok(self.entry_bounded_ordered_page(request, max_index_entries));
+            return self.entry_bounded_ordered_page(request, max_index_entries);
         }
         // This reference backend walks every non-null entry in index order --
         // value under `compare_property_values`, then vertex ID, both in the
@@ -282,11 +286,14 @@ impl GraphRead for MemoryRead<'_> {
             .vertices
             .values()
             .filter(|vertex| request.labels.iter().all(|label| vertex.labels.contains(label)))
-            .filter_map(|vertex| match vertex.properties.get(&request.property) {
-                Some(value) if request.accepts(value) => Some((value.clone(), vertex)),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+            .try_fold(Vec::new(), |mut matching, vertex| {
+                if let Some(value) = vertex.properties.get(&request.property) {
+                    if request.accepts(value).map_err(hydradb_cypher_engine::StorageError::from_backend)? {
+                        matching.push((value.clone(), vertex));
+                    }
+                }
+                Ok::<_, hydradb_cypher_engine::StorageError>(matching)
+            })?;
         matching.sort_by(|(left, left_vertex), (right, right_vertex)| {
             let by_value = compare_property_values(left, right);
             let by_value = if request.ascending { by_value } else { by_value.reverse() };
@@ -595,7 +602,10 @@ impl GraphRead for MemoryRead<'_> {
                     exhausted: false,
                 });
             }
-            if request.accepts(&entry.0) {
+            if request
+                .accepts(&entry.0)
+                .map_err(hydradb_cypher_engine::StorageError::from_backend)?
+            {
                 relationships.push(relationship.clone());
             }
         }

@@ -34,7 +34,8 @@ pub struct BuildInfo {
     pub dirty: bool,
     /// Build time, RFC 3339 UTC.
     pub built_at: &'static str,
-    /// `CARGO_PKG_VERSION` of this crate.
+    /// `CARGO_PKG_VERSION` of this crate, which inherits the workspace's
+    /// release version, so it matches the root `hydradb` crate and the tag.
     pub package_version: &'static str,
     /// The compiler that built it, e.g. `1.91.0`.
     pub rustc: &'static str,

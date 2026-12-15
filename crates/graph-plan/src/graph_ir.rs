@@ -99,6 +99,8 @@ pub enum GraphBinaryOperator {
     Subtract,
     Multiply,
     Divide,
+    Modulo,
+    Power,
     In,
     StartsWith,
     EndsWith,
@@ -144,6 +146,41 @@ pub enum GraphExpression {
         branches: Vec<(GraphExpression, GraphExpression)>,
         fallback: Option<Box<GraphExpression>>,
     },
+}
+
+impl GraphExpression {
+    /// Visit the expression and its children in source order, stopping at the first break.
+    pub fn visit<B>(&self, f: &mut impl FnMut(&Self) -> std::ops::ControlFlow<B>) -> std::ops::ControlFlow<B> {
+        f(self)?;
+        match self {
+            Self::Binary { left, right, .. } => {
+                left.visit(f)?;
+                right.visit(f)?;
+            }
+            Self::Unary { expression, .. } => expression.visit(f)?,
+            Self::Function { arguments, .. } | Self::List(arguments) => {
+                for arg in arguments {
+                    arg.visit(f)?;
+                }
+            }
+            Self::Map(entries) => {
+                for (_, value) in entries {
+                    value.visit(f)?;
+                }
+            }
+            Self::Case { branches, fallback } => {
+                for (condition, value) in branches {
+                    condition.visit(f)?;
+                    value.visit(f)?;
+                }
+                if let Some(value) = fallback {
+                    value.visit(f)?;
+                }
+            }
+            Self::Binding(_) | Self::Property { .. } | Self::Parameter(_) | Self::Literal(_) => {}
+        }
+        std::ops::ControlFlow::Continue(())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -217,8 +254,15 @@ pub struct TraversalBounds {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GraphSeekPredicate {
     Id(GraphExpression),
-    PropertyEquals { property: Symbol, value: GraphExpression },
-    PropertyIn { property: Symbol, values: GraphExpression },
+    PropertyEquals {
+        label: Option<Symbol>,
+        property: Symbol,
+        value: GraphExpression,
+    },
+    PropertyIn {
+        property: Symbol,
+        values: GraphExpression,
+    },
     Composite(Vec<(Symbol, GraphExpression)>),
 }
 
@@ -454,6 +498,7 @@ pub enum GraphIrKind {
         input: Option<Box<GraphIr>>,
         binding: BoundSymbol,
         types: Vec<Symbol>,
+        include_properties: bool,
     },
     GraphSeek {
         input: Option<Box<GraphIr>>,

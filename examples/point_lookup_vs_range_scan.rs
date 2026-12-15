@@ -1,4 +1,4 @@
-//! Measures the read cost of two candidate index key shapes,
+//! Measures the read cost of the two index key shapes discussed on ,
 //! on the same SlateDB instance the graph runs on.
 //!
 //! Today every property index is sorted and answered by a prefix scan:

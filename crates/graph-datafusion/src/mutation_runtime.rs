@@ -6,7 +6,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     mem::size_of,
     sync::{
         atomic::{AtomicBool, Ordering as AtomicOrdering},
@@ -37,8 +37,7 @@ use hydradb_graph_provider::{
 };
 use hydradb_graph_types::{
     canonical_value_data_type, encode_value_stable, semantic_cmp, semantic_eq_three_valued, value_array, value_from_array, CypherValue,
-    NodeEntity, NodeId, Path, PathRelationship, RelationshipEntity, RelationshipId, RelationshipIdentity, RelationshipRef,
-    TraversalOrientation,
+    NodeEntity, NodeId, PathRelationship, RelationshipEntity, RelationshipId, RelationshipIdentity, RelationshipRef,
 };
 use sha2::{Digest, Sha256};
 
@@ -46,6 +45,7 @@ use crate::context::{
     provider_error, GraphExecutionContext, MutationExecutionFinalizer, MutationExecutionPermit, MutationProgramOutput,
     MutationProgramRuntime,
 };
+use crate::value_decoding::{decode_mutation_value, decode_relationship, field_named};
 
 /// Default runtime translating bound graph-plan mutations into provider action
 /// batches and preserving the request's atomicity policy.
@@ -62,6 +62,10 @@ impl ProviderMutationProgramRuntime {
 /// The whole program is checked, including unselected branches and FOREACH bodies,
 /// so a late unsupported form cannot leave earlier legacy checkpoints committed.
 pub fn validate_mutation_program(program: &MutationProgram) -> datafusion::common::Result<()> {
+    validate_mutation_program_with_id_properties(program, false)
+}
+
+pub fn validate_mutation_program_with_id_properties(program: &MutationProgram, id_properties: bool) -> datafusion::common::Result<()> {
     fn expression(value: &GraphExpression) -> datafusion::common::Result<()> {
         match value {
             GraphExpression::Function { name, arguments, distinct } => {
@@ -86,6 +90,10 @@ pub fn validate_mutation_program(program: &MutationProgram) -> datafusion::commo
                 }
                 arguments.iter().try_for_each(expression)
             }
+            GraphExpression::Binary {
+                operator: GraphBinaryOperator::Modulo | GraphBinaryOperator::Power,
+                ..
+            } => Err(unsupported_mutation_arithmetic()),
             GraphExpression::Binary { left, right, .. } => {
                 expression(left)?;
                 expression(right)
@@ -106,31 +114,48 @@ pub fn validate_mutation_program(program: &MutationProgram) -> datafusion::commo
             _ => Ok(()),
         }
     }
-    fn updates(items: &[hydradb_graph_plan::MutationUpdate]) -> datafusion::common::Result<()> {
+    fn updates(items: &[hydradb_graph_plan::MutationUpdate], id_properties: bool) -> datafusion::common::Result<()> {
         for update in items {
-            reject_reserved_identity_target(&update.target)?;
+            reject_reserved_identity_target(&update.target, id_properties)?;
             expression(&update.target)?;
             expression(&update.value)?;
         }
         Ok(())
     }
-    fn reject_reserved_identity_target(target: &GraphExpression) -> datafusion::common::Result<()> {
-        if matches!(
-            target,
-            GraphExpression::Property { entity, property }
-                if entity.kind == EntityKind::Node && property.as_str() == "id"
-        ) {
+    fn reject_reserved_identity_target(target: &GraphExpression, id_properties: bool) -> datafusion::common::Result<()> {
+        if !id_properties
+            && matches!(
+                target,
+                GraphExpression::Property { entity, property }
+                    if entity.kind == EntityKind::Node && property.as_str() == "id"
+            )
+        {
             return Err(provider_error(GraphProviderError::InvalidRequest(
                 "graph identity `id` cannot be changed or removed".into(),
             )));
         }
         Ok(())
     }
-    fn validate(operation: &PlanOperation) -> datafusion::common::Result<()> {
+    fn validate(operation: &PlanOperation, id_properties: bool) -> datafusion::common::Result<()> {
         match operation {
-            PlanOperation::Merge { pattern, .. } if pattern.vertices.len() != 1 || !pattern.relationships.is_empty() => {
+            PlanOperation::Merge { pattern, .. }
+                if !(pattern.vertices.len() == 1 && pattern.relationships.is_empty())
+                    && !(id_properties
+                        && pattern.vertices.len() == 2
+                        && pattern
+                            .vertices
+                            .iter()
+                            .all(|vertex| vertex.labels.is_empty() && vertex.properties.is_empty())
+                        && matches!(pattern.relationships.as_slice(), [relationship]
+                            if relationship.types.len() == 1 && relationship.direction != PlanDirection::Undirected)) =>
+            {
                 return Err(DataFusionError::NotImplemented(
-                    "multi-entity MERGE requires whole-pattern matching; only single-node MERGE is supported".into(),
+                    if id_properties {
+                        "MERGE supports one node or one directed relationship between bound nodes"
+                    } else {
+                        "multi-entity MERGE requires whole-pattern matching; only single-node MERGE is supported"
+                    }
+                    .into(),
                 ));
             }
             PlanOperation::Create { pattern } | PlanOperation::Merge { pattern, .. } => {
@@ -145,19 +170,19 @@ pub fn validate_mutation_program(program: &MutationProgram) -> datafusion::commo
                     }
                 }
                 if let PlanOperation::Merge { on_match, on_create, .. } = operation {
-                    updates(on_match)?;
-                    updates(on_create)?;
+                    updates(on_match, id_properties)?;
+                    updates(on_create, id_properties)?;
                 }
             }
             PlanOperation::Foreach { list, steps, .. } => {
                 expression(list)?;
-                steps.iter().try_for_each(validate)?;
+                steps.iter().try_for_each(|operation| validate(operation, id_properties))?;
             }
-            PlanOperation::Set { updates: items } => updates(items)?,
+            PlanOperation::Set { updates: items } => updates(items, id_properties)?,
             PlanOperation::Remove { targets } | PlanOperation::Delete { targets, .. } => {
                 for target in targets {
                     if matches!(operation, PlanOperation::Remove { .. }) {
-                        reject_reserved_identity_target(target)?;
+                        reject_reserved_identity_target(target, id_properties)?;
                     }
                     expression(target)?;
                 }
@@ -165,8 +190,38 @@ pub fn validate_mutation_program(program: &MutationProgram) -> datafusion::commo
         }
         Ok(())
     }
-    program.steps.iter().try_for_each(|step| validate(&step.operation))?;
-    program.returning.iter().try_for_each(|item| expression(&item.expression))
+    if id_properties && program.policy != MutationPolicy::Statement {
+        return Err(DataFusionError::Plan("BYOG writes require statement atomicity".into()));
+    }
+    program.steps.iter().try_for_each(|step| validate(&step.operation, id_properties))?;
+    if id_properties && has_count_return(program) {
+        for item in &program.returning {
+            let GraphExpression::Function {
+                name,
+                arguments,
+                distinct: false,
+            } = &item.expression
+            else {
+                return Err(DataFusionError::NotImplemented(
+                    "mutation aggregation supports count without grouping or DISTINCT".into(),
+                ));
+            };
+            if !name.as_str().eq_ignore_ascii_case("count") || arguments.len() > 1 {
+                return Err(DataFusionError::NotImplemented("mutation aggregation supports count only".into()));
+            }
+            arguments.iter().try_for_each(expression)?;
+        }
+        Ok(())
+    } else {
+        program.returning.iter().try_for_each(|item| expression(&item.expression))
+    }
+}
+
+fn has_count_return(program: &MutationProgram) -> bool {
+    program
+        .returning
+        .iter()
+        .any(|item| matches!(&item.expression, GraphExpression::Function { name, .. } if name.as_str().eq_ignore_ascii_case("count")))
 }
 
 impl MutationProgramRuntime for ProviderMutationProgramRuntime {
@@ -179,7 +234,7 @@ impl MutationProgramRuntime for ProviderMutationProgramRuntime {
         permit: MutationExecutionPermit,
         graph_context: Arc<GraphExecutionContext>,
     ) -> datafusion::common::Result<MutationProgramOutput> {
-        validate_mutation_program(&program)?;
+        validate_mutation_program_with_id_properties(&program, graph_context.uses_id_properties())?;
         let request = graph_context.mutation_request()?.clone();
         let policy_matches = matches!(
             (program.policy, request.atomicity),
@@ -222,6 +277,7 @@ impl MutationProgramRuntime for ProviderMutationProgramRuntime {
         let session = Arc::new(AsyncMutex::new(Some(session)));
         let counters = Arc::new(Mutex::new(initial_counters));
         let state = MutationStreamState {
+            clause_major: graph_context.uses_id_properties(),
             input,
             output_schema,
             program,
@@ -245,7 +301,7 @@ impl MutationProgramRuntime for ProviderMutationProgramRuntime {
                 if state.done {
                     return Ok(None);
                 }
-                if let Err(error) = check_mutation_context(&state.graph_context) {
+                if let Err(error) = state.graph_context.check_mutation() {
                     abort_state(&state.session).await;
                     return Err(error);
                 }
@@ -269,21 +325,24 @@ impl MutationProgramRuntime for ProviderMutationProgramRuntime {
                         .validate_mutation_result_before_checkpoint_with_values(&output, &values)?;
                     return Ok(Some((output, state)));
                 }
-                let batch = match next_input_batch(&mut state).await {
-                    Ok(batch) => batch,
+                let input = match next_mutation_input(&mut state).await {
+                    Ok(input) => input,
                     Err(error) => {
                         abort_state(&state.session).await;
                         return Err(error);
                     }
                 };
-                let Some(batch) = batch else {
-                    if !state.resume_manifest.is_empty() {
-                        abort_state(&state.session).await;
-                        return Err(provider_error(GraphProviderError::IdempotencyConflict));
+                let input = match input {
+                    Some(input) => input,
+                    None => {
+                        if !state.resume_manifest.is_empty() {
+                            abort_state(&state.session).await;
+                            return Err(provider_error(GraphProviderError::IdempotencyConflict));
+                        }
+                        return Ok(None);
                     }
-                    return Ok(None);
                 };
-                match execute_input_batch(&mut state, batch).await {
+                match execute_mutation_input(&mut state, input).await {
                     Ok(Some(output)) => return Ok(Some((output, state))),
                     Ok(None) => continue,
                     Err(error) => {
@@ -311,6 +370,7 @@ impl MutationProgramRuntime for ProviderMutationProgramRuntime {
 }
 
 struct MutationStreamState {
+    clause_major: bool,
     input: SendableRecordBatchStream,
     output_schema: SchemaRef,
     program: MutationProgram,
@@ -447,24 +507,47 @@ async fn abort_state(session: &Arc<AsyncMutex<Option<Box<dyn GraphMutationSessio
     }
 }
 
-fn check_mutation_context(context: &GraphExecutionContext) -> datafusion::common::Result<()> {
-    if context.cancellation().is_cancelled() {
-        return Err(DataFusionError::Execution("graph mutation was cancelled".into()));
-    }
-    if context.deadline().is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-        return Err(DataFusionError::Execution("graph mutation deadline exceeded".into()));
-    }
-    Ok(())
+enum MutationInput {
+    Batch(RecordBatch),
+    Statement {
+        rows: Vec<BTreeMap<String, CypherValue>>,
+        fingerprint: [u8; 32],
+    },
 }
 
-async fn next_input_batch(state: &mut MutationStreamState) -> datafusion::common::Result<Option<RecordBatch>> {
+async fn next_mutation_input(state: &mut MutationStreamState) -> datafusion::common::Result<Option<MutationInput>> {
+    if state.clause_major {
+        if state.next_input_ordinal > 0 {
+            return Ok(None);
+        }
+        let mut digest = Sha256::new();
+        digest.update(b"hydradb-cypher-input-unit-v1");
+        let mut rows = Vec::new();
+        // Keep only decoded bindings across input batches so each clause can
+        // finish over every row before the next clause runs.
+        while let Some(batch) = state.input.try_next().await? {
+            for row_index in 0..batch.num_rows() {
+                state.graph_context.check_mutation()?;
+                let bindings = decode_input_row(&batch, row_index)?;
+                state.graph_context.consume_retained_bytes(estimated_binding_map_bytes(&bindings))?;
+                digest.update(input_row_fingerprint(&bindings)?);
+                rows.push(bindings);
+            }
+        }
+        return Ok(
+            (!rows.is_empty() || has_count_return(&state.program)).then(|| MutationInput::Statement {
+                rows,
+                fingerprint: digest.finalize().into(),
+            }),
+        );
+    }
     if state.program.steps.len() <= 1 || state.next_input_ordinal > 0 {
-        return state.input.try_next().await;
+        return Ok(state.input.try_next().await?.map(MutationInput::Batch));
     }
 
     let mut only_row = None;
     while let Some(batch) = state.input.try_next().await? {
-        check_mutation_context(&state.graph_context)?;
+        state.graph_context.check_mutation()?;
         if batch.num_rows() == 0 {
             continue;
         }
@@ -475,21 +558,34 @@ async fn next_input_batch(state: &mut MutationStreamState) -> datafusion::common
         }
         only_row = Some(batch);
     }
-    Ok(only_row)
+    Ok(only_row.map(MutationInput::Batch))
 }
 
-async fn execute_input_batch(state: &mut MutationStreamState, input: RecordBatch) -> datafusion::common::Result<Option<RecordBatch>> {
+async fn execute_mutation_input(
+    state: &mut MutationStreamState,
+    mut input: MutationInput,
+) -> datafusion::common::Result<Option<RecordBatch>> {
     let first_action = state.next_action;
-    let mut return_rows = Vec::with_capacity(input.num_rows());
+    let mut return_rows = Vec::new();
     let mut session_guard = state.session.lock().await;
     let session = session_guard
         .as_mut()
         .ok_or_else(|| DataFusionError::Execution("mutation session is no longer active".into()))?;
-    for row_index in 0..input.num_rows() {
-        check_mutation_context(&state.graph_context)?;
-        let bindings = decode_input_row(&input, row_index)?;
+    let unit_count = match &input {
+        MutationInput::Batch(batch) => batch.num_rows(),
+        MutationInput::Statement { .. } => 1,
+    };
+    for unit in 0..unit_count {
+        state.graph_context.check_mutation()?;
+        let (mut binding_rows, input_fingerprint) = match &mut input {
+            MutationInput::Batch(batch) => {
+                let bindings = decode_input_row(batch, unit)?;
+                let fingerprint = input_row_fingerprint(&bindings)?;
+                (vec![bindings], fingerprint)
+            }
+            MutationInput::Statement { rows, fingerprint } => (std::mem::take(rows), *fingerprint),
+        };
         let input_ordinal = state.next_input_ordinal;
-        let input_fingerprint = input_row_fingerprint(&bindings)?;
         if let Some(previous) = state.resume_manifest.remove(&input_ordinal) {
             if previous.input_fingerprint != Some(input_fingerprint) {
                 return Err(provider_error(GraphProviderError::IdempotencyConflict));
@@ -501,7 +597,6 @@ async fn execute_input_batch(state: &mut MutationStreamState, input: RecordBatch
             .next_input_ordinal
             .checked_add(1)
             .ok_or_else(|| DataFusionError::Execution("mutation input ordinal overflow".into()))?;
-        let mut binding_rows = vec![bindings];
         for step in &state.program.steps {
             let clause =
                 u32::try_from(step.ordinal).map_err(|_| DataFusionError::Plan("mutation clause ordinal exceeds provider range".into()))?;
@@ -511,7 +606,22 @@ async fn execute_input_batch(state: &mut MutationStreamState, input: RecordBatch
                 semantics_version: state.request.semantics_version,
                 counters: &state.counters,
                 row_counters: &mut row_counters,
+                merge_outcome: None,
             };
+            if state.clause_major && binding_rows.len() > 1 && matches!(step.operation, PlanOperation::Merge { .. }) {
+                binding_rows = execute_bulk_merge(
+                    session.as_mut(),
+                    &step.operation,
+                    binding_rows,
+                    input_ordinal,
+                    clause,
+                    &mut cursor,
+                    &mut state.property_cache,
+                    &state.graph_context,
+                )
+                .await?;
+                continue;
+            }
             let mut next_binding_rows = Vec::new();
             for bindings in binding_rows {
                 next_binding_rows.extend(
@@ -542,6 +652,19 @@ async fn execute_input_batch(state: &mut MutationStreamState, input: RecordBatch
             (manifest.rows.clone(), true)
         } else if state.program.returning.is_empty() {
             (Vec::new(), false)
+        } else if has_count_return(&state.program) {
+            (
+                vec![
+                    evaluate_count_returning(
+                        &state.program.returning,
+                        &binding_rows,
+                        &mut state.property_cache,
+                        &state.graph_context,
+                    )
+                    .await?,
+                ],
+                false,
+            )
         } else {
             let mut rows = Vec::with_capacity(binding_rows.len());
             for bindings in &binding_rows {
@@ -607,6 +730,59 @@ struct ActionCursor<'a> {
     semantics_version: StatementSemanticsVersion,
     counters: &'a Arc<Mutex<MutationCounters>>,
     row_counters: &'a mut MutationCounters,
+    merge_outcome: Option<(bool, Arc<Vec<MutationTarget>>)>,
+}
+
+/// FalkorDB evaluates MERGE patterns from the last input row back. Existing
+/// matches leave first, then creates and duplicates each leave in input order.
+/// This matters when a following SET updates a node bound by duplicate rows.
+#[allow(clippy::too_many_arguments)]
+async fn execute_bulk_merge(
+    session: &mut dyn GraphMutationSession,
+    operation: &PlanOperation,
+    rows: Vec<BTreeMap<String, CypherValue>>,
+    input_ordinal: u64,
+    clause_ordinal: u32,
+    cursor: &mut ActionCursor<'_>,
+    property_cache: &mut MutationPropertyCache,
+    context: &GraphExecutionContext,
+) -> datafusion::common::Result<Vec<BTreeMap<String, CypherValue>>> {
+    let mut created_targets = HashSet::new();
+    let mut matches = Vec::new();
+    let mut creates = Vec::new();
+    let mut duplicates = Vec::new();
+    for row in rows.into_iter().rev() {
+        context.check_mutation()?;
+        let output = execute_operation(
+            session,
+            operation,
+            row,
+            input_ordinal,
+            clause_ordinal,
+            cursor,
+            property_cache,
+            context,
+        )
+        .await?;
+        context.consume_retained_bytes(size_of::<Vec<BTreeMap<String, CypherValue>>>() as u64)?;
+        match cursor.merge_outcome.take() {
+            Some((true, targets)) => {
+                for target in targets.iter() {
+                    context.consume_retained_bytes(2 * size_of::<MutationTarget>() as u64)?;
+                    created_targets.insert(*target);
+                }
+                creates.push(output);
+            }
+            Some((false, targets)) if targets.iter().any(|target| created_targets.contains(target)) => duplicates.push(output),
+            _ => matches.push(output),
+        }
+    }
+    Ok(matches
+        .into_iter()
+        .chain(creates.into_iter().rev())
+        .chain(duplicates.into_iter().rev())
+        .flatten()
+        .collect())
 }
 
 #[derive(Clone)]
@@ -688,7 +864,7 @@ fn execute_operation_single<'a, 'c>(
     context: &'a GraphExecutionContext,
 ) -> BoxFuture<'a, datafusion::common::Result<()>> {
     Box::pin(async move {
-        check_mutation_context(context)?;
+        context.check_mutation()?;
         match operation {
             PlanOperation::Create { pattern } => {
                 for vertex in &pattern.vertices {
@@ -705,7 +881,7 @@ fn execute_operation_single<'a, 'c>(
                         }
                     }
                     let mut properties = evaluate_properties_async(&vertex.properties, bindings, property_cache, context, false).await?;
-                    let identity = take_node_identity(&mut properties)?;
+                    let identity = take_node_identity(&mut properties, context.uses_id_properties())?;
                     let action = MutationOperation::CreateNode {
                         identity,
                         labels: vertex.labels.iter().map(|label| label.as_str().to_owned()).collect(),
@@ -849,7 +1025,7 @@ fn execute_operation_single<'a, 'c>(
                     }
                 };
                 for value in values {
-                    check_mutation_context(context)?;
+                    context.check_mutation()?;
                     let retained_bytes = estimated_binding_map_bytes(bindings)
                         .saturating_add(size_of::<BTreeMap<String, CypherValue>>() as u64)
                         .saturating_add(estimated_binding_entry_bytes(
@@ -907,6 +1083,20 @@ async fn execute_merge(
     else {
         unreachable!("execute_merge receives a MERGE operation")
     };
+    if !pattern.relationships.is_empty()
+        && pattern.vertices.iter().any(|vertex| {
+            vertex
+                .binding
+                .as_ref()
+                .and_then(|binding| bindings.get(binding.symbol.as_str()))
+                .and_then(as_node_id)
+                .is_none()
+        })
+    {
+        return Err(provider_error(GraphProviderError::InvalidRequest(
+            "relationship MERGE requires two bound nodes".into(),
+        )));
+    }
     let mut rows = vec![(bindings, false)];
     for vertex in &pattern.vertices {
         let mut expansions = reserve_merge_expansions(rows.len(), context)?;
@@ -923,7 +1113,7 @@ async fn execute_merge(
                 continue;
             }
             let mut match_properties = evaluate_properties_async(&vertex.properties, &bindings, property_cache, context, true).await?;
-            let identity = take_node_identity(&mut match_properties)?;
+            let identity = take_node_identity(&mut match_properties, context.uses_id_properties())?;
             let outcome = emit_action(
                 session,
                 MutationOperation::MergeNode {
@@ -962,6 +1152,7 @@ async fn execute_merge(
                     "provider returned a non-node target for node MERGE".into(),
                 )));
             }
+            cursor.merge_outcome = Some((created, Arc::clone(&outcome.targets)));
             let binding = vertex
                 .binding
                 .as_ref()
@@ -1034,6 +1225,7 @@ async fn execute_merge(
                     "provider returned a non-relationship target for relationship MERGE".into(),
                 )));
             }
+            cursor.merge_outcome = Some((created, Arc::clone(&outcome.targets)));
             let binding = relationship.binding.as_ref().map(|binding| ResolvedBinding::Relationship {
                 name: binding.symbol.as_str().to_owned(),
                 source,
@@ -1050,7 +1242,7 @@ async fn execute_merge(
         rows = expand_merge_rows(expansions, context)?;
     }
     let output_bytes = estimated_length(rows.len()).saturating_mul(size_of::<BTreeMap<String, CypherValue>>() as u64);
-    context.budget().consume_retained_bytes(output_bytes).map_err(provider_error)?;
+    context.consume_retained_bytes(output_bytes)?;
     let mut output = Vec::new();
     output
         .try_reserve_exact(rows.len())
@@ -1074,7 +1266,7 @@ async fn execute_merge(
 
 fn reserve_merge_expansions(capacity: usize, context: &GraphExecutionContext) -> datafusion::common::Result<Vec<MergeExpansion>> {
     let bytes = estimated_length(capacity).saturating_mul(size_of::<MergeExpansion>() as u64);
-    context.budget().consume_retained_bytes(bytes).map_err(provider_error)?;
+    context.consume_retained_bytes(bytes)?;
     let mut expansions = Vec::new();
     expansions
         .try_reserve_exact(capacity)
@@ -1117,8 +1309,8 @@ fn expand_merge_rows(
             }
         }
     }
-    check_mutation_context(context)?;
-    context.budget().consume_retained_bytes(retained_bytes).map_err(provider_error)?;
+    context.check_mutation()?;
+    context.consume_retained_bytes(retained_bytes)?;
     let mut rows = Vec::new();
     rows.try_reserve_exact(output_count)
         .map_err(|error| DataFusionError::Execution(format!("failed to reserve MERGE binding rows: {error}")))?;
@@ -1135,7 +1327,7 @@ fn expand_merge_rows(
                 let first_index = rows.len();
                 rows.push((BTreeMap::new(), created));
                 for target in targets.iter().skip(1).copied() {
-                    check_mutation_context(context)?;
+                    context.check_mutation()?;
                     let mut resolved = bindings.clone();
                     insert_resolved_target(&mut resolved, binding.as_ref(), target)?;
                     rows.push((resolved, created));
@@ -1197,7 +1389,7 @@ fn estimated_btree_node_bytes(entry_count: usize) -> u64 {
     estimated_length(node_size).saturating_mul(estimated_length(node_count))
 }
 
-fn estimated_value_heap_bytes(value: &CypherValue) -> u64 {
+pub(crate) fn estimated_value_heap_bytes(value: &CypherValue) -> u64 {
     match value {
         CypherValue::String(value) | CypherValue::Decimal(value) => estimated_string_bytes(value.len()),
         CypherValue::List(values) => estimated_buffer_bytes(values.len(), size_of::<CypherValue>()).saturating_add(
@@ -1400,7 +1592,10 @@ async fn emit_action(
     Ok(action_outcome)
 }
 
-fn take_node_identity(properties: &mut MutationProperties) -> datafusion::common::Result<Option<NodeId>> {
+fn take_node_identity(properties: &mut MutationProperties, id_properties: bool) -> datafusion::common::Result<Option<NodeId>> {
+    if id_properties {
+        return Ok(None);
+    }
     let Some(value) = properties.remove("id") else {
         return Ok(None);
     };
@@ -1678,7 +1873,7 @@ fn evaluate_expression_async<'a>(
                 if let Some(value) = cache.get(target, property.as_str()) {
                     return Ok(value.clone());
                 }
-                let value = fetch_mutation_property(context.read_view(), target, property.as_str()).await?;
+                let value = fetch_mutation_property(context.read_view(), target, property.as_str(), context.uses_id_properties()).await?;
                 cache.set(target, property.as_str(), value.clone());
                 Ok(value)
             }
@@ -1791,8 +1986,9 @@ async fn fetch_mutation_property(
     view: Arc<dyn GraphReadView>,
     target: MutationTarget,
     property: &str,
+    id_properties: bool,
 ) -> datafusion::common::Result<CypherValue> {
-    if property == "id" {
+    if !id_properties && property == "id" {
         if let MutationTarget::Node(node) = target {
             return Ok(CypherValue::Integer(i128::from(node.0)));
         }
@@ -1926,6 +2122,7 @@ fn evaluate_binary(left: CypherValue, operator: GraphBinaryOperator, right: Cyph
                 }
             }
         },
+        Op::Modulo | Op::Power => Err(unsupported_mutation_arithmetic()),
         Op::In => unreachable!(),
         Op::StartsWith | Op::EndsWith | Op::Contains => {
             let (CypherValue::String(left), CypherValue::String(right)) = (left, right) else {
@@ -1941,6 +2138,10 @@ fn evaluate_binary(left: CypherValue, operator: GraphBinaryOperator, right: Cyph
         }
         Op::And | Op::Or => unreachable!(),
     }
+}
+
+fn unsupported_mutation_arithmetic() -> DataFusionError {
+    DataFusionError::NotImplemented("% and ^ are unsupported in mutation expressions".into())
 }
 
 fn arithmetic(
@@ -2033,10 +2234,7 @@ fn evaluate_function(name: &str, arguments: Vec<CypherValue>) -> datafusion::com
 fn decode_input_row(batch: &RecordBatch, row: usize) -> datafusion::common::Result<BTreeMap<String, CypherValue>> {
     let mut values = BTreeMap::new();
     for (index, field) in batch.schema().fields().iter().enumerate() {
-        values.insert(
-            field.name().clone(),
-            decode_array_value(batch.column(index), row, field.data_type())?,
-        );
+        values.insert(field.name().clone(), decode_mutation_value(batch.column(index), row)?);
     }
     Ok(values)
 }
@@ -2068,201 +2266,6 @@ fn stable_input_value(value: &CypherValue) -> CypherValue {
         }
         value => value.clone(),
     }
-}
-
-fn decode_array_value(array: &ArrayRef, row: usize, data_type: &DataType) -> datafusion::common::Result<CypherValue> {
-    if array.is_null(row) {
-        return Ok(CypherValue::Null);
-    }
-    if data_type == &canonical_value_data_type() {
-        return value_from_array(array.as_ref(), row).map_err(|error| DataFusionError::Execution(error.to_string()));
-    }
-    match data_type {
-        DataType::Boolean => Ok(CypherValue::Boolean(
-            array.as_any().downcast_ref::<BooleanArray>().unwrap().value(row),
-        )),
-        DataType::Int64 => Ok(CypherValue::Integer(i128::from(
-            array.as_any().downcast_ref::<Int64Array>().unwrap().value(row),
-        ))),
-        DataType::UInt64 => Ok(CypherValue::Node(NodeId(
-            array.as_any().downcast_ref::<UInt64Array>().unwrap().value(row),
-        ))),
-        DataType::Float64 => Ok(CypherValue::Float(
-            array.as_any().downcast_ref::<Float64Array>().unwrap().value(row),
-        )),
-        DataType::Utf8 => Ok(CypherValue::String(
-            array.as_any().downcast_ref::<StringArray>().unwrap().value(row).to_owned(),
-        )),
-        DataType::List(field) if field.data_type() == &canonical_value_data_type() => {
-            let list = array
-                .as_any()
-                .downcast_ref::<ListArray>()
-                .ok_or_else(|| DataFusionError::Execution("expected list array".into()))?;
-            let values = list.value(row);
-            let items = (0..values.len())
-                .map(|index| value_from_array(values.as_ref(), index).map_err(|error| DataFusionError::Execution(error.to_string())))
-                .collect::<datafusion::common::Result<Vec<_>>>()?;
-            Ok(CypherValue::List(items))
-        }
-        DataType::Struct(fields) if field_named(fields, "record_id").is_some() => decode_relationship(array, row),
-        DataType::Struct(fields) if field_named(fields, "nodes").is_some() && field_named(fields, "relationships").is_some() => {
-            decode_path(array, row)
-        }
-        DataType::Struct(_) => Err(provider_error(GraphProviderError::UnsupportedCapability {
-            capability: "mutation input struct type",
-        })),
-        DataType::Int8 | DataType::Int16 | DataType::Int32 => {
-            let scalar = datafusion::common::ScalarValue::try_from_array(array, row)?;
-            Ok(CypherValue::Integer(scalar_to_i128(&scalar)?))
-        }
-        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 => {
-            let scalar = datafusion::common::ScalarValue::try_from_array(array, row)?;
-            Ok(CypherValue::Integer(scalar_to_i128(&scalar)?))
-        }
-        DataType::Float32 => {
-            let scalar = datafusion::common::ScalarValue::try_from_array(array, row)?;
-            match scalar {
-                datafusion::common::ScalarValue::Float32(Some(value)) => Ok(CypherValue::Float(f64::from(value))),
-                _ => Ok(CypherValue::Null),
-            }
-        }
-        _ => Err(provider_error(GraphProviderError::UnsupportedCapability {
-            capability: "mutation input Arrow value type",
-        })),
-    }
-}
-
-fn scalar_to_i128(value: &datafusion::common::ScalarValue) -> datafusion::common::Result<i128> {
-    use datafusion::common::ScalarValue as S;
-    match value {
-        S::Int8(Some(value)) => Ok(i128::from(*value)),
-        S::Int16(Some(value)) => Ok(i128::from(*value)),
-        S::Int32(Some(value)) => Ok(i128::from(*value)),
-        S::Int64(Some(value)) => Ok(i128::from(*value)),
-        S::UInt8(Some(value)) => Ok(i128::from(*value)),
-        S::UInt16(Some(value)) => Ok(i128::from(*value)),
-        S::UInt32(Some(value)) => Ok(i128::from(*value)),
-        S::UInt64(Some(value)) => Ok(i128::from(*value)),
-        _ => Err(DataFusionError::Execution("expected an integer Arrow scalar".into())),
-    }
-}
-
-fn decode_relationship(array: &ArrayRef, row: usize) -> datafusion::common::Result<CypherValue> {
-    let relationships = array.as_any().downcast_ref::<StructArray>().unwrap();
-    let source = u64_field(relationships, row, "source")?;
-    let destination = u64_field(relationships, row, "destination")?;
-    let relationship_type = string_field(relationships, row, "relationship_type")?;
-    let kind = string_field(relationships, row, "kind")?;
-    let record_id = nullable_u64_field(relationships, row, "record_id")?;
-    let reference = match (kind.as_str(), record_id) {
-        ("structural", _) | (_, None) => RelationshipRef::structural(NodeId(source), NodeId(destination), relationship_type),
-        (_, Some(record_id)) => {
-            RelationshipRef::identified(RelationshipId(record_id), NodeId(source), NodeId(destination), relationship_type)
-        }
-    };
-    Ok(CypherValue::Relationship(reference))
-}
-
-fn decode_path(array: &ArrayRef, row: usize) -> datafusion::common::Result<CypherValue> {
-    let path = array.as_any().downcast_ref::<StructArray>().unwrap();
-    let nodes_index = field_named(path.fields(), "nodes").unwrap();
-    let relationships_index = field_named(path.fields(), "relationships").unwrap();
-    let nodes = path
-        .column(nodes_index)
-        .as_any()
-        .downcast_ref::<ListArray>()
-        .ok_or_else(|| DataFusionError::Execution("path nodes are not a list".into()))?
-        .value(row);
-    let nodes = nodes
-        .as_any()
-        .downcast_ref::<UInt64Array>()
-        .ok_or_else(|| DataFusionError::Execution("path node identifiers are not UInt64".into()))?;
-    let node_ids = (0..nodes.len()).map(|index| NodeId(nodes.value(index))).collect::<Vec<_>>();
-    let relationships = path
-        .column(relationships_index)
-        .as_any()
-        .downcast_ref::<ListArray>()
-        .ok_or_else(|| DataFusionError::Execution("path relationships are not a list".into()))?
-        .value(row);
-    let relationships = relationships.as_any().downcast_ref::<StructArray>().unwrap();
-    let mut path_relationships = Vec::with_capacity(relationships.len());
-    for index in 0..relationships.len() {
-        let identity = relationships
-            .column(field_named(relationships.fields(), "identity").unwrap())
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
-        let kind = identity
-            .column(0)
-            .as_any()
-            .downcast_ref::<datafusion::arrow::array::UInt8Array>()
-            .unwrap()
-            .value(index);
-        let source = nullable_u64_field(identity, index, "source")?;
-        let destination = nullable_u64_field(identity, index, "destination")?;
-        let relationship_type = nullable_string_field(identity, index, "relationship_type")?.unwrap_or_default();
-        let record_id = nullable_u64_field(identity, index, "record_id")?;
-        let identity = if kind == 1 {
-            RelationshipIdentity::Identified(RelationshipId(
-                record_id.ok_or_else(|| DataFusionError::Execution("identified path relationship has no record id".into()))?,
-            ))
-        } else {
-            RelationshipIdentity::Structural {
-                source: NodeId(source.ok_or_else(|| DataFusionError::Execution("structural path has no source".into()))?),
-                destination: NodeId(destination.ok_or_else(|| DataFusionError::Execution("structural path has no destination".into()))?),
-                relationship_type,
-            }
-        };
-        let orientation = relationships
-            .column(field_named(relationships.fields(), "orientation").unwrap())
-            .as_any()
-            .downcast_ref::<datafusion::arrow::array::UInt8Array>()
-            .unwrap()
-            .value(index);
-        path_relationships.push(PathRelationship::new(
-            identity,
-            if orientation == 0 {
-                TraversalOrientation::Forward
-            } else {
-                TraversalOrientation::Reverse
-            },
-        ));
-    }
-    Path::new(node_ids, path_relationships)
-        .map(CypherValue::Path)
-        .map_err(|error| DataFusionError::Execution(error.to_string()))
-}
-
-fn field_named(fields: &Fields, name: &str) -> Option<usize> {
-    fields.iter().position(|field| field.name() == name)
-}
-
-fn u64_field(array: &StructArray, row: usize, name: &str) -> datafusion::common::Result<u64> {
-    nullable_u64_field(array, row, name)?.ok_or_else(|| DataFusionError::Execution(format!("relationship field `{name}` is null")))
-}
-
-fn nullable_u64_field(array: &StructArray, row: usize, name: &str) -> datafusion::common::Result<Option<u64>> {
-    let index = field_named(array.fields(), name).ok_or_else(|| DataFusionError::Execution(format!("missing UInt64 field `{name}`")))?;
-    let values = array
-        .column(index)
-        .as_any()
-        .downcast_ref::<UInt64Array>()
-        .ok_or_else(|| DataFusionError::Execution(format!("field `{name}` is not UInt64")))?;
-    Ok((!values.is_null(row)).then(|| values.value(row)))
-}
-
-fn string_field(array: &StructArray, row: usize, name: &str) -> datafusion::common::Result<String> {
-    nullable_string_field(array, row, name)?.ok_or_else(|| DataFusionError::Execution(format!("relationship field `{name}` is null")))
-}
-
-fn nullable_string_field(array: &StructArray, row: usize, name: &str) -> datafusion::common::Result<Option<String>> {
-    let index = field_named(array.fields(), name).ok_or_else(|| DataFusionError::Execution(format!("missing string field `{name}`")))?;
-    let values = array
-        .column(index)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .ok_or_else(|| DataFusionError::Execution(format!("field `{name}` is not Utf8")))?;
-    Ok((!values.is_null(row)).then(|| values.value(row).to_owned()))
 }
 
 fn materialize_mutation_result_value(
@@ -2469,6 +2472,33 @@ async fn evaluate_returning(
         values.push(evaluate_expression_async(&projection.expression, bindings, cache, context).await?);
     }
     Ok(values)
+}
+
+async fn evaluate_count_returning(
+    projections: &[Projection],
+    binding_rows: &[BTreeMap<String, CypherValue>],
+    cache: &mut MutationPropertyCache,
+    context: &GraphExecutionContext,
+) -> datafusion::common::Result<Vec<CypherValue>> {
+    let mut counts = Vec::with_capacity(projections.len());
+    for projection in projections {
+        let GraphExpression::Function { arguments, .. } = &projection.expression else {
+            unreachable!("count projections are validated before execution");
+        };
+        let count = if let [argument] = arguments.as_slice() {
+            let mut count = 0_i128;
+            for bindings in binding_rows {
+                context.check_mutation()?;
+                let value = evaluate_expression_async(argument, bindings, cache, context).await?;
+                count += i128::from(!matches!(value, CypherValue::Null | CypherValue::Missing));
+            }
+            count
+        } else {
+            binding_rows.len() as i128
+        };
+        counts.push(CypherValue::Integer(count));
+    }
+    Ok(counts)
 }
 
 fn rows_to_batch(rows: &[Vec<CypherValue>], schema: &SchemaRef) -> datafusion::common::Result<RecordBatch> {

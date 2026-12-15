@@ -579,23 +579,26 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
 $$;
 REVOKE ALL ON FUNCTION hydradb.maintains(text, regclass) FROM PUBLIC;
 
--- Records, before an ALTER TABLE runs, which pg_hydradb triggers fire for
+-- Records, before ALTER TABLE or CREATE TRIGGER, which pg_hydradb triggers fire for
 -- every write, for check_source_changes to flag a graph one of them stops
 -- firing for every write in: disabled, or enabled only for origin or replica
 -- writes, it lets some writes go unmirrored. Only a change from always counts,
 -- since a restore creates each trigger enabled for origin writes and then
 -- makes it fire always. The record lasts until the transaction ends; this
--- runs before every ALTER TABLE in the database, so it only reads.
+-- runs before every ALTER TABLE or CREATE TRIGGER in the database, so it only reads.
 CREATE FUNCTION hydradb.record_trigger_modes() RETURNS event_trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
     PERFORM set_config('pg_hydradb.firing_always', COALESCE((
         SELECT string_agg(t.oid::text, ',') FROM pg_trigger t
-        WHERE t.tgfoid = to_regprocedure('hydradb.maintain_rows()') AND t.tgenabled = 'A'), ''), true);
+        WHERE t.tgfoid = to_regprocedure('hydradb.maintain_rows()') AND t.tgenabled = 'A'), ''), true),
+        set_config('pg_hydradb.registered_graphs', COALESCE((
+            SELECT string_agg(registration::text, ',') FROM hydradb.graphs
+            WHERE indexed AND TG_TAG = 'CREATE TRIGGER'), ''), true);
 END
 $$;
 REVOKE ALL ON FUNCTION hydradb.record_trigger_modes() FROM PUBLIC;
-CREATE EVENT TRIGGER pg_hydradb_record_trigger_modes ON ddl_command_start WHEN TAG IN ('ALTER TABLE')
+CREATE EVENT TRIGGER pg_hydradb_record_trigger_modes ON ddl_command_start WHEN TAG IN ('ALTER TABLE', 'CREATE TRIGGER')
     EXECUTE FUNCTION hydradb.record_trigger_modes();
 
 -- A declared column as the graph depends on it: its type with modifier,
@@ -875,6 +878,61 @@ BEGIN
         END IF;
         RETURN;
     END IF;
+    IF TG_TAG = 'CREATE TRIGGER' THEN
+        PERFORM g.registration
+        FROM hydradb.graphs g
+        WHERE EXISTS (
+            SELECT 1
+            FROM pg_event_trigger_ddl_commands() c
+            JOIN pg_trigger t ON c.classid = 'pg_trigger'::regclass AND t.oid = c.objid
+            JOIN (
+                SELECT graph, relation FROM hydradb.graph_vertex_tables
+                UNION SELECT graph, relation FROM hydradb.graph_edge_tables
+            ) d ON d.graph = g.name AND d.relation = t.tgrelid
+            WHERE t.tgname IN (SELECT 'pg_hydradb_' || md5(g.name) || suffix FROM unnest(ARRAY['_i', '_d', '_r', '_t']) suffix)
+        )
+        ORDER BY g.registration
+        FOR KEY SHARE OF g;
+        IF EXISTS (
+            SELECT 1
+            FROM pg_event_trigger_ddl_commands() c
+            JOIN pg_trigger t ON c.classid = 'pg_trigger'::regclass AND t.oid = c.objid
+            WHERE t.tgname ~ '^pg_hydradb_[0-9a-f]{32}_[idrt]$'
+                AND (t.oid::text = ANY (string_to_array(current_setting('pg_hydradb.firing_always', true), ','))
+                    OR current_setting('transaction_isolation') IN ('repeatable read', 'serializable'))
+                AND NOT EXISTS (
+                    SELECT 1 FROM hydradb.graphs g
+                    JOIN (
+                        SELECT graph, relation FROM hydradb.graph_vertex_tables
+                        UNION SELECT graph, relation FROM hydradb.graph_edge_tables
+                    ) d ON d.graph = g.name AND d.relation = t.tgrelid
+                    WHERE t.tgname IN (SELECT 'pg_hydradb_' || md5(g.name) || suffix FROM unnest(ARRAY['_i', '_d', '_r', '_t']) suffix))
+        ) THEN
+            RAISE EXCEPTION 'cannot establish graph registration visibility for pg_hydradb trigger'
+                USING ERRCODE = 'serialization_failure',
+                    HINT = 'Retry the DDL in a new READ COMMITTED transaction.';
+        END IF;
+        FOR changed IN
+            SELECT g.registration,
+                min(format('replaced pg_hydradb trigger %s on %s, so writes to it may not be mirrored',
+                    t.tgname, t.tgrelid::regclass)) AS reason
+            FROM pg_event_trigger_ddl_commands() c
+            JOIN pg_trigger t ON c.classid = 'pg_trigger'::regclass AND t.oid = c.objid
+            JOIN hydradb.graphs g ON g.indexed AND g.needs_refresh IS NULL
+                AND t.tgname IN (SELECT 'pg_hydradb_' || md5(g.name) || suffix FROM unnest(ARRAY['_i', '_d', '_r', '_t']) suffix)
+            JOIN (
+                SELECT graph, relation FROM hydradb.graph_vertex_tables
+                UNION SELECT graph, relation FROM hydradb.graph_edge_tables
+            ) d ON d.graph = g.name AND d.relation = t.tgrelid
+            WHERE t.oid::text = ANY (string_to_array(current_setting('pg_hydradb.firing_always', true), ','))
+                OR NOT (g.registration::text = ANY (string_to_array(current_setting('pg_hydradb.registered_graphs', true), ',')))
+            GROUP BY g.registration
+            ORDER BY g.registration
+        LOOP
+            PERFORM hydradb.flag_graph(changed.registration, changed.reason);
+        END LOOP;
+        RETURN;
+    END IF;
     -- ddl_command_end. A renamed collation or schema changes no column, only
     -- the name a declared column's collation is recorded by.
     PERFORM hydradb.rerecord_states();
@@ -978,7 +1036,7 @@ $$;
 REVOKE ALL ON FUNCTION hydradb.check_source_changes() FROM PUBLIC;
 CREATE EVENT TRIGGER pg_hydradb_refuse_source_drops ON sql_drop
     EXECUTE FUNCTION hydradb.check_source_changes();
-CREATE EVENT TRIGGER pg_hydradb_check_altered_sources ON ddl_command_end WHEN TAG IN ('ALTER TABLE', 'CREATE TABLE', 'ALTER TRIGGER', 'ALTER COLLATION', 'ALTER SCHEMA')
+CREATE EVENT TRIGGER pg_hydradb_check_altered_sources ON ddl_command_end WHEN TAG IN ('ALTER TABLE', 'CREATE TABLE', 'CREATE TRIGGER', 'ALTER TRIGGER', 'ALTER COLLATION', 'ALTER SCHEMA')
     EXECUTE FUNCTION hydradb.check_source_changes();
 
 -- Refuses DROP INDEX CONCURRENTLY of the last unique index a graph key relies
@@ -1450,8 +1508,7 @@ REVOKE ALL ON FUNCTION hydradb.require_owner(text, regclass[]) FROM PUBLIC;
 -- for every write: creates any that are missing and sets all of them to
 -- ENABLE ALWAYS. create_graph installs them; refresh_graph puts back any that
 -- were dropped or disabled since, so that once it has rebuilt the graph every
--- later write is mirrored again. Neither change of mode is a step away from
--- always, so neither flags the graph (check_source_changes).
+-- later write is mirrored again.
 CREATE FUNCTION hydradb.install_triggers(graph_name text) RETURNS void
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
@@ -1460,6 +1517,8 @@ DECLARE
     source_relation regclass;
     foreign_trigger name;
 BEGIN
+    UPDATE hydradb.graphs SET needs_refresh = 'being rebuilt by hydradb.install_triggers'
+    WHERE name = graph_name AND needs_refresh IS NULL;
     FOR source_relation IN
         SELECT relation FROM hydradb.graph_vertex_tables WHERE graph = graph_name
         UNION SELECT relation FROM hydradb.graph_edge_tables WHERE graph = graph_name
@@ -1552,8 +1611,10 @@ BEGIN
         OR jsonb_typeof(edge_tables) IS DISTINCT FROM 'array' THEN
         RAISE EXCEPTION 'vertex_tables must be a non-empty JSON array and edge_tables a JSON array';
     END IF;
-    IF jsonb_array_length(vertex_tables) > 64 OR jsonb_array_length(edge_tables) > 64 THEN
-        RAISE EXCEPTION 'a graph has at most 64 vertex tables and 64 edge tables';
+    -- The catalog and the copy number tables with a smallint (ordinal and
+    -- label), so this is the most they can store, not a tuning limit.
+    IF jsonb_array_length(vertex_tables) > 32767 OR jsonb_array_length(edge_tables) > 32767 THEN
+        RAISE EXCEPTION 'a graph has at most 32767 vertex tables and 32767 edge tables';
     END IF;
     IF EXISTS (SELECT 1 FROM hydradb.graphs WHERE name = graph_name) THEN
         RAISE EXCEPTION 'graph % is already registered', graph_name;
@@ -1666,6 +1727,7 @@ BEGIN
         RAISE EXCEPTION 'graph %: %', graph_name, unfit
             USING HINT = 'Shorten or remove that value, then register the graph.';
     END IF;
+    UPDATE hydradb.graphs SET needs_refresh = NULL WHERE name = graph_name AND needs_refresh IS NOT NULL;
 END
 $$;
 REVOKE ALL ON FUNCTION hydradb.create_graph(text, jsonb, jsonb) FROM PUBLIC;
@@ -1828,8 +1890,6 @@ BEGIN
             UNION ALL SELECT relation, source_column FROM hydradb.graph_edge_tables WHERE graph = graph_name
             UNION ALL SELECT relation, target_column FROM hydradb.graph_edge_tables WHERE graph = graph_name
         ) d;
-        -- While the graph is still flagged, so putting a trigger back flags
-        -- nothing.
         PERFORM hydradb.install_triggers(graph_name);
         DELETE FROM hydradb.graph_adjacency WHERE graph = graph_id;
         DELETE FROM hydradb.graph_vertices WHERE graph = graph_id;

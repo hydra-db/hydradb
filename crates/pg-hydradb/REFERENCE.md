@@ -147,8 +147,11 @@ The rules:
   query that joins the results.
 - **Permanent tables only.** A registration outlives the session; a temporary
   table does not.
-- **How many.** A graph has at least 1 and at most 64 vertex tables, and at
-  most 64 edge tables. Vertex labels must be unique in a graph, and so must
+- **How many.** A graph has at least 1 vertex table and any number of edge
+  tables, up to 32,767 of each, the most the catalog's `smallint` table
+  numbers can hold. Every call
+  checks every table, so each one adds a little to every query. Vertex labels
+  must be unique in a graph, and so must
   edge labels. Every `source_label` and `target_label` must name one of the
   graph's vertex tables.
 - **Fields.** Each declaration takes only the fields shown, plus `sort_key` for
@@ -233,25 +236,30 @@ Each response also has:
 
 ### Options and limits
 
-Unknown fields, wrong types and values above the hard limits are errors.
+Unknown fields, wrong types and values above a hard limit are errors.
 
 - `direction` is `outgoing` (default), `incoming` or `both`.
 - `edge_kind` keeps only edges of that exact type.
 
 Each limit bounds a different kind of work, so a small result limit doesn't let
-a query load an unlimited amount of data.
+a query load an unlimited amount of data. Only the limits that bound memory
+have a hard limit. The rest are yours to raise as far as you like; the memory
+limits still stop a query that would load or return too much.
 
 | Option | Default | Hard limit |
 | --- | ---: | ---: |
-| `max_depth` | 5 | 255 |
-| `max_vertices` | 20,000 | 20,000 |
-| `max_edges` | 5,000 | 5,000 |
-| `max_edge_visits` | 1,000,000 | 10,000,000 |
+| `max_depth` | 5 | none |
+| `max_vertices` | 20,000 | none |
+| `max_edges` | 5,000 | none |
+| `max_edge_visits` | 1,000,000 | none |
 | `max_result_bytes` | 8 MiB | 64 MiB |
-| `max_sources` | 32 | 128 |
+| `max_sources` | 32 | none |
 | `max_snapshot_bytes` | 128 MiB | 512 MiB |
 
 - **Must be positive:** the vertex, source and snapshot limits.
+- **`max_edge_visits`** bounds CPU, not memory. Without a hard limit, a large
+  value leaves PostgreSQL's `statement_timeout` as the only bound on how long
+  a query runs.
 - **`max_snapshot_bytes`** limits what a query loads from the copy. Each
   vertex counts 128 bytes and each edge 192, plus the length of its key, sort
   key or type (the table label when there's no `kind` column). So it also
@@ -311,13 +319,13 @@ Options:
 | --- | --- | --- |
 | `edge_kinds` | every type | Edge types to follow |
 | `direction` | `outgoing` | `outgoing`, `incoming` or `both` |
-| `max_depth` | 16 | Longest path, in edges; at most 255 |
+| `max_depth` | 16 | Longest path, in edges |
 | `paths_per_pair` | 1 | Paths kept per source and target (or per source, without targets), shortest first; 0 keeps every shortest path |
 | `max_paths` | 100,000 | Total paths returned |
 | `unordered_pairs` | `false` | With targets, one pair per two vertices, from the smaller key |
 | `balance_parallel_edges` | `false` | With `unordered_pairs`, share `max_paths` across routes, so a route with many parallel edges doesn't take it all |
-| `max_candidates` | 250,000 | Paths and vertices the search may hold at once |
-| `max_edge_visits` | 1,000,000 | Edges the search may look at; at most 10,000,000 |
+| `max_search_bytes` | 128 MiB | Memory the search may hold at once; at most 512 MiB |
+| `max_edge_visits` | 1,000,000 | Edges the search may look at |
 | `max_result_bytes` | 8 MiB | Result size; at most 64 MiB |
 
 How the search works:
@@ -330,8 +338,17 @@ How the search works:
   reaches.
 - **Otherwise** it lists simple paths, and every combination of parallel edges
   counts as its own path. The number of paths can grow very fast with
-  `max_depth`, so `max_candidates` and `max_edge_visits` turn an oversized
+  `max_depth`, so `max_search_bytes` and `max_edge_visits` turn an oversized
   request into an error rather than a cut-off answer.
+- **What `max_search_bytes` counts.** Everything the search holds at once, by
+  size: each vertex it reaches (64 bytes), each relationship it keeps from
+  the vertices it scans (48 bytes), each partial path it queues and each path
+  it collects or rebuilds (its vertices and edges), and each parallel-edge
+  variant. A high-degree vertex costs its relationships, not just itself. A long path costs more than a short one, so a deep search over a
+  long chain fails as soon as its paths would pass the budget, before they
+  are built. That includes `balance_parallel_edges`, however large
+  `max_paths` is. A path counts against `max_result_bytes` instead once it
+  is listed in the result.
 - **Result size.** `max_result_bytes` is counted as each path is listed, and
   going over is also an error rather than a cut. The final JSON is checked
   against it again.
@@ -480,10 +497,18 @@ graph, make the change, register the graph again.
 
 ### Refused
 
-After every `ALTER TABLE`, `CREATE TABLE` and `ALTER TRIGGER`, the check looks
-at what the command left behind, not at what the command was. So kinds of
-change nobody listed are caught too. Refused:
+After every `ALTER TABLE`, `CREATE TABLE`, `CREATE TRIGGER` and `ALTER TRIGGER`,
+the check looks at what the command left behind, not at what the command was.
+So kinds of change nobody listed are caught too. Refused:
 
+- **Trigger DDL with uncertain registration visibility.** In `REPEATABLE READ`
+  or `SERIALIZABLE`, creating or replacing a trigger with a managed name requires
+  its graph registration and source mapping to be visible. Otherwise the command
+  fails with SQLSTATE `40001`; retry in a new `READ COMMITTED` transaction. This
+  prevents a snapshot taken before concurrent registration or refresh from hiding
+  a replacement that would leave writes unmirrored. Matching registrations are
+  locked before checking their pause state, so a snapshot of a previously paused
+  graph also fails with `40001` after a concurrent refresh.
 - **Any change to a graph column.** `create_graph` records each column's type
   with its length, collation, nullability and whether it's generated. A command
   that leaves any of that different, or the column missing by name, is
@@ -587,6 +612,10 @@ for a long key, until `hydradb.refresh_graph` rebuilds the copy:
   made in the meantime aren't copied, so the graph stays paused even after the
   change is undone. This is how a data-only restore with `--disable-triggers`
   loads a table.
+- **Replacing one of a graph's triggers with `CREATE OR REPLACE TRIGGER`.**
+  Replacing an always-firing trigger pauses the graph even if it is later put
+  back, since writes made under the replacement may be missing from the copy.
+  Creating a new trigger during a restore does not pause the graph.
 - **Dropping one of a graph's triggers.** This isn't refused, because
   `pg_dump --clean` drops the triggers first. The graph stays paused even if
   the trigger is created again by hand, since writes made without it aren't in
@@ -769,69 +798,3 @@ numbered by `(label, key)`.
 
 To add a new storage, implement `GraphRead`. SPI, permissions, triggers and
 transaction-id handling stay in this adapter.
-
-## Optional benchmarks
-
-```sh
-PGHYDRADB_QUERY_BENCHMARK=1 PGHYDRADB_QUERY_BENCHMARK_ITERATIONS=7 just pg-test
-```
-
-This uses only the throwaway test server. It builds two fixed graphs, each with
-10,000 vertices and 60,000 edges:
-
-- a one-way cycle with six separate parallel edges per hop;
-- a broader, hub-heavy graph: a cycle plus 50,000 edges whose sources are skewed
-  (a cubic skew) and whose targets are spread by modular arithmetic.
-
-It runs reachable vertices, reachable edges, and one path between a pair, at
-depths 5, 8 and 10. For each query it prints JSON lines with p50 and p95
-(nearest rank), the response size, and the full last response.
-
-- **`cold_backend`** opens a new connection for each sample.
-- **`repeated_backend`** warms up one connection and reuses it.
-
-"Cold" here doesn't mean PostgreSQL's shared buffers or the OS page cache are
-empty. Timings include the SQL round trip and decoding the full JSON, not
-opening the connection or setting up the graph.
-
-**Limits of these numbers:**
-- the cycle has tiny neighbourhoods;
-- the skewed graph does reach more vertices, but it isn't a fitted power-law
-  workload;
-- neither is a performance promise for any application. Measure with your own
-  graph shape, row-level security, concurrent clients and hardware before
-  setting a target.
-
-```sh
-PGHYDRADB_WRITE_BENCHMARK=1 just pg-test
-```
-
-This builds a graph of 10,000 pages and 100,000 links (`--vertices` and
-`--edges` in `tests/write_benchmark.py` change the size). It reports:
-- how long `create_graph` takes to fill the copy;
-- the size of the copy's tables;
-- for 1, 100 and 10,000 edges, the time to UPDATE, then INSERT, then DELETE
-  that many edges with their triggers, and for the next one-hop query after
-  each.
-
-One run with 100,000 pages and 1,000,000 links, with foreign keys from both
-link columns to the pages (PostgreSQL 18, `shared_buffers = 4GB`, an AWS
-Graviton server with 8 vCPUs and 64 GB of RAM). Each figure is one statement,
-the last of three runs:
-
-| Write | 1 edge | 100 edges | 10,000 edges |
-|---|---:|---:|---:|
-| UPDATE (move each edge's target) | 2.6 ms | 9.9 ms | 0.47 s |
-| INSERT new edges | 1.5 ms | 5.6 ms | 0.35 s |
-| DELETE edges | 1.2 ms | 3.2 ms | 0.12 s |
-
-- **Fill:** `create_graph` took 18 s. The copy used 297 MB for the adjacency
-  table and 16 MB for the vertex table.
-- **First runs are slower:** the first two 10,000-edge UPDATEs after the fill
-  took 2.0 s and 1.3 s.
-- **Less memory:** with the default `shared_buffers = 128MB`, the 10,000-edge
-  batches took 0.76 s (UPDATE), 0.40 s (INSERT) and 0.22 s (DELETE).
-- **Reads stay fast:** the one-hop query after each write took 0.3–1.1 ms.
-
-These numbers depend on hardware, memory and graph shape. Run the benchmark on
-your own server before relying on them.

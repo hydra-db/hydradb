@@ -1,46 +1,17 @@
 use super::*;
-use futures::{stream, FutureExt as _, StreamExt as _, TryStreamExt as _};
+pub(crate) use hydradb_graph_slate::counter::{add_counter_txn, decrement_counter_txn, increment_counter_txn};
 pub(crate) use hydradb_graph_slate::write::*;
+
+use futures::{stream, FutureExt as _, StreamExt as _, TryStreamExt as _};
 use tracing::Instrument as _;
 
 #[cfg(feature = "opencypher")]
 mod owned_relationships;
-
-/// Largest relationship import whose guarded reads are warmed before the
-/// writer permit. Matches the cached-read limit (`MAX_CACHED_REMOTE_ITEMS`), so
-/// a bulk import cannot sweep the block cache.
-const RELATIONSHIP_IMPORT_WARM_MAX_ROWS: usize = 1_024;
-/// Entries read per identity-scan prefix when warming; enough to admit its
-/// blocks without walking a pathological number of parallel relationships.
+mod transact;
 #[cfg(feature = "opencypher")]
-const RELATIONSHIP_IMPORT_WARM_MAX_SCAN_ENTRIES: usize = 8;
+use transact::WriteOutcome;
 
-/// Reads a warmed relationship import may make before the writer permit.
-///
-/// The row gate keeps a bulk import out of the cache entirely; this bounds what
-/// a batch inside that gate can admit, which the row count does not: one row
-/// costs up to two endpoint keys, the direct edge, two degree counters, the
-/// relationship counter, the merge pointer, and then either the record that
-/// pointer names or a bounded property-index scan. A batch that exhausts this
-/// stops warming and the guarded transaction reads the rest as it always has.
-const RELATIONSHIP_IMPORT_WARM_MAX_READS: usize = 4_096;
 const VERTEX_DELETE_READ_CONCURRENCY: usize = 16;
-const METADATA_NOOP_PREFLIGHT_MAX_ITEMS: usize = 32;
-static DELETE_PREPARATION_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-const DELETE_PREPARATION_MAX_VERTICES: usize = 4096;
-/// Stale prepared discoveries a vertex delete tolerates before it discovers
-/// incident edges under the writer guard instead. A stale preparation means a
-/// committed write changed an edge of a vertex in this very delete; under
-/// sustained edge writes to those vertices, re-preparing outside the writer
-/// loses the same race on every attempt until `GRAPH_TXN_MAX_RETRIES`.
-const DELETE_STALE_PREPARATIONS_BEFORE_GUARDED: usize = 1;
-const DELETE_PREPARATION_BYTES: u64 = 8 * 1024 * 1024;
-const DELETE_APPLY_WARM_MAX_KEYS: usize = 1024;
-/// Reads a relationship delete may make warming its guarded reads before the
-/// writer permit: the same bound as the vertex-delete apply warm, shared by the
-/// point keys and the survivor-check prefixes.
-#[cfg(feature = "opencypher")]
-const RELATIONSHIP_DELETE_WARM_MAX_READS: usize = DELETE_APPLY_WARM_MAX_KEYS;
 
 /// What [`GraphShard::set_property_on_existing_vertices`] did.
 #[cfg(feature = "opencypher")]
@@ -148,41 +119,9 @@ fn write_back_sweep_span(cell_id: &str, root: bool) -> tracing::Span {
         )
     }
 }
-/// Most relationship deletions a batch may carry and still be warmed. Above it
-/// the warm is skipped before a key is built, so a bulk delete cannot spend its
-/// preparation assembling keys the read budget would never reach. Matches the
-/// import warm's row gate. Replay guards do not count: each is one point key,
-/// so they are capped at the read budget instead of gating the batch.
-#[cfg(feature = "opencypher")]
-const RELATIONSHIP_DELETE_WARM_MAX_ROWS: usize = RELATIONSHIP_IMPORT_WARM_MAX_ROWS;
 /// Survivor checks in flight at once inside the guarded relationship delete.
 #[cfg(feature = "opencypher")]
 const RELATIONSHIP_DELETE_SURVIVOR_CONCURRENCY: usize = 16;
-
-fn is_stale_delete_preparation(error: &GraphError) -> bool {
-    matches!(
-        error,
-        GraphError::ConditionalWriteConflict {
-            operation: "validate_vertex_delete_preparation",
-            ..
-        }
-    )
-}
-
-async fn run_cancellable_delete_preparation<T>(preparation: impl std::future::Future<Output = Result<T>>) -> Result<T> {
-    match crate::QueryCancellationToken::current() {
-        Some(token) => tokio::select! {
-            biased;
-            _ = token.cancelled() => Err(GraphError::QueryTimeout {
-                operation: "query_cancelled",
-                elapsed_ms: 0,
-                limit_ms: 0,
-            }),
-            result = preparation => result,
-        },
-        None => preparation.await,
-    }
-}
 
 /// Stamp a failure onto the span that raised it.
 ///
@@ -204,7 +143,7 @@ fn record_error_class(error: &GraphError) {
 /// attribution to a specific mutation, and the loop is where that lives.
 /// The `storage.txn` span for one relationship import attempt.
 ///
-/// `import_relationships_batch_txn_locked` records its phase timings on
+/// `import_relationships_batch_txn` records its phase timings on
 /// `tracing::Span::current()`, which is this span, not `shard.write_txn`. A
 /// field a span did not declare is silently dropped, so while this span was a
 /// bare `storage.txn` none of the `hydradb.relimport.*` fields ever reached a
@@ -224,7 +163,6 @@ fn relationship_import_txn_span(operation: &'static str, relationships: usize) -
         hydradb.relimport.structural_check_us = tracing::field::Empty,
         hydradb.relimport.segment_scans = tracing::field::Empty,
         hydradb.relimport.segment_neighbors = tracing::field::Empty,
-        hydradb.relimport.counter_read_us = tracing::field::Empty,
         hydradb.relimport.commit_us = tracing::field::Empty,
     )
 }
@@ -254,7 +192,6 @@ fn write_txn_span(cell_id: &str, edge_type: Option<&str>) -> tracing::Span {
         hydradb.relimport.structural_check_us = tracing::field::Empty,
         hydradb.relimport.segment_scans = tracing::field::Empty,
         hydradb.relimport.segment_neighbors = tracing::field::Empty,
-        hydradb.relimport.counter_read_us = tracing::field::Empty,
         hydradb.relimport.commit_us = tracing::field::Empty,
     );
     if let Some(edge_type) = edge_type {
@@ -307,7 +244,7 @@ impl Drop for WriteRetryCount {
 /// what separates "the transaction conflicted" from "the transaction took nine
 /// seconds to become durable".
 async fn commit_txn_traced(
-    txn: DbTransaction,
+    txn: ScopeTxn,
     await_durable: bool,
     cell_id: &str,
     edge_type: &str,
@@ -333,18 +270,36 @@ struct IncidentEdge {
     dst: VertexId,
 }
 
-struct VertexDeleteDiscovery {
-    edges: BTreeSet<IncidentEdge>,
-    catalog: BTreeMap<String, bytes::Bytes>,
+/// The relationship deletes of one Cypher statement that also deletes
+/// vertices. The vertex delete batch writes them in its own transaction, so
+/// the statement commits all of its deletes or, when a vertex is refused,
+/// none of them.
+#[derive(Debug, Default)]
+pub(crate) struct StatementRelationshipDeletes {
+    /// Deletes of one relationship by its id.
+    pub(crate) identified: Vec<(EdgeMutation, RelationshipId)>,
+    /// Deletes of a structural edge that has no relationship id.
+    pub(crate) structural: Vec<EdgeMutation>,
 }
 
-struct PreparedVertexDelete {
-    vertices: BTreeSet<VertexId>,
-    epoch: StorageSequence,
-    discovery: VertexDeleteDiscovery,
+impl StatementRelationshipDeletes {
+    fn is_empty(&self) -> bool {
+        self.identified.is_empty() && self.structural.is_empty()
+    }
+
+    /// The most incident edges a vertex delete batch may discover. Discovery
+    /// reads committed storage, before these deletes are staged, and each of
+    /// them removes at most one incident edge, so each adds one to the row
+    /// limit the batch has on its own. Their count is already bounded by the
+    /// relationship batch limit.
+    fn incident_edge_limit(&self, limits: &GraphLimits) -> u64 {
+        (limits.max_query_intermediate_rows as u64)
+            .saturating_add(self.identified.len() as u64)
+            .saturating_add(self.structural.len() as u64)
+    }
 }
 
-#[cfg_attr(not(any(feature = "opencypher", test)), allow(dead_code))]
+#[cfg_attr(not(feature = "opencypher"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum VertexDeleteBatchMode {
     RejectConnected,
@@ -408,8 +363,6 @@ fn delete_constraint_property_values_equal(left: &VertexPropertyValue, right: &V
     }
 }
 
-const VERTEX_DELETE_LOCK_RENEW_ITEMS: u64 = 64;
-
 #[derive(Clone, Copy)]
 struct RelationshipImportOptions<'a> {
     endpoint_labels: Option<(&'a str, &'a str)>,
@@ -425,6 +378,7 @@ struct RelationshipImportOptions<'a> {
 
 #[cfg(feature = "opencypher")]
 struct RelationshipPropertyTxnLookup<'a> {
+    scan: &'a ScanOptions,
     cell_id: &'a str,
     edge_type: &'a str,
     src: VertexId,
@@ -465,21 +419,70 @@ struct MergeIdentityLookup {
     outcome: MergePointerOutcome,
 }
 
-/// Record a pointer-write candidate. The first resolution of an identity in a
-/// batch proposes its row; a second resolution to a *different* row proves the
-/// identity ambiguous within the batch and demotes the entry to a delete,
-/// because a pointer may only exist while exactly one live row carries its
-/// identity.
+/// The `rmerge_idx` pointer writes a MERGE batch has proven correct, applied
+/// after its insert and update loops so they have the last word inside the
+/// transaction.
+///
+/// A pointer the snapshot already holds with the proven value is not written
+/// again. Two MERGEs that match the same existing relationship and leave it
+/// unchanged then write nothing in common, so they commit concurrently
+/// instead of one retrying on a write of an unchanged key. The skip holds only
+/// while no index hook in this transaction invalidated the key: a rewritten
+/// record's hook deletes the pointer, and the put must then restore it.
 #[cfg(feature = "opencypher")]
-fn note_merge_pointer(updates: &mut BTreeMap<String, Option<RelationshipId>>, pointer_key: &str, relationship_id: RelationshipId) {
-    match updates.get(pointer_key) {
-        None => {
-            updates.insert(pointer_key.to_string(), Some(relationship_id));
+#[derive(Default)]
+struct MergePointerPlan {
+    /// `Some(id)` when exactly one live row carries the identity, `None`
+    /// (delete) when the identity is ambiguous.
+    updates: BTreeMap<String, Option<RelationshipId>>,
+    /// Pointers the snapshot already holds, with their value.
+    current: BTreeMap<String, RelationshipId>,
+}
+
+#[cfg(feature = "opencypher")]
+impl MergePointerPlan {
+    /// Propose `relationship_id` for `pointer_key`. A second resolution of the
+    /// identity in this batch to a *different* row proves it ambiguous and
+    /// demotes the entry to a delete, because a pointer may only exist while
+    /// exactly one live row carries its identity.
+    fn propose(&mut self, pointer_key: &str, relationship_id: RelationshipId) {
+        match self.updates.get(pointer_key) {
+            None => {
+                self.updates.insert(pointer_key.to_string(), Some(relationship_id));
+            }
+            Some(Some(existing)) if *existing == relationship_id => {}
+            Some(_) => {
+                self.updates.insert(pointer_key.to_string(), None);
+            }
         }
-        Some(Some(existing)) if *existing == relationship_id => {}
-        Some(_) => {
-            updates.insert(pointer_key.to_string(), None);
+    }
+
+    fn ambiguous(&mut self, pointer_key: &str) {
+        self.updates.insert(pointer_key.to_string(), None);
+    }
+
+    /// The snapshot holds `pointer_key` = `relationship_id` (a verified hit).
+    fn observed(&mut self, pointer_key: &str, relationship_id: RelationshipId) {
+        self.current.insert(pointer_key.to_string(), relationship_id);
+    }
+
+    /// An index hook in this transaction deleted the pointer for this
+    /// identity on these endpoints.
+    fn invalidated(&mut self, cell_id: &str, edge_type: &str, src: VertexId, dst: VertexId, metadata: &EdgeMetadata) {
+        if let Some(pointer_key) = relationship_merge_pointer_key(cell_id, edge_type, src, dst, metadata) {
+            self.current.remove(&pointer_key);
         }
+    }
+
+    fn apply(&self, txn: &DbTransaction) -> Result<()> {
+        for (pointer_key, update) in &self.updates {
+            match update {
+                Some(relationship_id) if self.current.get(pointer_key) == Some(relationship_id) => {}
+                Some(relationship_id) => txn.put(pointer_key.as_bytes(), encode_u64(*relationship_id).as_slice())?,
+                None => txn.delete(pointer_key.as_bytes())?,
+            }
+        }
+        Ok(())
     }
 }
 
@@ -507,15 +510,13 @@ impl GraphShard {
     pub async fn seal_offline_image(&self, cell_id: &str) -> Result<bool> {
         validate_component("cell_id", cell_id)?;
         self.ensure_write_authority(cell_id, "seal_offline_image")?;
-        self.run_write_pipeline(async {
-            let _permit = self.acquire_graph_write_permit("seal_offline_image").await?;
-            let _writer = self.writer_lane(cell_id).lock().await;
-            let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        self.run_write_pipeline(self.transact(cell_id, "seal_offline_image", || async {
+            let txn = self.storage.begin_scope_txn().await?;
             if txn.seqnum() > 0 {
                 return Ok(false);
             }
             self.validate_write_fence_txn(&txn, cell_id, "seal_offline_image").await?;
-            let commit_sequence = txn.seqnum() + 1;
+            let commit_sequence = txn.commit_epoch()?;
             let prefix = keys::matrix_dirty_prefix(cell_id);
             let mut edge_types = Vec::new();
             let mut iter = txn.scan_prefix(prefix.as_bytes(), ..).await?;
@@ -540,9 +541,8 @@ impl GraphShard {
             }
             txn.put(keys::offline_image_sealed(cell_id).as_bytes(), [1_u8].as_slice())?;
             commit_txn_strict(txn, self.await_durable_writes).await?;
-            self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
             Ok(true)
-        })
+        }))
         .await
     }
 
@@ -657,8 +657,10 @@ impl GraphShard {
         let (scores, ordered, sorted_ids, gate) = {
             let span = tracing::info_span!("gds.write_back.statistics", hydradb.write.rows = scores.len());
             let count_budget = budget.clone();
+
             super::query::run_graph_compute(Arc::clone(&self.operation_metrics), "gds_write_back_statistics", move || {
                 let _span = span.entered();
+
                 let ordered = crate::engine::IndexOrderedFloats::sort(&scores, || count_budget.check("gds_write_back_statistics"))?;
                 let sorted_ids = unsorted_ids.map(|mut ids| {
                     ids.sort_unstable();
@@ -683,13 +685,14 @@ impl GraphShard {
                 // stops anywhere from here to the switch leaves the property
                 // refused rather than torn.
                 let generation = self
-                    .write_back_locked(cell_id, "set_property_on_existing_vertices", 1, Some(budget), || {
+                    .transact_write_back(cell_id, "set_property_on_existing_vertices", 1, Some(budget), || {
                         self.begin_write_back_generation_txn(cell_id, property)
                     })
                     .await?;
                 let mut written = 0_u64;
+
                 for (vertices, scores) in vertices.chunks(chunk_size).zip(scores.chunks(chunk_size)) {
-                    self.write_back_locked(cell_id, "set_property_on_existing_vertices", vertices.len(), Some(budget), || {
+                    self.transact_write_back(cell_id, "set_property_on_existing_vertices", vertices.len(), Some(budget), || {
                         self.set_property_on_existing_vertices_txn(cell_id, property, vertices, scores, generation)
                     })
                     .await?;
@@ -718,8 +721,10 @@ impl GraphShard {
                     );
                     let count_budget = budget.clone();
                     let count_property = property.to_string();
+
                     super::query::run_graph_compute(Arc::clone(&self.operation_metrics), "gds_write_back_statistics", move || {
                         let _span = span.entered();
+
                         let statistics = crate::engine::exact_float_property_statistics(&count_property, &ordered, carried, || {
                             count_budget.check("gds_write_back_statistics")
                         })?;
@@ -728,7 +733,7 @@ impl GraphShard {
                     .await?
                 };
                 let statistics = crate::engine::encode_write_back_property_statistics(cell_id, property, generation, &statistics);
-                self.write_back_locked(cell_id, "publish_write_back_generation", 1, Some(budget), || {
+                self.transact_write_back(cell_id, "publish_write_back_generation", 1, Some(budget), || {
                     self.publish_write_back_generation_txn(cell_id, property, generation, &statistics)
                 })
                 .await?;
@@ -840,7 +845,7 @@ impl GraphShard {
                 vertex_id,
             ));
             if batch.len() >= chunk_size {
-                self.write_back_locked(cell_id, "carry_forward_write_back_entries", batch.len(), Some(budget), || {
+                self.transact_write_back(cell_id, "carry_forward_write_back_entries", batch.len(), Some(budget), || {
                     self.put_write_back_index_entries_txn(cell_id, &batch)
                 })
                 .await?;
@@ -848,7 +853,7 @@ impl GraphShard {
             }
         }
         if !batch.is_empty() {
-            self.write_back_locked(cell_id, "carry_forward_write_back_entries", batch.len(), Some(budget), || {
+            self.transact_write_back(cell_id, "carry_forward_write_back_entries", batch.len(), Some(budget), || {
                 self.put_write_back_index_entries_txn(cell_id, &batch)
             })
             .await?;
@@ -861,25 +866,21 @@ impl GraphShard {
     /// Put write-back index entries, each naming its vertex.
     #[cfg(feature = "opencypher")]
     async fn put_write_back_index_entries_txn(&self, cell_id: &str, entries: &[(String, VertexId)]) -> Result<()> {
-        let lock = self
-            .acquire_local_write_guard_no_fence(cell_id, "carry_forward_write_back_entries")
-            .await?;
         let result = async {
-            let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+            let txn = self.storage.begin_scope_txn().await?;
             self.validate_write_fence_txn(&txn, cell_id, "carry_forward_write_back_entries")
                 .instrument(tracing::info_span!("write.fence_validate"))
                 .await?;
             self.validate_changing_write().await?;
-            let epoch = next_epoch_txn(&txn, cell_id).await?;
+            let epoch = txn.commit_epoch()?;
             for (key, vertex_id) in entries {
                 txn.put(key.as_bytes(), encode_u64(*vertex_id).as_slice())?;
             }
             commit_txn_traced(txn, self.await_durable_writes, cell_id, "", epoch).await?;
-            self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
         .await;
-        finish_local_write(lock, result).await
+        result
     }
 
     /// Run the sweep of `property`'s superseded index generations on a task
@@ -949,7 +950,9 @@ impl GraphShard {
                 .sweep_write_back_index_generations_under(span, &cell_id, &property, || pending.take(), Some(grace), &budget)
                 .await
             {
-                Ok(_outcome) => {}
+                Ok(outcome) => {
+                    let _ = outcome;
+                }
                 Err(error) => tracing::warn!(
                     hydradb.cell_id = %cell_id,
                     hydradb.property = %property,
@@ -992,17 +995,15 @@ impl GraphShard {
         self.limits.write_back_chunk.min(self.limits.max_bulk_import_edges).max(1)
     }
 
-    /// One write-back transaction under the write permit, the writer lane
-    /// and the conflict retry loop, inside its own pipeline context.
+    /// One write-back transaction, retried on conflict, inside its own
+    /// pipeline context.
     ///
-    /// With a `budget`, both waits give up at the call's deadline or
-    /// cancellation and the budget is checked once admitted: a gds call holds
-    /// its compute gate and its whole score vector while it waits, so a busy
-    /// writer must not keep them past the deadline, and an expired or
-    /// cancelled call must not start another transaction. Work with no
-    /// caller to answer passes none and waits its turn.
+    /// With a `budget`, each attempt first checks it: a gds call holds its
+    /// compute gate and its whole score vector, so an expired or cancelled
+    /// call must not start another transaction. Work with no caller to answer
+    /// passes none.
     #[cfg(feature = "opencypher")]
-    async fn write_back_locked<T, F, Fut>(
+    async fn transact_write_back<T: WriteOutcome, F, Fut>(
         &self,
         cell_id: &str,
         operation: &'static str,
@@ -1014,45 +1015,10 @@ impl GraphShard {
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
-        self.run_write_pipeline(async {
-            let permit = self.acquire_graph_write_permit(operation).instrument(tracing::info_span!(
-                "shard.write_permit",
-                hydradb.cell_id = %cell_id,
-                hydradb.write.operation = operation
-            ));
-            let _permit = match budget {
-                Some(budget) => budget.until_deadline(operation, permit).await??,
-                None => permit.await?,
-            };
-            let lane = self
-                .writer_lane(cell_id)
-                .lock()
-                .instrument(tracing::info_span!("shard.writer_lane", hydradb.cell_id = %cell_id));
-            let _writer = match budget {
-                Some(budget) => {
-                    let writer = budget.until_deadline(operation, lane).await?;
-                    budget.check(operation)?;
-                    writer
-                }
-                None => lane.await,
-            };
-            for attempt in 0..GRAPH_TXN_MAX_RETRIES {
-                match txn()
-                    .instrument(tracing::info_span!("storage.txn", hydradb.write.rows = rows))
-                    .await
-                {
-                    Err(err) if is_retryable_write_conflict(&err) && attempt + 1 < GRAPH_TXN_MAX_RETRIES => {
-                        self.operation_metrics.write_retries.fetch_add(1, Ordering::Relaxed);
-                        tokio::task::yield_now().await;
-                    }
-                    result => return result,
-                }
-            }
-            Err(GraphError::RetryExhausted {
-                operation: "graph transaction",
-                attempts: GRAPH_TXN_MAX_RETRIES,
-            })
-        })
+        self.run_write_pipeline(
+            self.transact_within(cell_id, operation, budget, txn)
+                .instrument(tracing::info_span!("shard.write_back", hydradb.write.rows = rows)),
+        )
         .await
     }
 
@@ -1062,26 +1028,22 @@ impl GraphShard {
     /// marker a stopped run left is replaced. Returns the generation.
     #[cfg(feature = "opencypher")]
     async fn begin_write_back_generation_txn(&self, cell_id: &str, property: &str) -> Result<StorageSequence> {
-        let lock = self
-            .acquire_local_write_guard_no_fence(cell_id, "begin_write_back_generation")
-            .await?;
         let result = async {
-            let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+            let txn = self.storage.begin_scope_txn().await?;
             self.validate_write_fence_txn(&txn, cell_id, "begin_write_back_generation")
                 .instrument(tracing::info_span!("write.fence_validate"))
                 .await?;
             self.validate_changing_write().await?;
-            let epoch = next_epoch_txn(&txn, cell_id).await?;
+            let epoch = txn.commit_epoch()?;
             txn.put(
                 keys::vertex_write_back_pending(cell_id, property).as_bytes(),
                 encode_u64(epoch).as_slice(),
             )?;
             commit_txn_traced(txn, self.await_durable_writes, cell_id, "", epoch).await?;
-            self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
             Ok(epoch)
         }
         .await;
-        finish_local_write(lock, result).await
+        result
     }
 
     /// One chunk of a write-back: a value key and an index entry in
@@ -1095,15 +1057,12 @@ impl GraphShard {
         scores: &[f64],
         generation: StorageSequence,
     ) -> Result<()> {
-        let lock = self
-            .acquire_local_write_guard_no_fence(cell_id, "set_property_on_existing_vertices")
-            .await?;
         let result = async {
-            let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+            let txn = self.storage.begin_scope_txn().await?;
             self.validate_write_fence_txn(&txn, cell_id, "set_property_on_existing_vertices")
                 .await?;
             self.validate_changing_write().await?;
-            let epoch = next_epoch_txn(&txn, cell_id).await?;
+            let epoch = txn.commit_epoch()?;
             for (&vertex_id, &score) in vertices.iter().zip(scores) {
                 let value = VertexPropertyValue::Float(QueryFloat(score));
                 txn.put(
@@ -1117,11 +1076,10 @@ impl GraphShard {
                 )?;
             }
             commit_txn_traced(txn, self.await_durable_writes, cell_id, "", epoch).await?;
-            self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
         .await;
-        finish_local_write(lock, result).await
+        result
     }
 
     /// The catalog switch: readers of `property` resolve `generation` from
@@ -1139,16 +1097,13 @@ impl GraphShard {
         generation: StorageSequence,
         statistics: &[u8],
     ) -> Result<()> {
-        let lock = self
-            .acquire_local_write_guard_no_fence(cell_id, "publish_write_back_generation")
-            .await?;
         let result = async {
-            let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+            let txn = self.storage.begin_scope_txn().await?;
             self.validate_write_fence_txn(&txn, cell_id, "publish_write_back_generation")
                 .instrument(tracing::info_span!("write.fence_validate"))
                 .await?;
             self.validate_changing_write().await?;
-            let epoch = next_epoch_txn(&txn, cell_id).await?;
+            let epoch = txn.commit_epoch()?;
             txn.put(
                 keys::vertex_write_back_generation(cell_id, property).as_bytes(),
                 encode_u64(generation).as_slice(),
@@ -1166,11 +1121,10 @@ impl GraphShard {
                 txn.delete(pending.as_bytes())?;
             }
             commit_txn_traced(txn, self.await_durable_writes, cell_id, "", epoch).await?;
-            self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
         .await;
-        finish_local_write(lock, result).await
+        result
     }
 
     /// Raise the sweep floor of `property` to `floor`: no index entry below
@@ -1179,11 +1133,8 @@ impl GraphShard {
     /// have its floor pulled back by the one that finishes later.
     #[cfg(feature = "opencypher")]
     async fn advance_write_back_sweep_floor_txn(&self, cell_id: &str, property: &str, floor: StorageSequence) -> Result<()> {
-        let lock = self
-            .acquire_local_write_guard_no_fence(cell_id, "advance_write_back_sweep_floor")
-            .await?;
         let result = async {
-            let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+            let txn = self.storage.begin_scope_txn().await?;
             self.validate_write_fence_txn(&txn, cell_id, "advance_write_back_sweep_floor")
                 .instrument(tracing::info_span!("write.fence_validate"))
                 .await?;
@@ -1196,14 +1147,13 @@ impl GraphShard {
             if held >= floor {
                 return Ok(());
             }
-            let epoch = next_epoch_txn(&txn, cell_id).await?;
+            let epoch = txn.commit_epoch()?;
             txn.put(key.as_bytes(), encode_u64(floor).as_slice())?;
             commit_txn_traced(txn, self.await_durable_writes, cell_id, "", epoch).await?;
-            self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
         .await;
-        finish_local_write(lock, result).await
+        result
     }
 
     /// Delete every index generation of `property` older than the current
@@ -1386,7 +1336,7 @@ impl GraphShard {
                             if batch.is_empty() {
                                 break;
                             }
-                            self.write_back_locked(cell_id, "sweep_write_back_index_generations", batch.len(), Some(budget), || {
+                            self.transact_write_back(cell_id, "sweep_write_back_index_generations", batch.len(), Some(budget), || {
                                 self.delete_keys_txn(cell_id, "sweep_write_back_index_generations", &batch)
                             })
                             .await?;
@@ -1398,7 +1348,7 @@ impl GraphShard {
                         // entry at or past it. A floor already there is not
                         // rewritten.
                         if floor < current {
-                            self.write_back_locked(cell_id, "advance_write_back_sweep_floor", 1, Some(budget), || {
+                            self.transact_write_back(cell_id, "advance_write_back_sweep_floor", 1, Some(budget), || {
                                 self.advance_write_back_sweep_floor_txn(cell_id, property, current)
                             })
                             .await?;
@@ -1438,23 +1388,21 @@ impl GraphShard {
     /// One transaction that tombstones `keys`.
     #[cfg(feature = "opencypher")]
     async fn delete_keys_txn(&self, cell_id: &str, operation: &'static str, keys: &[String]) -> Result<()> {
-        let lock = self.acquire_local_write_guard_no_fence(cell_id, operation).await?;
         let result = async {
-            let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+            let txn = self.storage.begin_scope_txn().await?;
             self.validate_write_fence_txn(&txn, cell_id, operation)
                 .instrument(tracing::info_span!("write.fence_validate"))
                 .await?;
             self.validate_changing_write().await?;
-            let epoch = next_epoch_txn(&txn, cell_id).await?;
+            let epoch = txn.commit_epoch()?;
             for key in keys {
                 txn.delete(key.as_bytes())?;
             }
             commit_txn_traced(txn, self.await_durable_writes, cell_id, "", epoch).await?;
-            self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
         .await;
-        finish_local_write(lock, result).await
+        result
     }
 
     pub async fn set_vertex_metadata(&self, cell_id: &str, vertex_id: VertexId, metadata: VertexMetadata) -> Result<()> {
@@ -1462,38 +1410,10 @@ impl GraphShard {
         validate_vertex_metadata(&metadata)?;
         self.ensure_write_authority(cell_id, "set_vertex_metadata")?;
         self.run_write_pipeline(async {
-            let _permit = self
-                .acquire_graph_write_permit("set_vertex_metadata")
-                .instrument(
-                    tracing::info_span!("shard.write_permit", hydradb.cell_id = %cell_id, hydradb.write.operation = "set_vertex_metadata"),
-                )
-                .await?;
-            let _writer = self
-                .writer_lane(cell_id)
-                .lock()
-                .instrument(tracing::info_span!("shard.writer_lane", hydradb.cell_id = %cell_id))
-                .await;
-            for attempt in 0..GRAPH_TXN_MAX_RETRIES {
-                match self
-                    .set_vertex_metadata_txn(cell_id, vertex_id, metadata.clone())
-                    .instrument(tracing::info_span!("storage.txn"))
-                    .await
-                {
-                    Err(err) if is_retryable_write_conflict(&err) && attempt + 1 < GRAPH_TXN_MAX_RETRIES => {
-                        self.operation_metrics.write_retries.fetch_add(1, Ordering::Relaxed);
-                        tokio::task::yield_now().await;
-                    }
-                    Ok(()) => {
-                        self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
-                        return Ok(());
-                    }
-                    result => return result,
-                }
-            }
-            Err(GraphError::RetryExhausted {
-                operation: "graph transaction",
-                attempts: GRAPH_TXN_MAX_RETRIES,
+            self.transact(cell_id, "set_vertex_metadata", || {
+                self.set_vertex_metadata_txn(cell_id, vertex_id, metadata.clone())
             })
+            .await
         })
         .await
     }
@@ -1546,45 +1466,12 @@ impl GraphShard {
             self.limits.max_bulk_import_edges as u64,
         )?;
         self.run_write_pipeline(async {
-        let _permit = self
-            .acquire_graph_write_permit("set_vertex_metadata_batch")
-            .instrument(tracing::info_span!("shard.write_permit", hydradb.cell_id = %cell_id, hydradb.write.operation = "set_vertex_metadata_batch"))
-            .await?;
-        let _writer = self
-            .writer_lane(cell_id)
-            .lock()
-            .instrument(tracing::info_span!("shard.writer_lane", hydradb.cell_id = %cell_id))
-            .await;
-        for attempt in 0..GRAPH_TXN_MAX_RETRIES {
-            match self
-                .set_vertex_metadata_batch_txn(cell_id, updates.clone(), read)
-                .instrument(tracing::info_span!("storage.txn"))
-                .await
-            {
-                Err(err)
-                    if is_retryable_write_conflict(&err) && attempt + 1 < GRAPH_TXN_MAX_RETRIES =>
-                {
-                    self.operation_metrics
-                        .write_retries
-                        .fetch_add(1, Ordering::Relaxed);
-                    tokio::task::yield_now().await;
-                }
-                Ok(changed) => {
-                    if changed > 0 {
-                        self.operation_metrics
-                            .write_commits
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    return Ok(changed);
-                }
-                result => return result,
-            }
-        }
-        Err(GraphError::RetryExhausted {
-            operation: "graph transaction",
-            attempts: GRAPH_TXN_MAX_RETRIES,
+            self.transact(cell_id, "set_vertex_metadata_batch", || {
+                self.set_vertex_metadata_batch_txn(cell_id, updates.clone(), read)
+            })
+            .await
         })
-        }).await
+        .await
     }
 
     pub async fn merge_vertex_metadata_batch(
@@ -1612,79 +1499,16 @@ impl GraphShard {
         #[cfg(feature = "opencypher")]
         let started = std::time::Instant::now();
         let span = write_txn_span(cell_id, None);
-        let result = self.run_write_pipeline(async {
-            let admission = self
-                .acquire_graph_write_permit("merge_vertex_metadata_batch")
-                .instrument(tracing::info_span!("shard.write_permit", hydradb.cell_id = %cell_id, hydradb.write.operation = "merge_vertex_metadata_batch"));
-            tokio::pin!(admission);
-            // An unchanged merge is a read-only operation and can linearize at
-            // this durable snapshot, before the busy writer. Changed
-            // batches are re-read under the existing locks; never commit preflight data.
-            let _permit = if merge_policy.is_none()
-                && updates.len() <= METADATA_NOOP_PREFLIGHT_MAX_ITEMS
-                && self.graph_write_gate.available_permits() == 0
-            {
-                let preflight_started = std::time::Instant::now();
-                // Join the queue immediately. A speculative read must not add
-                // its I/O latency before a changing write can acquire the guard.
-                let (permit, unchanged) = tokio::select! {
-                    biased;
-                    permit = &mut admission => (Some(permit?), false),
-                    unchanged = self.vertex_metadata_merges_are_noops(cell_id, &updates)
-                        .instrument(tracing::info_span!("write.noop_preflight", hydradb.cell_id = %cell_id)) => (None, unchanged?),
-                };
-                if unchanged {
-                    let elapsed_us = preflight_started.elapsed().as_micros() as u64;
-                    self.operation_metrics.merge_vertex_metadata_batches_profiled.fetch_add(1, Ordering::Relaxed);
-                    self.operation_metrics.merge_vertex_metadata_batch_items.fetch_add(updates.len() as u64, Ordering::Relaxed);
-                    self.operation_metrics.merge_vertex_metadata_read_us.fetch_add(elapsed_us, Ordering::Relaxed);
-                    self.operation_metrics.merge_vertex_metadata_txn_us.fetch_add(elapsed_us, Ordering::Relaxed);
-                    self.operation_metrics.merge_vertex_metadata_nochange_exits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(0);
-                }
-                match permit {
-                    Some(permit) => permit,
-                    None => admission.await?,
-                }
-            } else {
-                admission.await?
-            };
-            let mut retries = WriteRetryCount::new();
-            let _writer = self
-                .writer_lane(cell_id)
-                .lock()
-                .instrument(tracing::info_span!("shard.writer_lane", hydradb.cell_id = %cell_id))
-                .await;
-            for attempt in 0..GRAPH_TXN_MAX_RETRIES {
-                match self
-                    .merge_vertex_metadata_batch_txn(cell_id, updates.clone(), merge_policy)
-                    .instrument(tracing::info_span!("storage.txn"))
-                    .await
-                {
-                    Err(err)
-                        if is_retryable_write_conflict(&err)
-                            && attempt + 1 < GRAPH_TXN_MAX_RETRIES =>
-                    {
-                        self.operation_metrics
-                            .write_retries
-                            .fetch_add(1, Ordering::Relaxed);
-                        retries.note_retry();
-                        tokio::task::yield_now().await;
-                    }
-                    Ok(changed) => {
-                        return Ok(changed);
-                    }
-                    result => return result.inspect_err(record_error_class),
-                }
-            }
-            Err(GraphError::RetryExhausted {
-                operation: "graph transaction",
-                attempts: GRAPH_TXN_MAX_RETRIES,
-            })
-            .inspect_err(record_error_class)
-        }
-        .instrument(span))
-        .await;
+        // An unchanged merge commits nothing: the transaction finds every
+        // patch already applied and returns 0.
+        let result = self
+            .run_write_pipeline(
+                self.transact(cell_id, "merge_vertex_metadata_batch", || {
+                    self.merge_vertex_metadata_batch_txn(cell_id, updates.clone(), merge_policy)
+                })
+                .instrument(span),
+            )
+            .await;
         // No new WAL means no create-only fencing barrier. Check ownership
         // after releasing the foreground gate before acknowledging a no-op.
         let result = if result.as_ref().is_ok_and(|changed| *changed == 0) {
@@ -1692,9 +1516,6 @@ impl GraphShard {
         } else {
             result
         };
-        if result.as_ref().is_ok_and(|changed| *changed > 0) {
-            self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
-        }
         #[cfg(feature = "opencypher")]
         self.operation_metrics
             .merge_vertex_metadata_batch_latency
@@ -1726,48 +1547,14 @@ impl GraphShard {
     }
 
     async fn import_vertex_metadata_batch_inline(&self, cell_id: &str, updates: Vec<(VertexId, VertexMetadata)>) -> Result<usize> {
-        let _permit = self
-            .acquire_graph_write_permit("import_vertex_metadata_batch")
-            .instrument(tracing::info_span!("shard.write_permit", hydradb.cell_id = %cell_id, hydradb.write.operation = "import_vertex_metadata_batch"))
-            .await?;
-        let _writer = self
-            .writer_lane(cell_id)
-            .lock()
-            .instrument(tracing::info_span!("shard.writer_lane", hydradb.cell_id = %cell_id))
-            .await;
-        for attempt in 0..GRAPH_TXN_MAX_RETRIES {
-            match self
-                .import_vertex_metadata_batch_txn(cell_id, updates.clone())
-                .instrument(tracing::info_span!("storage.txn"))
-                .await
-            {
-                Err(err) if is_retryable_write_conflict(&err) && attempt + 1 < GRAPH_TXN_MAX_RETRIES => {
-                    self.operation_metrics.write_retries.fetch_add(1, Ordering::Relaxed);
-                    tokio::task::yield_now().await;
-                }
-                Ok(changed) => {
-                    if changed > 0 {
-                        self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
-                    }
-                    return Ok(changed);
-                }
-                result => return result,
-            }
-        }
-        Err(GraphError::RetryExhausted {
-            operation: "graph transaction",
-            attempts: GRAPH_TXN_MAX_RETRIES,
+        self.transact(cell_id, "import_vertex_metadata_batch", || {
+            self.import_vertex_metadata_batch_txn(cell_id, updates.clone())
         })
+        .await
     }
 
     async fn set_vertex_metadata_txn(&self, cell_id: &str, vertex_id: VertexId, metadata: VertexMetadata) -> Result<()> {
-        let lock = self.acquire_local_write_guard_no_fence(cell_id, "set_vertex_metadata").await?;
-        let result = self.set_vertex_metadata_txn_locked(cell_id, vertex_id, metadata).await;
-        finish_local_write(lock, result).await
-    }
-
-    async fn set_vertex_metadata_txn_locked(&self, cell_id: &str, vertex_id: VertexId, metadata: VertexMetadata) -> Result<()> {
-        let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        let txn = self.storage.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, cell_id, "set_vertex_metadata")
             .instrument(tracing::info_span!("write.fence_validate", hydradb.cell_id = %cell_id))
             .await?;
@@ -1782,7 +1569,7 @@ impl GraphShard {
         }
         omitted.retain(|(property, _)| !metadata.properties.contains_key(property));
         self.validate_changing_write().await?;
-        let epoch = next_epoch_txn(&txn, cell_id).await?;
+        let epoch = txn.commit_epoch()?;
         let mut generations = WriteBackGenerations::default();
         apply_vertex_metadata_update_txn(&txn, cell_id, vertex_id, existing.as_ref(), &metadata, epoch, &mut generations).await?;
         remove_write_back_properties_txn(&txn, cell_id, vertex_id, &omitted, &mut generations).await?;
@@ -1809,40 +1596,10 @@ impl GraphShard {
         validate_vertex_metadata(&metadata)?;
         self.ensure_write_authority(cell_id, "create_vertex")?;
         self.run_write_pipeline(async {
-            let _permit = self
-                .acquire_graph_write_permit("create_vertex")
-                .instrument(
-                    tracing::info_span!("shard.write_permit", hydradb.cell_id = %cell_id, hydradb.write.operation = "create_vertex"),
-                )
-                .await?;
-            let _writer = self
-                .writer_lane(cell_id)
-                .lock()
-                .instrument(tracing::info_span!("shard.writer_lane", hydradb.cell_id = %cell_id))
-                .await;
-            for attempt in 0..GRAPH_TXN_MAX_RETRIES {
-                match self
-                    .create_vertex_txn(cell_id, vertex_id, &metadata, idempotency_key)
-                    .instrument(tracing::info_span!("storage.txn"))
-                    .await
-                {
-                    Err(err) if is_retryable_write_conflict(&err) && attempt + 1 < GRAPH_TXN_MAX_RETRIES => {
-                        self.operation_metrics.write_retries.fetch_add(1, Ordering::Relaxed);
-                        tokio::task::yield_now().await;
-                    }
-                    Ok(result) => {
-                        if !result.already_created {
-                            self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
-                        }
-                        return Ok(result);
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-            Err(GraphError::RetryExhausted {
-                operation: "graph transaction",
-                attempts: GRAPH_TXN_MAX_RETRIES,
+            self.transact(cell_id, "create_vertex", || {
+                self.create_vertex_txn(cell_id, vertex_id, &metadata, idempotency_key)
             })
+            .await
         })
         .await
     }
@@ -1854,19 +1611,7 @@ impl GraphShard {
         metadata: &VertexMetadata,
         idempotency_key: &str,
     ) -> Result<VertexCreateResult> {
-        let lock = self.acquire_local_write_guard_no_fence(cell_id, "create_vertex").await?;
-        let result = self.create_vertex_txn_locked(cell_id, vertex_id, metadata, idempotency_key).await;
-        finish_local_write(lock, result).await
-    }
-
-    async fn create_vertex_txn_locked(
-        &self,
-        cell_id: &str,
-        vertex_id: VertexId,
-        metadata: &VertexMetadata,
-        idempotency_key: &str,
-    ) -> Result<VertexCreateResult> {
-        let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        let txn = self.storage.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, cell_id, "create_vertex")
             .instrument(tracing::info_span!("write.fence_validate", hydradb.cell_id = %cell_id))
             .await?;
@@ -1886,7 +1631,7 @@ impl GraphShard {
             });
         }
         self.validate_changing_write().await?;
-        let epoch = next_epoch_txn(&txn, cell_id).await?;
+        let epoch = txn.commit_epoch()?;
         let mut generations = WriteBackGenerations::default();
         apply_vertex_metadata_update_txn(&txn, cell_id, vertex_id, None, metadata, epoch, &mut generations).await?;
         txn.put(
@@ -1906,95 +1651,7 @@ impl GraphShard {
         updates: Vec<(VertexId, VertexMetadata)>,
         read: Option<&BTreeMap<VertexId, VertexMetadata>>,
     ) -> Result<usize> {
-        let lock = self
-            .acquire_local_write_guard_no_fence(cell_id, "set_vertex_metadata_batch")
-            .await?;
-        let result = self.set_vertex_metadata_batch_txn_locked(cell_id, updates, read).await;
-        finish_local_write(lock, result).await
-    }
-
-    async fn vertex_metadata_merges_are_noops(&self, cell_id: &str, updates: &[(VertexId, Vec<VertexMetadata>)]) -> Result<bool> {
-        let Ok(_hydration_permit) = Arc::clone(&self.hydration_gate).try_acquire_owned() else {
-            return Ok(false);
-        };
-        let snapshot = self.storage.writer()?.durable_snapshot().await?;
-        let options = crate::codec::remote_read_options();
-        for marker in [keys::cell_drop_marker(cell_id), keys::cell_drop_pending_marker(cell_id)] {
-            if snapshot.get_with_options(marker.as_bytes(), &options).await?.is_some() {
-                return Err(GraphError::CellDropped {
-                    operation: "merge_vertex_metadata_batch",
-                    cell_id: cell_id.to_string(),
-                });
-            }
-        }
-        self.ensure_write_authority(cell_id, "merge_vertex_metadata_batch")?;
-        // A write-back property's current value is not in the record this
-        // preflight compares with, so a patch naming one is left to the
-        // transaction. One bloom-filtered point miss per distinct name in
-        // the usual case, where the write-back never wrote it.
-        let named = updates
-            .iter()
-            .flat_map(|(_, patches)| patches.iter().flat_map(|patch| patch.properties.keys()))
-            .collect::<BTreeSet<_>>();
-        for property in named {
-            let catalog = keys::vertex_write_back_generation(cell_id, property);
-            if snapshot.get_with_options(catalog.as_bytes(), &options).await?.is_some() {
-                return Ok(false);
-            }
-        }
-        let keys = updates
-            .iter()
-            .map(|(vertex_id, _)| keys::vertex(cell_id, *vertex_id))
-            .collect::<Vec<_>>();
-        let snapshot = &snapshot;
-        let options = &options;
-        let existing = stream::iter(keys.into_iter().map(|key| async move {
-            let value = snapshot.get_with_options(key.as_bytes(), options).await?;
-            Ok::<_, GraphError>((key, value))
-        }))
-        .buffer_unordered(RELATIONSHIP_IMPORT_READ_CONCURRENCY)
-        .try_collect::<BTreeMap<_, _>>()
-        .await?;
-        for (vertex_id, patches) in updates {
-            let key = keys::vertex(cell_id, *vertex_id);
-            // Merging into an absent vertex creates it, even with an empty patch.
-            let Some(previous) = decode_vertex_record(&key, existing.get(&key).and_then(Option::as_ref))? else {
-                return Ok(false);
-            };
-            for patch in patches {
-                if !patch.labels.is_subset(&previous.labels)
-                    || patch
-                        .properties
-                        .iter()
-                        .any(|(name, value)| previous.properties.get(name) != Some(value))
-                {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
-    }
-
-    async fn merge_vertex_metadata_batch_txn(
-        &self,
-        cell_id: &str,
-        updates: Vec<(VertexId, Vec<VertexMetadata>)>,
-        merge_policy: Option<&QueryBatchMergePolicy>,
-    ) -> Result<usize> {
-        let lock = self
-            .acquire_local_write_guard_no_fence(cell_id, "merge_vertex_metadata_batch")
-            .await?;
-        let result = self.merge_vertex_metadata_batch_txn_locked(cell_id, updates, merge_policy).await;
-        finish_local_write(lock, result).await
-    }
-
-    async fn set_vertex_metadata_batch_txn_locked(
-        &self,
-        cell_id: &str,
-        updates: Vec<(VertexId, VertexMetadata)>,
-        read: Option<&BTreeMap<VertexId, VertexMetadata>>,
-    ) -> Result<usize> {
-        let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        let txn = self.storage.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, cell_id, "set_vertex_metadata_batch").await?;
         let mut changed = Vec::new();
         // Properties a replacement drops that live in the write-back
@@ -2040,7 +1697,7 @@ impl GraphShard {
             return Ok(0);
         }
         self.validate_changing_write().await?;
-        let epoch = next_epoch_txn(&txn, cell_id).await?;
+        let epoch = txn.commit_epoch()?;
         let mut generations = WriteBackGenerations::default();
         for (vertex_id, previous, metadata) in &changed {
             apply_vertex_metadata_update_txn(&txn, cell_id, *vertex_id, previous.as_ref(), metadata, epoch, &mut generations).await?;
@@ -2053,7 +1710,7 @@ impl GraphShard {
         Ok(changed_count)
     }
 
-    async fn merge_vertex_metadata_batch_txn_locked(
+    async fn merge_vertex_metadata_batch_txn(
         &self,
         cell_id: &str,
         updates: Vec<(VertexId, Vec<VertexMetadata>)>,
@@ -2061,7 +1718,7 @@ impl GraphShard {
     ) -> Result<usize> {
         let txn_started = std::time::Instant::now();
         let batch_items = updates.len() as u64;
-        let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        let txn = self.storage.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, cell_id, "merge_vertex_metadata_batch")
             .instrument(tracing::info_span!("write.fence_validate", hydradb.cell_id = %cell_id))
             .await?;
@@ -2117,7 +1774,7 @@ impl GraphShard {
             return Ok(0);
         }
         self.validate_changing_write().await?;
-        let epoch = next_epoch_txn(&txn, cell_id).await?;
+        let epoch = txn.commit_epoch()?;
         for (vertex_id, previous, metadata) in &changed {
             apply_vertex_metadata_update_txn(&txn, cell_id, *vertex_id, previous.as_ref(), metadata, epoch, &mut generations).await?;
         }
@@ -2139,15 +1796,7 @@ impl GraphShard {
     }
 
     async fn import_vertex_metadata_batch_txn(&self, cell_id: &str, updates: Vec<(VertexId, VertexMetadata)>) -> Result<usize> {
-        let lock = self
-            .acquire_local_write_guard_no_fence(cell_id, "import_vertex_metadata_batch")
-            .await?;
-        let result = self.import_vertex_metadata_batch_txn_locked(cell_id, updates).await;
-        finish_local_write(lock, result).await
-    }
-
-    async fn import_vertex_metadata_batch_txn_locked(&self, cell_id: &str, updates: Vec<(VertexId, VertexMetadata)>) -> Result<usize> {
-        let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        let txn = self.storage.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, cell_id, "import_vertex_metadata_batch").await?;
         let mut changed = Vec::new();
         for (vertex_id, metadata) in updates {
@@ -2167,7 +1816,7 @@ impl GraphShard {
         if changed.is_empty() {
             return Ok(0);
         }
-        let epoch = next_epoch_txn(&txn, cell_id).await?;
+        let epoch = txn.commit_epoch()?;
         let mut generations = WriteBackGenerations::default();
         for (vertex_id, previous, metadata) in &changed {
             apply_vertex_metadata_update_txn(&txn, cell_id, *vertex_id, previous.as_ref(), metadata, epoch, &mut generations).await?;
@@ -2206,7 +1855,7 @@ impl GraphShard {
         result
     }
 
-    #[cfg(any(feature = "opencypher", test))]
+    #[cfg(feature = "opencypher")]
     pub(crate) async fn delete_isolated_vertex_mutations_batch(
         &self,
         cell_id: &str,
@@ -2219,8 +1868,10 @@ impl GraphShard {
                 .map(|(vertex_id, idempotency_key, constraints)| (vertex_id, idempotency_key, false, constraints))
                 .collect(),
             VertexDeleteBatchMode::IsolatedOnly,
+            &StatementRelationshipDeletes::default(),
         )
         .await
+        .map(|(vertices, _)| vertices)
     }
 
     async fn delete_vertex_mutations_batch_with_mode(
@@ -2237,11 +1888,13 @@ impl GraphShard {
                 .map(|(vertex_id, idempotency_key)| (vertex_id, idempotency_key, detach, VertexMetadata::default()))
                 .collect(),
             mode,
+            &StatementRelationshipDeletes::default(),
         )
         .await
+        .map(|(vertices, _)| vertices)
     }
 
-    #[cfg(any(feature = "opencypher", test))]
+    #[cfg(feature = "opencypher")]
     pub(crate) async fn delete_vertices_and_isolated_candidates_batch(
         &self,
         cell_id: &str,
@@ -2249,12 +1902,135 @@ impl GraphShard {
     ) -> Result<Vec<VertexDeleteResult>> {
         let started = std::time::Instant::now();
         let result = self
-            .delete_vertex_mutation_requests_batch_with_mode(cell_id, deletions, VertexDeleteBatchMode::DetachAndIsolated)
-            .await;
+            .delete_vertex_mutation_requests_batch_with_mode(
+                cell_id,
+                deletions,
+                VertexDeleteBatchMode::DetachAndIsolated,
+                &StatementRelationshipDeletes::default(),
+            )
+            .await
+            .map(|(vertices, _)| vertices);
         self.operation_metrics
             .delete_vertices_and_isolated_candidates_batch_latency
             .record_micros(started.elapsed().as_micros() as u64);
         result
+    }
+
+    /// Delete a Cypher statement's vertices, each with its own `DETACH` flag,
+    /// and its relationship deletes in one transaction. A vertex left
+    /// connected without `DETACH` refuses the whole batch, so a refused
+    /// statement writes none of its deletes.
+    #[cfg(feature = "opencypher")]
+    pub(crate) async fn delete_statement_vertices_and_relationships(
+        &self,
+        cell_id: &str,
+        deletions: Vec<(VertexId, String, bool)>,
+        relationships: StatementRelationshipDeletes,
+    ) -> Result<(Vec<VertexDeleteResult>, RelationshipDeleteBatchResult)> {
+        validate_component("cell_id", cell_id)?;
+        // Every check either relationship batch makes before admission, so a
+        // batch refused on its own is refused here before anything is written.
+        if !relationships.identified.is_empty() {
+            self.ensure_write_authority(cell_id, "delete_relationship_mutations_batch")?;
+            self.validate_relationship_delete_batch(cell_id, &relationships.identified, &[])?;
+        }
+        if !relationships.structural.is_empty() {
+            self.ensure_write_authority(cell_id, "delete_edge_mutations_batch")?;
+            self.validate_edge_delete_batch(cell_id, &relationships.structural)?;
+        }
+        let mode = if deletions.iter().all(|(_, _, detach)| *detach) {
+            VertexDeleteBatchMode::Detach
+        } else {
+            VertexDeleteBatchMode::RejectConnected
+        };
+        // The batch carries the statement's DETACH vertices, alone or with
+        // plain ones, so it is the latency of that statement's detach.
+        let detach = deletions.iter().any(|(_, _, detach)| *detach);
+        let started = std::time::Instant::now();
+        let result = self
+            .delete_vertex_mutation_requests_batch_with_mode(
+                cell_id,
+                deletions
+                    .into_iter()
+                    .map(|(vertex_id, idempotency_key, detach)| (vertex_id, idempotency_key, detach, VertexMetadata::default()))
+                    .collect(),
+                mode,
+                &relationships,
+            )
+            .await;
+        if detach {
+            self.operation_metrics
+                .detach_delete_vertices_batch_latency
+                .record_micros(started.elapsed().as_micros() as u64);
+        }
+        result
+    }
+
+    /// Write a statement's relationship deletes into a vertex delete
+    /// transaction: structural edges first, then relationships by id, as
+    /// separate batches would. Returns their result and every structural
+    /// edge they removed.
+    #[cfg(feature = "opencypher")]
+    async fn stage_statement_relationship_deletes_txn(
+        &self,
+        txn: &ScopeTxn,
+        cell_id: &str,
+        relationships: &StatementRelationshipDeletes,
+    ) -> Result<(RelationshipDeleteBatchResult, BTreeSet<IncidentEdge>)> {
+        let mut result = RelationshipDeleteBatchResult::default();
+        let mut removed = BTreeSet::new();
+        if !relationships.structural.is_empty() {
+            let batch = self.stage_edge_deletes_txn(txn, cell_id, &relationships.structural).await?;
+            // Only an edge deleted in this transaction is gone: a replayed
+            // receipt reports a delete committed earlier, at an epoch this
+            // snapshot holds, and the edge may have been written again since.
+            // A delete staged here carries the commit epoch, above the
+            // snapshot; comparing with the snapshot takes no ticket.
+            let read_epoch = txn.read_epoch();
+            removed.extend(
+                relationships
+                    .structural
+                    .iter()
+                    .zip(&batch.results)
+                    .filter(|(_, deleted)| deleted.deleted && deleted.epoch > read_epoch)
+                    .map(|(mutation, _)| IncidentEdge {
+                        edge_type: mutation.edge_type.clone(),
+                        src: mutation.src,
+                        dst: mutation.dst,
+                    }),
+            );
+            result.deleted = result.deleted.saturating_add(batch.deleted);
+            result.already_deleted = result.already_deleted.saturating_add(batch.already_deleted);
+            if batch.deleted > 0 {
+                result.topology_sequence = Some(batch.end_epoch);
+            }
+        }
+        if !relationships.identified.is_empty() {
+            let (batch, structural) = self
+                .stage_relationship_deletes_txn(txn, cell_id, &relationships.identified, &[])
+                .await?;
+            removed.extend(
+                structural
+                    .into_iter()
+                    .map(|(edge_type, src, dst)| IncidentEdge { edge_type, src, dst }),
+            );
+            result.deleted = result.deleted.saturating_add(batch.deleted);
+            result.already_deleted = result.already_deleted.saturating_add(batch.already_deleted);
+            result.topology_sequence = result.topology_sequence.max(batch.topology_sequence);
+        }
+        Ok((result, removed))
+    }
+
+    /// Only an OpenCypher statement builds non-empty
+    /// `StatementRelationshipDeletes`, and only it calls this.
+    #[cfg(not(feature = "opencypher"))]
+    async fn stage_statement_relationship_deletes_txn(
+        &self,
+        _txn: &DbTransaction,
+        _cell_id: &str,
+        _relationships: &StatementRelationshipDeletes,
+    ) -> Result<(RelationshipDeleteBatchResult, BTreeSet<IncidentEdge>)> {
+        unreachable!("relationship deletes are staged only for an OpenCypher statement")
     }
 
     async fn delete_vertex_mutation_requests_batch_with_mode(
@@ -2262,7 +2038,8 @@ impl GraphShard {
         cell_id: &str,
         mut deletions: Vec<(VertexId, String, bool, VertexMetadata)>,
         mode: VertexDeleteBatchMode,
-    ) -> Result<Vec<VertexDeleteResult>> {
+        relationships: &StatementRelationshipDeletes,
+    ) -> Result<(Vec<VertexDeleteResult>, RelationshipDeleteBatchResult)> {
         validate_component("cell_id", cell_id)?;
         let operation = mode.operation();
         self.ensure_write_authority(cell_id, operation)?;
@@ -2272,507 +2049,52 @@ impl GraphShard {
         for (_, idempotency_key, _, _) in &deletions {
             validate_component("idempotency_key", idempotency_key)?;
         }
-        ensure_limit(operation, deletions.len() as u64, self.limits.max_query_intermediate_rows as u64)?;
+        if mode == VertexDeleteBatchMode::RejectConnected {
+            // A statement's `DETACH DELETE` and `DELETE` vertices share one
+            // batch; each kind keeps the limit it has as a batch of its own.
+            for (detach, operation) in [(false, operation), (true, VertexDeleteBatchMode::Detach.operation())] {
+                let count = deletions.iter().filter(|(_, _, vertex_detach, _)| *vertex_detach == detach).count();
+                ensure_limit(operation, count as u64, self.limits.max_query_intermediate_rows as u64)?;
+            }
+        } else {
+            ensure_limit(operation, deletions.len() as u64, self.limits.max_query_intermediate_rows as u64)?;
+        }
         if deletions.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), RelationshipDeleteBatchResult::default()));
         }
 
         let span = write_txn_span(cell_id, None);
         self.run_write_pipeline(
             async {
-                let mut retries = WriteRetryCount::new();
-                let mut stale_preparations = 0;
-                for attempt in 0..GRAPH_TXN_MAX_RETRIES {
-                    // After a stale preparation, skip both the slot and the
-                    // out-of-writer discovery: the transaction discovers incident
-                    // edges from the writer's current state under the guard, which
-                    // no concurrent write can invalidate.
-                    let guarded = stale_preparations >= DELETE_STALE_PREPARATIONS_BEFORE_GUARDED;
-                    // Bound both active S3 discovery and prepared results waiting for
-                    // admission. No graph writer guard is held during this phase.
-                    let preparation = async {
-                        if guarded {
-                            return Ok::<_, GraphError>((None, None));
-                        }
-                        let mut preparation_slot = if self.writes_reverse_index() && deletions.len() <= DELETE_PREPARATION_MAX_VERTICES {
-                            Some(
-                                DELETE_PREPARATION_SLOTS
-                                    .acquire()
-                                    .instrument(tracing::info_span!("write.delete_preparation_admission"))
-                                    .await
-                                    .expect("static semaphore is never closed"),
-                            )
-                        } else {
-                            None
-                        };
-                        let prepared = self
-                            .prepare_vertex_delete(cell_id, &deletions, mode)
-                            .instrument(tracing::info_span!(
-                                "write.delete_prepare",
-                                hydradb.delete.vertices = deletions.len(),
-                                hydradb.delete.scanned_entries = tracing::field::Empty,
-                                hydradb.delete.retained_edges = tracing::field::Empty,
-                            ))
-                            .await
-                            .inspect_err(record_error_class)?;
-                        // Fallback and replay-only deletes retain no prepared data.
-                        // Do not charge their writer wait or guarded discovery against
-                        // the process-wide preparation budget for unrelated graphs.
-                        if prepared.is_none() {
-                            drop(preparation_slot.take());
-                        }
-                        Ok::<_, GraphError>((preparation_slot, prepared))
-                    };
-                    // Only admission and read-only preparation may be dropped here.
-                    // Client deadlines signal this token; do not give retries a new
-                    // timeout or race cancellation against an applied transaction.
-                    let (preparation_slot, prepared) = run_cancellable_delete_preparation(preparation).await?;
-                    let _permit = self
-                        .acquire_graph_write_permit(operation)
-                        .instrument(
-                            tracing::info_span!("shard.write_permit", hydradb.cell_id = %cell_id, hydradb.write.operation = operation),
-                        )
-                        .await?;
-                    let _writer = self
-                        .writer_lane(cell_id)
-                        .lock()
-                        .instrument(tracing::info_span!("shard.writer_lane", hydradb.cell_id = %cell_id))
-                        .await;
-                    let lock = self.acquire_local_write_guard_no_fence(cell_id, operation).await?;
-                    let result = self
-                        .delete_vertex_mutations_batch_txn_locked(cell_id, &deletions, mode, operation, &lock, prepared)
-                        .instrument(tracing::info_span!("storage.txn"))
-                        .await;
-                    match finish_local_write(lock, result).await {
-                        Err(err)
-                            if (is_retryable_write_conflict(&err) || is_stale_delete_preparation(&err))
-                                && attempt + 1 < GRAPH_TXN_MAX_RETRIES =>
-                        {
-                            if is_stale_delete_preparation(&err) {
-                                stale_preparations += 1;
-                                if stale_preparations == DELETE_STALE_PREPARATIONS_BEFORE_GUARDED {
-                                    tracing::Span::current().record("hydradb.delete.guarded_fallback", true);
-                                }
-                            }
-                            self.operation_metrics.write_retries.fetch_add(1, Ordering::Relaxed);
-                            retries.note_retry();
-                            drop(_writer);
-                            drop(_permit);
-                            drop(preparation_slot);
-                            tokio::task::yield_now().await;
-                        }
-                        Ok(results) => {
-                            self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
-                            if let Some(epoch) = results.iter().map(|result| result.epoch).max() {
-                                tracing::Span::current().record("hydradb.commit_epoch", epoch);
-                            }
-                            return Ok(results);
-                        }
-                        result => return result.inspect_err(record_error_class),
-                    }
-                }
-                Err(GraphError::RetryExhausted {
-                    operation: "graph transaction",
-                    attempts: GRAPH_TXN_MAX_RETRIES,
+                self.transact(cell_id, operation, || {
+                    self.delete_vertex_mutations_batch_txn(cell_id, &deletions, mode, operation, relationships)
                 })
-                .inspect_err(record_error_class)
+                .await
             }
             .instrument(span),
         )
         .await
     }
 
-    async fn prepare_vertex_delete(
-        &self,
-        cell_id: &str,
-        deletions: &[(VertexId, String, bool, VertexMetadata)],
-        mode: VertexDeleteBatchMode,
-    ) -> Result<Option<PreparedVertexDelete>> {
-        if !self.writes_reverse_index() || deletions.len() > DELETE_PREPARATION_MAX_VERTICES {
-            return Ok(None);
-        }
-        let snapshot = self.snapshot(cell_id).await?;
-        let probes = deletions
-            .iter()
-            .map(|(vertex, idempotency_key, detach, _)| {
-                (
-                    *vertex,
-                    *detach,
-                    keys::idempotency(cell_id, mode.idempotency_operation(), idempotency_key),
-                )
-            })
-            .collect::<Vec<_>>();
-        let pending = stream::iter(probes)
-            .map(|(vertex, detach, key)| {
-                let snapshot = &snapshot;
-                async move {
-                    tokio::task::consume_budget().await;
-                    Ok::<_, GraphError>(
-                        snapshot
-                            .storage_snapshot
-                            .get_with_options(key.as_bytes(), &slatedb::config::ReadOptions::default())
-                            .await?
-                            .is_none()
-                            .then_some((vertex, detach)),
-                    )
-                }
-                .boxed()
-            })
-            .buffer_unordered(VERTEX_DELETE_READ_CONCURRENCY)
-            .boxed()
-            .try_collect::<Vec<_>>()
-            .await?;
-        let vertices = pending.iter().flatten().map(|(vertex, _)| *vertex).collect::<BTreeSet<_>>();
-        if vertices.is_empty() {
-            return Ok(None);
-        }
-        let detach = pending
-            .iter()
-            .flatten()
-            .filter(|(_, detach)| *detach)
-            .map(|(vertex, _)| *vertex)
-            .collect::<BTreeSet<_>>();
-        let isolation_detach =
-            matches!(mode, VertexDeleteBatchMode::IsolatedOnly | VertexDeleteBatchMode::DetachAndIsolated).then_some(&detach);
-        match self
-            .indexed_vertex_delete_discovery(
-                &snapshot,
-                &vertices,
-                isolation_detach,
-                None,
-                &slatedb::config::ScanOptions::default().with_cache_blocks(true),
-            )
-            .await
-        {
-            Ok(discovery) => {
-                if !detach.is_empty() && mode != VertexDeleteBatchMode::RejectConnected {
-                    self.warm_vertex_delete_apply_reads(&snapshot, &vertices, &detach, &discovery.edges)
-                        .instrument(tracing::info_span!("write.delete_warm_apply_reads"))
-                        .await?;
-                }
-                Ok(Some(PreparedVertexDelete {
-                    vertices,
-                    epoch: snapshot.read_epoch,
-                    discovery,
-                }))
-            }
-            // Very large cleanups retain the existing guarded path rather than
-            // multiplying retained edge memory across preparing requests.
-            Err(GraphError::AdmissionRejected {
-                operation: "prepare_vertex_delete_bytes",
-                ..
-            }) => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
-    async fn warm_vertex_delete_apply_reads(
-        &self,
-        snapshot: &GraphSnapshot<'_>,
-        vertices: &BTreeSet<VertexId>,
-        detach: &BTreeSet<VertexId>,
-        edges: &BTreeSet<IncidentEdge>,
-    ) -> Result<()> {
-        // Discovery can find an incoming edge without reading its canonical
-        // outgoing block. Warm the small cleanup's apply working set before
-        // acquiring the writer gate; otherwise those cold point reads serialize
-        // every writer. Values are discarded: the transaction still reads and
-        // marks every key at its own snapshot, including concurrent updates.
-        // Large cleanups keep the existing path and cannot sweep the cache.
-        if !self.storage.has_block_cache()
-            || vertices.len().saturating_add(edges.len().saturating_mul(5)).saturating_add(2) > DELETE_APPLY_WARM_MAX_KEYS
-        {
-            return Ok(());
-        }
-        let cell_id = &snapshot.cell_id;
-        let mut keys = vertices
-            .iter()
-            .map(|vertex| keys::vertex(cell_id, *vertex))
-            .collect::<BTreeSet<_>>();
-        keys.extend([keys::cell_drop_marker(cell_id), keys::cell_drop_pending_marker(cell_id)]);
-        for edge in edges {
-            keys.extend([
-                keys::out_edge(cell_id, &edge.edge_type, edge.src, edge.dst),
-                keys::edge_metadata(cell_id, &edge.edge_type, edge.src, edge.dst),
-                keys::degree_out(cell_id, &edge.edge_type, edge.src),
-                keys::degree_in(cell_id, &edge.edge_type, edge.dst),
-                keys::xlog_low_water(cell_id, &edge.edge_type),
-            ]);
-        }
-        // The point warm and the relationship warm share one budget, so charge
-        // the keys read here against it before handing the rest on.
-        let relationship_budget = DELETE_APPLY_WARM_MAX_KEYS.saturating_sub(keys.len());
-        stream::iter(keys)
-            .map(|key| async move {
-                tokio::task::consume_budget().await;
-                snapshot
-                    .storage_snapshot
-                    .get_with_options(key.as_bytes(), &ReadOptions::default())
-                    .await?;
-                Ok::<_, GraphError>(())
-            })
-            .buffer_unordered(VERTEX_DELETE_READ_CONCURRENCY)
-            .try_for_each(|()| async { Ok(()) })
-            .await?;
-        // The guarded delete finds each vertex's write-back values by a scan
-        // of the vertex's value prefix (`delete_vertex_record_txn`). Warm that
-        // prefix too, under the same contract, so the scan inside the writer
-        // guard reads cached blocks; usually it finds nothing, but finding
-        // nothing still reads the block that would hold it.
-        stream::iter(vertices.iter().copied())
-            .map(|vertex| async move {
-                tokio::task::consume_budget().await;
-                let prefix = keys::vertex_write_back_property_prefix(cell_id, vertex);
-                let mut entries = snapshot
-                    .storage_snapshot
-                    .scan_prefix_with_options(
-                        prefix.as_bytes(),
-                        ..,
-                        &slatedb::config::ScanOptions::default().with_cache_blocks(true),
-                    )
-                    .await?;
-                while entries.next().await?.is_some() {}
-                Ok::<_, GraphError>(())
-            })
-            .buffer_unordered(VERTEX_DELETE_READ_CONCURRENCY)
-            .try_for_each(|()| async { Ok(()) })
-            .await?;
-        self.warm_vertex_delete_relationship_scans(snapshot, detach, edges, relationship_budget)
-            .await;
-        Ok(())
-    }
-
-    /// Warm the relationship-record prefix of every edge the guarded apply will
-    /// detach. `prepare_vertex_delete_edge_txn` scans these prefixes inside the
-    /// writer guard, and they were the one apply read the point warm above did
-    /// not cover, so a cold prefix cost an object-store round trip per batch
-    /// with every other writer queued behind it.
-    ///
-    /// Same contract as the point warm: values are discarded and the guarded
-    /// transaction scans each prefix again at its own snapshot, so records
-    /// written after this warm are still seen (they are in the memtable or a
-    /// newer SST, which the guarded scan merges). Only immutable SST blocks are
-    /// admitted here, so a cached block cannot go stale.
-    ///
-    /// `budget` is what the point warm left of `DELETE_APPLY_WARM_MAX_KEYS`, so
-    /// the two together make at most that many reads before the guard; a cleanup
-    /// that exhausts it stops warming and the guarded scan reads the rest as it
-    /// always has.
-    ///
-    /// Every read is charged before it is made: the prefix seek, and each step
-    /// of the iterator over what it returns. An empty prefix can still cost an
-    /// object-store read — the discovery scan makes the same point — so charging
-    /// only the records would let a detach of plain structural edges open a
-    /// prefix per edge on an exhausted budget and warm nothing by it, and
-    /// charging a record after reading it would let every concurrent scan admit
-    /// one more block past the bound. `hydradb.warm.entries` stays the count of
-    /// records read, with the seeks reported beside it.
-    ///
-    /// Warming cannot fail the delete. It fills the block cache and hands the
-    /// transaction no data, so a read error here is recorded on the span and
-    /// the prefix is left cold for the guarded scan to read.
-    async fn warm_vertex_delete_relationship_scans(
-        &self,
-        snapshot: &GraphSnapshot<'_>,
-        detach: &BTreeSet<VertexId>,
-        edges: &BTreeSet<IncidentEdge>,
-        budget: usize,
-    ) {
-        if budget == 0 {
-            return;
-        }
-        let cell_id = &snapshot.cell_id;
-        let prefixes = edges
-            .iter()
-            .filter(|edge| detach.contains(&edge.src) || detach.contains(&edge.dst))
-            .map(|edge| keys::relationship_edge_prefix(cell_id, &edge.edge_type, edge.src, edge.dst))
-            .collect::<BTreeSet<_>>();
-        if prefixes.is_empty() {
-            return;
-        }
-        let span = tracing::info_span!(
-            "write.delete_warm_relationship_scans",
-            hydradb.warm.prefixes = prefixes.len() as u64,
-            hydradb.warm.budget = budget as u64,
-            hydradb.warm.seeks = tracing::field::Empty,
-            hydradb.warm.entries = tracing::field::Empty,
-            hydradb.warm.truncated = tracing::field::Empty,
-            hydradb.warm.failed = tracing::field::Empty,
-        );
-        // `spent` is the budget: seeks and records together. `seeks` and `entries`
-        // are what the span reports.
-        let spent = std::sync::atomic::AtomicUsize::new(0);
-        let seeks = std::sync::atomic::AtomicUsize::new(0);
-        let entries = std::sync::atomic::AtomicUsize::new(0);
-        let truncated = std::sync::atomic::AtomicBool::new(false);
-        let failed = std::sync::atomic::AtomicBool::new(false);
-        let scan_options = ScanOptions::default().with_cache_blocks(true);
-        stream::iter(prefixes)
-            .map(|prefix| {
-                let (spent, seeks, entries, truncated, failed, scan_options) =
-                    (&spent, &seeks, &entries, &truncated, &failed, &scan_options);
-                async move {
-                    tokio::task::consume_budget().await;
-                    if truncated.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    // Every read is charged before it is made, seeks and
-                    // records alike, so the budget is a bound on reads rather
-                    // than on what they returned: a charge landing exactly on the
-                    // budget still gets its read, and the next one does not
-                    // happen at all.
-                    if spent.fetch_add(1, Ordering::Relaxed).saturating_add(1) > budget {
-                        truncated.store(true, Ordering::Relaxed);
-                        return;
-                    }
-                    seeks.fetch_add(1, Ordering::Relaxed);
-                    let warm = async {
-                        let mut iter = snapshot
-                            .storage_snapshot
-                            .scan_prefix_with_options(prefix.as_bytes(), .., scan_options)
-                            .await?;
-                        loop {
-                            if spent.fetch_add(1, Ordering::Relaxed).saturating_add(1) > budget {
-                                truncated.store(true, Ordering::Relaxed);
-                                break;
-                            }
-                            if iter.next().await?.is_none() {
-                                break;
-                            }
-                            entries.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Ok::<_, GraphError>(())
-                    };
-                    if let Err(error) = warm.await {
-                        failed.store(true, Ordering::Relaxed);
-                        tracing::debug!(%error, "relationship-scan warm failed; the guarded scan reads this prefix cold");
-                    }
-                }
-            })
-            .buffer_unordered(VERTEX_DELETE_READ_CONCURRENCY)
-            .for_each(|()| async {})
-            .instrument(span.clone())
-            .await;
-        span.record("hydradb.warm.seeks", seeks.load(Ordering::Relaxed) as u64);
-        span.record("hydradb.warm.entries", entries.load(Ordering::Relaxed) as u64);
-        span.record("hydradb.warm.truncated", truncated.load(Ordering::Relaxed));
-        span.record("hydradb.warm.failed", failed.load(Ordering::Relaxed));
-    }
-
-    async fn vertex_delete_preparation_is_current(
-        &self,
-        txn: &DbTransaction,
-        cell_id: &str,
-        prepared: &PreparedVertexDelete,
-    ) -> Result<bool> {
-        let span = tracing::Span::current();
-        span.record("hydradb.delete.prepared_epoch", prepared.epoch);
-        span.record("hydradb.delete.validation_epoch", txn.seqnum());
-        let outcome = |current: bool, reason: &'static str, scanned: u64| {
-            span.record("hydradb.delete.validation_result", reason);
-            span.record("hydradb.delete.validation_xlog_entries", scanned);
-            current
-        };
-        if txn.seqnum() == prepared.epoch {
-            return Ok(outcome(true, "same_epoch", 0));
-        }
-        let prefix = keys::matrix_dirty_prefix(cell_id);
-        // These bounded validation scans recur under contention. Reuse their
-        // immutable blocks within the existing shared cache budget.
-        let scan_options = ScanOptions::default().with_cache_blocks(true);
-        let mut iter = txn.scan_prefix_with_options(prefix.as_bytes(), .., &scan_options).await?;
-        let mut expected = prepared.discovery.catalog.iter();
-        let mut changed_types = Vec::new();
-        while let Some(kv) = iter.next().await? {
-            let Some((key, value)) = expected.next() else {
-                return Ok(outcome(false, "edge_type_added", 0));
-            };
-            if key.as_bytes() != kv.key.as_ref() {
-                return Ok(outcome(false, "edge_type_catalog_changed", 0));
-            }
-            if value != &kv.value {
-                changed_types.push(key.strip_prefix(&prefix).expect("validated catalog key"));
-            }
-        }
-        if expected.next().is_some() {
-            return Ok(outcome(false, "edge_type_removed", 0));
-        }
-        drop(iter);
-        // Independent edge-type histories must not serialize cold object reads
-        // while the writer guard is held. Keep one budget across every scan;
-        // bounded in-flight reads can overshoot it only by the concurrency.
-        let changes_scanned = std::sync::atomic::AtomicU64::new(0);
-        let scan_limit = self.limits.max_query_scan_edges.min(4096);
-        let mut validations = stream::iter(changed_types)
-            .map(|edge_type| {
-                let changes_scanned = &changes_scanned;
-                let scan_options = &scan_options;
-                async move {
-                    // Unrelated topology changes are safe only when retained
-                    // history proves no requested vertex changed.
-                    let low_key = keys::xlog_low_water(cell_id, edge_type);
-                    let Some(low) = read_txn_remote(txn, &low_key).await? else {
-                        return Ok::<_, GraphError>((false, "xlog_floor_missing"));
-                    };
-                    let from = prepared.epoch.saturating_add(1);
-                    if decode_u64(&low_key, &low)? > from {
-                        return Ok((false, "xlog_coverage_gap"));
-                    }
-                    let xlog_prefix = keys::xlog_type_prefix(cell_id, edge_type);
-                    let mut delta = txn
-                        .scan_prefix_with_options(
-                            xlog_prefix.as_bytes(),
-                            format!("{from:020}").into_bytes()..format!("{:020}", txn.seqnum().saturating_add(1)).into_bytes(),
-                            scan_options,
-                        )
-                        .await?;
-                    while let Some(change) = delta.next().await? {
-                        let scanned = changes_scanned.fetch_add(1, Ordering::Relaxed) + 1;
-                        if scanned > scan_limit {
-                            return Ok((false, "xlog_scan_limit"));
-                        }
-                        let key = String::from_utf8_lossy(&change.key);
-                        let (_, src, dst) = crate::shard::xlog::parse_xlog_entry_key(&xlog_prefix, &key)?;
-                        crate::shard::xlog::decode_xlog_exists(&key, &change.value)?;
-                        if prepared.vertices.contains(&src) || prepared.vertices.contains(&dst) {
-                            return Ok((false, "target_topology_changed"));
-                        }
-                    }
-                    Ok((true, "unchanged_targets"))
-                }
-                .instrument(tracing::info_span!("write.delete_validate_type", hydradb.edge_type = %edge_type))
-                .boxed()
-            })
-            .buffered(VERTEX_DELETE_READ_CONCURRENCY)
-            .boxed();
-        while let Some((current, reason)) = validations.try_next().await? {
-            if !current {
-                return Ok(outcome(false, reason, changes_scanned.load(Ordering::Relaxed)));
-            }
-        }
-        Ok(outcome(true, "unchanged_targets", changes_scanned.load(Ordering::Relaxed)))
-    }
-
-    async fn delete_vertex_mutations_batch_txn_locked(
+    #[allow(clippy::too_many_arguments)]
+    async fn delete_vertex_mutations_batch_txn(
         &self,
         cell_id: &str,
         deletions: &[(VertexId, String, bool, VertexMetadata)],
         mode: VertexDeleteBatchMode,
         operation: &'static str,
-        lock: &LocalWriteGuard,
-        prepared: Option<PreparedVertexDelete>,
-    ) -> Result<Vec<VertexDeleteResult>> {
+        relationships: &StatementRelationshipDeletes,
+    ) -> Result<(Vec<VertexDeleteResult>, RelationshipDeleteBatchResult)> {
         let txn_started = std::time::Instant::now();
         let batch_items = deletions.len() as u64;
-        let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        let incident_edge_limit = relationships.incident_edge_limit(&self.limits);
+        let txn = self.storage.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, cell_id, operation)
             .instrument(tracing::info_span!("write.fence_validate", hydradb.cell_id = %cell_id))
             .await?;
         let current_epoch = txn.seqnum();
-        let commit_epoch = current_epoch.checked_add(1).ok_or_else(|| GraphError::CorruptValue {
-            key: "storage_sequence".to_string(),
-            reason: "epoch overflow during vertex delete batch".to_string(),
-        })?;
+        // The ticket is taken at the first write, after the existence and
+        // discovery reads: a delete stalled on storage holds back no commit.
 
         let mut results = vec![None; deletions.len()];
         let read_started = std::time::Instant::now();
@@ -2812,6 +2134,18 @@ impl GraphShard {
         if pending.is_empty() {
             // A replay has no durable WAL barrier to establish ownership.
             self.storage.refresh_writer_fence().await?;
+            // `relationships` committed in the same transaction as these
+            // receipts. Staging them again reads their own receipts back, so
+            // the replay reports what the first run deleted and writes only
+            // a relationship that run did not record.
+            let relationships_result = if relationships.is_empty() {
+                RelationshipDeleteBatchResult::default()
+            } else {
+                let (result, _) = self.stage_statement_relationship_deletes_txn(&txn, cell_id, relationships).await?;
+                self.validate_changing_write().await?;
+                commit_txn_traced(txn, self.await_durable_writes, cell_id, "", current_epoch).await?;
+                result
+            };
             self.operation_metrics
                 .delete_vertex_batch_batches_profiled
                 .fetch_add(1, Ordering::Relaxed);
@@ -2835,7 +2169,8 @@ impl GraphShard {
                         reason: "completed vertex deletion has no result".to_string(),
                     })
                 })
-                .collect();
+                .collect::<Result<Vec<_>>>()
+                .map(|vertices| (vertices, relationships_result));
         }
 
         let vertices = pending.iter().map(|(_, vertex_id, _, _, _, _)| *vertex_id).collect::<BTreeSet<_>>();
@@ -2845,34 +2180,10 @@ impl GraphShard {
             .map(|(_, vertex_id, _, _, _, _)| *vertex_id)
             .collect::<BTreeSet<_>>();
         let write_reverse_index = self.writes_reverse_index();
-        let incident_edges = if let Some(prepared) = prepared {
-            if !async {
-                if vertices != prepared.vertices {
-                    tracing::Span::current().record("hydradb.delete.validation_result", "pending_vertices_changed");
-                    tracing::Span::current().record("hydradb.delete.validation_xlog_entries", 0_u64);
-                    return Ok(false);
-                }
-                self.vertex_delete_preparation_is_current(&txn, cell_id, &prepared).await
-            }
-            .instrument(tracing::info_span!(
-                "write.delete_validate_preparation",
-                hydradb.delete.prepared_epoch = prepared.epoch,
-                hydradb.delete.validation_epoch = txn.seqnum(),
-                hydradb.delete.validation_result = tracing::field::Empty,
-                hydradb.delete.validation_xlog_entries = tracing::field::Empty,
-            ))
-            .await?
-            {
-                return Err(GraphError::ConditionalWriteConflict {
-                    operation: "validate_vertex_delete_preparation",
-                    key: cell_id.to_string(),
-                });
-            }
-            prepared.discovery.edges
-        } else if write_reverse_index {
+        let incident_edges = if write_reverse_index {
             let isolation_detach_set =
                 matches!(mode, VertexDeleteBatchMode::IsolatedOnly | VertexDeleteBatchMode::DetachAndIsolated).then_some(&detach_vertices);
-            self.indexed_vertex_delete_incidents_guarded(cell_id, &vertices, isolation_detach_set, lock)
+            self.indexed_vertex_delete_incidents_txn(&txn, cell_id, &vertices, isolation_detach_set, incident_edge_limit)
                 .instrument(tracing::info_span!(
                     "write.delete_incident_discovery",
                     hydradb.delete.vertices = vertices.len(),
@@ -2882,17 +2193,41 @@ impl GraphShard {
                 ))
                 .await?
         } else {
-            self.full_scan_incident_edges_for_vertices_guarded(cell_id, &vertices, lock).await?
+            self.full_scan_incident_edges_for_vertices_txn(&txn, cell_id, &vertices, incident_edge_limit)
+                .await?
         };
-        if mode == VertexDeleteBatchMode::RejectConnected && !incident_edges.is_empty() {
-            return Err(GraphError::UnsupportedQuery {
-                reason: QueryFailureReason::Mutation,
-                dialect: "Graph",
-                feature: format!(
-                    "DELETE vertex batch requires DETACH because it has {} incident edge(s)",
-                    incident_edges.len()
-                ),
-            });
+        // A statement's relationship deletes are written in this transaction,
+        // before the connectivity check, so a refused vertex leaves them
+        // unwritten too. `incident_edges` was read from committed storage;
+        // the structural edges they removed are no longer incident.
+        let mut incident_edges = incident_edges;
+        let relationships_result = if relationships.is_empty() {
+            RelationshipDeleteBatchResult::default()
+        } else {
+            let (result, removed) = self.stage_statement_relationship_deletes_txn(&txn, cell_id, relationships).await?;
+            incident_edges.retain(|edge| !removed.contains(edge));
+            // Discovery allowed one extra edge per staged delete; what is
+            // left keeps the limit the batch has on its own.
+            ensure_limit(
+                "delete_vertex_incident_edges",
+                incident_edges.len() as u64,
+                self.limits.max_query_intermediate_rows as u64,
+            )?;
+            result
+        };
+        if mode == VertexDeleteBatchMode::RejectConnected {
+            // An edge with a DETACH endpoint is removed by the detach below.
+            let connected_edges = incident_edges
+                .iter()
+                .filter(|edge| !detach_vertices.contains(&edge.src) && !detach_vertices.contains(&edge.dst))
+                .count();
+            if connected_edges > 0 {
+                return Err(GraphError::UnsupportedQuery {
+                    reason: QueryFailureReason::Mutation,
+                    dialect: "Graph",
+                    feature: format!("DELETE vertex batch requires DETACH because it has {connected_edges} incident edge(s)"),
+                });
+            }
         }
 
         let vertex_order = pending
@@ -2951,7 +2286,6 @@ impl GraphShard {
         })
         .buffered(VERTEX_DELETE_READ_CONCURRENCY);
         while let Some((edge_index, edge, (canonical, previous_edge_metadata, relationships))) = prepared_edges.try_next().await? {
-            renew_vertex_delete_lock_after_items(lock, edge_index as u64).await?;
             let owner = [edge.src, edge.dst]
                 .into_iter()
                 .filter(|vertex_id| detach_vertices.contains(vertex_id))
@@ -2986,8 +2320,14 @@ impl GraphShard {
             };
             let relationships = delete_prepared_relationships_for_structural_edge_txn(&txn, &mutation, &relationships)?;
             if canonical || segment_epoch.is_some() {
-                self.mark_topology_change_txn(&txn, cell_id, &mutation.edge_type, commit_epoch, &[(edge.src, edge.dst, false)])
-                    .await?;
+                self.mark_topology_change_txn(
+                    &txn,
+                    cell_id,
+                    &mutation.edge_type,
+                    txn.commit_epoch()?,
+                    &[(edge.src, edge.dst, false)],
+                )
+                .await?;
                 if !previous_edge_metadata.properties.is_empty() {
                     apply_edge_metadata_update_txn(
                         &txn,
@@ -2999,7 +2339,7 @@ impl GraphShard {
                         },
                         &previous_edge_metadata,
                         &EdgeMetadata::default(),
-                        commit_epoch,
+                        txn.commit_epoch()?,
                     )?;
                 }
 
@@ -3013,7 +2353,7 @@ impl GraphShard {
                 } else {
                     txn.put(
                         keys::out_segment_tombstone(cell_id, &mutation.edge_type, edge.src, edge.dst).as_bytes(),
-                        encode_u64(commit_epoch),
+                        encode_u64(txn.commit_epoch()?),
                     )?;
                 }
                 *out_decrements.entry((mutation.edge_type.clone(), edge.src)).or_insert(0) += 1;
@@ -3023,31 +2363,11 @@ impl GraphShard {
         }
         drop(prepared_edges);
 
-        let counter_keys: Vec<String> = out_decrements
-            .keys()
-            .map(|(edge_type, src)| keys::degree_out(cell_id, edge_type, *src))
-            .chain(
-                in_decrements
-                    .keys()
-                    .map(|(edge_type, dst)| keys::degree_in(cell_id, edge_type, *dst)),
-            )
-            .collect();
-        let counter_values = read_txn_remote_many(&txn, counter_keys.iter().cloned()).await?;
         for ((edge_type, src), decrement) in out_decrements {
-            let key = keys::degree_out(cell_id, &edge_type, src);
-            let base = match counter_values.get(&key).and_then(Option::as_ref) {
-                Some(value) => decode_u64(&key, value)?,
-                None => 0,
-            };
-            txn.put(key.as_bytes(), encode_u64(base.saturating_sub(decrement)))?;
+            decrement_counter_txn(&txn, &keys::degree_out(cell_id, &edge_type, src), decrement)?;
         }
         for ((edge_type, dst), decrement) in in_decrements {
-            let key = keys::degree_in(cell_id, &edge_type, dst);
-            let base = match counter_values.get(&key).and_then(Option::as_ref) {
-                Some(value) => decode_u64(&key, value)?,
-                None => 0,
-            };
-            txn.put(key.as_bytes(), encode_u64(base.saturating_sub(decrement)))?;
+            decrement_counter_txn(&txn, &keys::degree_in(cell_id, &edge_type, dst), decrement)?;
         }
 
         let mut generations = WriteBackGenerations::default();
@@ -3063,11 +2383,11 @@ impl GraphShard {
             let selected = detach || !isolation_mode || matches_pattern;
             let vertex_deleted = existed && selected && !connected;
             if vertex_deleted {
-                delete_vertex_record_txn(&txn, cell_id, vertex_id, &previous, &mut generations).await?;
+                delete_vertex_record_txn(&txn, cell_id, vertex_id, &previous, txn.commit_epoch()?, &mut generations).await?;
             }
             let changed = vertex_deleted || edge_counts[pending_index] > 0 || relationship_counts[pending_index] > 0;
             let result = VertexDeleteResult {
-                epoch: if changed { commit_epoch } else { current_epoch },
+                epoch: if changed { txn.commit_epoch()? } else { current_epoch },
                 vertex_deleted,
                 incident_edges_deleted: edge_counts[pending_index],
                 relationships_deleted: relationship_counts[pending_index],
@@ -3082,6 +2402,7 @@ impl GraphShard {
         // Every pending deletion writes an idempotency record, including an
         // absent vertex. Its durable WAL commit fences a superseded writer.
         self.validate_changing_write().await?;
+        let commit_epoch = txn.commit_epoch()?;
         commit_txn_traced(txn, self.await_durable_writes, cell_id, "", commit_epoch).await?;
         self.operation_metrics
             .delete_vertex_batch_batches_profiled
@@ -3103,7 +2424,8 @@ impl GraphShard {
                     reason: "vertex deletion has no result".to_string(),
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()
+            .map(|vertices| (vertices, relationships_result))
     }
 
     async fn delete_vertex_with_options(
@@ -3119,54 +2441,30 @@ impl GraphShard {
         Ok(results.pop().expect("one requested vertex has one deletion result"))
     }
 
-    async fn indexed_vertex_delete_incidents_guarded(
+    /// Every edge touching `vertex_ids`, found through the reverse index: the
+    /// cell's edge types, then each vertex's out and in prefix per type. All of
+    /// it is read through `txn`, so a concurrent write to any scanned range
+    /// conflicts with this transaction. For a vertex outside
+    /// `isolation_detach_set`, one surviving edge is enough.
+    async fn indexed_vertex_delete_incidents_txn(
         &self,
+        txn: &DbTransaction,
         cell_id: &str,
         vertex_ids: &BTreeSet<VertexId>,
         isolation_detach_set: Option<&BTreeSet<VertexId>>,
-        lock: &LocalWriteGuard,
+        incident_edge_limit: u64,
     ) -> Result<BTreeSet<IncidentEdge>> {
-        let snapshot = self.guarded_writer_snapshot(cell_id, lock).await?;
-        let discovery = self
-            .indexed_vertex_delete_discovery(
-                &snapshot,
-                vertex_ids,
-                isolation_detach_set,
-                Some(lock),
-                &slatedb::config::ScanOptions::default().with_cache_blocks(true),
-            )
-            .await?;
-        drop(discovery.catalog);
-        Ok(discovery.edges)
-    }
-
-    async fn indexed_vertex_delete_discovery(
-        &self,
-        snapshot: &GraphSnapshot<'_>,
-        vertex_ids: &BTreeSet<VertexId>,
-        isolation_detach_set: Option<&BTreeSet<VertexId>>,
-        lock: Option<&LocalWriteGuard>,
-        scan_options: &slatedb::config::ScanOptions,
-    ) -> Result<VertexDeleteDiscovery> {
-        let cell_id = &snapshot.cell_id;
+        let scan_options = &remote_scan_options().with_cache_blocks(true);
         // Adjacent vertex/type prefixes often share immutable SST blocks. These
         // discovery reads need reuse, unlike one-pass relationship imports.
         // Admission stays bounded by the existing process-wide SlateDB cache.
         let edge_type_prefix = keys::matrix_dirty_prefix(cell_id);
-        let mut edge_type_iter = snapshot
-            .storage_snapshot
-            .scan_prefix_with_options(edge_type_prefix.as_bytes(), .., scan_options)
-            .await?;
+        let mut edge_type_iter = txn.scan_prefix_with_options(edge_type_prefix.as_bytes(), .., scan_options).await?;
         let mut edge_types = BTreeSet::new();
-        let mut catalog = BTreeMap::new();
-        let retained_bytes = std::sync::atomic::AtomicU64::new(0);
         let mut scanned = 0_u64;
         while let Some(kv) = edge_type_iter.next().await? {
             tokio::task::consume_budget().await;
             scanned = scanned.saturating_add(1);
-            if let Some(lock) = lock {
-                renew_vertex_delete_lock_after_items(lock, scanned).await?;
-            }
             ensure_limit("delete_vertex_scan_incident_edges", scanned, self.limits.max_query_scan_edges)?;
             let key = String::from_utf8_lossy(&kv.key).into_owned();
             let edge_type = key
@@ -3178,19 +2476,10 @@ impl GraphShard {
                 })?;
             validate_component("edge_type", edge_type)?;
             edge_types.insert(edge_type.to_string());
-            let bytes = retained_bytes.fetch_add((key.len() * 2 + kv.value.len() + 128) as u64, Ordering::Relaxed)
-                + (key.len() * 2 + kv.value.len() + 128) as u64;
-            if lock.is_none() {
-                ensure_limit("prepare_vertex_delete_bytes", bytes, DELETE_PREPARATION_BYTES)?;
-            }
-            // Do not pin a whole SST block through an eight-byte Bytes slice
-            // while prepared results wait for writer admission.
-            catalog.insert(key, bytes::Bytes::copy_from_slice(&kv.value));
         }
 
         // Empty prefix seeks can require object-store I/O too. Keep one bounded
-        // fan-out across the entire batch, using the same pinned snapshot and
-        // shared scan/retention limits, including when preparing without a guard.
+        // fan-out across the entire batch, sharing the scan limits.
         let scanned = std::sync::atomic::AtomicU64::new(scanned);
         let edges = Mutex::new(BTreeSet::new());
         type Prefixes<'a> = Box<dyn Iterator<Item = String> + Send + 'a>;
@@ -3216,23 +2505,15 @@ impl GraphShard {
         }));
         let mut scans = stream::iter(jobs)
             .map(|(prefixes, witness_only)| {
-                let snapshot = &snapshot;
                 let scanned = &scanned;
                 let edges = &edges;
-                let retained_bytes = &retained_bytes;
                 async move {
                     'prefixes: for prefix in prefixes {
                         tokio::task::consume_budget().await;
-                        let mut iter = snapshot
-                            .storage_snapshot
-                            .scan_prefix_with_options(prefix.as_bytes(), .., scan_options)
-                            .await?;
+                        let mut iter = txn.scan_prefix_with_options(prefix.as_bytes(), .., scan_options).await?;
                         while let Some(kv) = iter.next().await? {
                             tokio::task::consume_budget().await;
                             let count = scanned.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-                            if let Some(lock) = lock {
-                                renew_vertex_delete_lock_after_items(lock, count).await?;
-                            }
                             ensure_limit("delete_vertex_scan_incident_edges", count, self.limits.max_query_scan_edges)?;
                             let key = String::from_utf8_lossy(&kv.key).into_owned();
                             let record = decode_edge_record(&key, &kv.value)?;
@@ -3249,17 +2530,8 @@ impl GraphShard {
                                 src: record.src,
                                 dst: record.dst,
                             };
-                            if lock.is_none() && !edges.contains(&edge) {
-                                let size = (edge.edge_type.len() + 128) as u64;
-                                let bytes = retained_bytes.fetch_add(size, Ordering::Relaxed) + size;
-                                ensure_limit("prepare_vertex_delete_bytes", bytes, DELETE_PREPARATION_BYTES)?;
-                            }
                             edges.insert(edge);
-                            ensure_limit(
-                                "delete_vertex_incident_edges",
-                                edges.len() as u64,
-                                self.limits.max_query_intermediate_rows as u64,
-                            )?;
+                            ensure_limit("delete_vertex_incident_edges", edges.len() as u64, incident_edge_limit)?;
                             if witness_only {
                                 break 'prefixes;
                             }
@@ -3278,33 +2550,30 @@ impl GraphShard {
 
         tracing::Span::current().record("hydradb.delete.scanned_entries", scanned);
         tracing::Span::current().record("hydradb.delete.retained_edges", edges.len() as u64);
-        ensure_limit(
-            "delete_vertex_incident_edges",
-            edges.len() as u64,
-            self.limits.max_query_intermediate_rows as u64,
-        )?;
-        Ok(VertexDeleteDiscovery { edges, catalog })
+        ensure_limit("delete_vertex_incident_edges", edges.len() as u64, incident_edge_limit)?;
+        Ok(edges)
     }
 
-    async fn full_scan_incident_edges_for_vertices_guarded(
+    /// Every edge touching `vertex_ids`, found by scanning the cell's edges,
+    /// relationships and segments through `txn`, so a concurrent write to any
+    /// of them conflicts with this transaction.
+    async fn full_scan_incident_edges_for_vertices_txn(
         &self,
+        txn: &DbTransaction,
         cell_id: &str,
         vertex_ids: &BTreeSet<VertexId>,
-        lock: &LocalWriteGuard,
+        incident_edge_limit: u64,
     ) -> Result<BTreeSet<IncidentEdge>> {
-        let snapshot = self.guarded_writer_snapshot(cell_id, lock).await?;
-        let scan_options = slatedb::config::ScanOptions::default();
-        let read_options = slatedb::config::ReadOptions::default();
+        let scan_options = remote_scan_options();
+        let read_options = remote_read_options();
         let mut edges = BTreeSet::new();
         let mut scanned = 0_u64;
 
-        let mut out_iter = snapshot
-            .storage_snapshot
+        let mut out_iter = txn
             .scan_prefix_with_options(keys::out_edge_cell_prefix(cell_id).as_bytes(), .., &scan_options)
             .await?;
         while let Some(kv) = out_iter.next().await? {
             scanned = scanned.saturating_add(1);
-            renew_vertex_delete_lock_after_items(lock, scanned).await?;
             ensure_limit("delete_vertex_scan_edges", scanned, self.limits.max_query_scan_edges)?;
             let key = String::from_utf8_lossy(&kv.key).into_owned();
             let record = parse_edge_record_key(&key)?;
@@ -3317,13 +2586,11 @@ impl GraphShard {
             }
         }
 
-        let mut relationship_iter = snapshot
-            .storage_snapshot
+        let mut relationship_iter = txn
             .scan_prefix_with_options(keys::relationship_cell_prefix(cell_id).as_bytes(), .., &scan_options)
             .await?;
         while let Some(kv) = relationship_iter.next().await? {
             scanned = scanned.saturating_add(1);
-            renew_vertex_delete_lock_after_items(lock, scanned).await?;
             ensure_limit("delete_vertex_scan_relationships", scanned, self.limits.max_query_scan_edges)?;
             let key = String::from_utf8_lossy(&kv.key).into_owned();
             let record = decode_relationship_record(&key, &kv.value)?;
@@ -3336,17 +2603,15 @@ impl GraphShard {
             }
         }
 
-        let mut segment_iter = snapshot
-            .storage_snapshot
+        let mut segment_iter = txn
             .scan_prefix_with_options(keys::out_segment_cell_prefix(cell_id).as_bytes(), .., &scan_options)
             .await?;
         while let Some(kv) = segment_iter.next().await? {
             scanned = scanned.saturating_add(1);
-            renew_vertex_delete_lock_after_items(lock, scanned).await?;
             ensure_limit("delete_vertex_scan_segments", scanned, self.limits.max_query_scan_edges)?;
             let key = String::from_utf8_lossy(&kv.key).into_owned();
             let segment = decode_out_edge_segment(&key, &kv.value)?;
-            if segment.storage_sequence > snapshot.read_epoch {
+            if segment.storage_sequence > txn.seqnum() {
                 continue;
             }
             for dst in segment.destinations {
@@ -3354,11 +2619,7 @@ impl GraphShard {
                     continue;
                 }
                 let tombstone_key = keys::out_segment_tombstone(cell_id, &segment.edge_type, segment.src, dst);
-                let tombstone_epoch = match snapshot
-                    .storage_snapshot
-                    .get_with_options(tombstone_key.as_bytes(), &read_options)
-                    .await?
-                {
+                let tombstone_epoch = match txn.get_with_options(tombstone_key.as_bytes(), &read_options).await? {
                     Some(value) => Some(decode_u64(&tombstone_key, &value)?),
                     None => None,
                 };
@@ -3372,11 +2633,7 @@ impl GraphShard {
             }
         }
 
-        ensure_limit(
-            "delete_vertex_incident_edges",
-            edges.len() as u64,
-            self.limits.max_query_intermediate_rows as u64,
-        )?;
+        ensure_limit("delete_vertex_incident_edges", edges.len() as u64, incident_edge_limit)?;
         Ok(edges)
     }
 
@@ -3385,44 +2642,16 @@ impl GraphShard {
         validate_component("idempotency_key", idempotency_key)?;
         self.ensure_write_authority(cell_id, "drop_cell")?;
 
-        let _permit = self
-            .acquire_graph_write_permit("drop_cell")
-            .instrument(tracing::info_span!("shard.write_permit", hydradb.cell_id = %cell_id, hydradb.write.operation = "drop_cell"))
-            .await?;
-        let _writer = self
-            .writer_lane(cell_id)
-            .lock()
-            .instrument(tracing::info_span!("shard.writer_lane", hydradb.cell_id = %cell_id))
-            .await;
-        for attempt in 0..GRAPH_TXN_MAX_RETRIES {
-            let lock = self.acquire_local_write_guard(cell_id, "drop_cell").await?;
-            let result = self
-                .drop_cell_locked(cell_id, idempotency_key, &lock)
-                .instrument(tracing::info_span!("storage.txn"))
-                .await;
-            match finish_local_write(lock, result).await {
-                Err(err) if is_retryable_write_conflict(&err) && attempt + 1 < GRAPH_TXN_MAX_RETRIES => {
-                    self.operation_metrics.write_retries.fetch_add(1, Ordering::Relaxed);
-                    tokio::task::yield_now().await;
-                }
-                Ok(result) => {
-                    self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(result);
-                }
-                result => return result,
-            }
-        }
-        Err(GraphError::RetryExhausted {
-            operation: "graph transaction",
-            attempts: GRAPH_TXN_MAX_RETRIES,
-        })
+        self.transact(cell_id, "drop_cell", || self.drop_cell_txn(cell_id, idempotency_key))
+            .await
     }
 
-    async fn drop_cell_locked(&self, cell_id: &str, idempotency_key: &str, lock: &LocalWriteGuard) -> Result<GraphCellDropResult> {
+    async fn drop_cell_txn(&self, cell_id: &str, idempotency_key: &str) -> Result<GraphCellDropResult> {
+        self.storage.refresh_writer_fence().await?;
         let idem_key = keys::cell_drop_idempotency(cell_id, idempotency_key);
         let marker_key = keys::cell_drop_marker(cell_id);
         let pending_marker_key = keys::cell_drop_pending_marker(cell_id);
-        let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        let txn = self.storage.begin_scope_txn().await?;
         if let Some(value) = read_txn_remote(&txn, &idem_key).await? {
             return decode_cell_drop_idempotency(&idem_key, cell_id, idempotency_key, &value);
         }
@@ -3441,7 +2670,7 @@ impl GraphShard {
         let marker_epoch = match read_txn_remote(&txn, &pending_marker_key).await? {
             Some(value) => decode_u64(&pending_marker_key, &value)?,
             None => {
-                let epoch = txn.seqnum().saturating_add(1);
+                let epoch = txn.commit_epoch()?;
                 txn.put(pending_marker_key.as_bytes(), encode_u64(epoch))?;
                 epoch
             }
@@ -3459,17 +2688,13 @@ impl GraphShard {
             }
             pending.push(key);
             if pending.len() >= GRAPH_MAINTENANCE_BATCH_KEYS {
-                lock.renew().await?;
                 let deleted = self.flush_drop_cell_batch(cell_id, &mut pending).await?;
-                lock.renew().await?;
                 deleted_keys = deleted_keys.saturating_add(deleted);
                 batches = batches.saturating_add(1);
             }
         }
         if !pending.is_empty() {
-            lock.renew().await?;
             let deleted = self.flush_drop_cell_batch(cell_id, &mut pending).await?;
-            lock.renew().await?;
             deleted_keys = deleted_keys.saturating_add(deleted);
             batches = batches.saturating_add(1);
         }
@@ -3480,7 +2705,7 @@ impl GraphShard {
             batches,
             already_dropped: false,
         };
-        let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        let txn = self.storage.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, cell_id, "drop_cell").await?;
         if let Some(value) = read_txn_remote(&txn, &idem_key).await? {
             return decode_cell_drop_idempotency(&idem_key, cell_id, idempotency_key, &value);
@@ -3497,7 +2722,7 @@ impl GraphShard {
             return Ok(0);
         }
         let keys = std::mem::take(keys_to_delete);
-        let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        let txn = self.storage.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, cell_id, "drop_cell").await?;
         for key in &keys {
             txn.delete(key.as_bytes())?;
@@ -3534,38 +2759,10 @@ impl GraphShard {
         dst: VertexId,
         metadata: EdgeMetadata,
     ) -> Result<bool> {
-        let _permit = self
-            .acquire_graph_write_permit("set_edge_metadata")
-            .instrument(
-                tracing::info_span!("shard.write_permit", hydradb.cell_id = %cell_id, hydradb.write.operation = "set_edge_metadata"),
-            )
-            .await?;
-        let _writer = self
-            .writer_lane(cell_id)
-            .lock()
-            .instrument(tracing::info_span!("shard.writer_lane", hydradb.cell_id = %cell_id))
-            .await;
-        for attempt in 0..GRAPH_TXN_MAX_RETRIES {
-            match self
-                .set_edge_metadata_txn(cell_id, edge_type, src, dst, metadata.clone())
-                .instrument(tracing::info_span!("storage.txn"))
-                .await
-            {
-                Err(err) if is_retryable_write_conflict(&err) && attempt + 1 < GRAPH_TXN_MAX_RETRIES => {
-                    self.operation_metrics.write_retries.fetch_add(1, Ordering::Relaxed);
-                    tokio::task::yield_now().await;
-                }
-                Ok(result) => {
-                    self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(result);
-                }
-                result => return result,
-            }
-        }
-        Err(GraphError::RetryExhausted {
-            operation: "graph transaction",
-            attempts: GRAPH_TXN_MAX_RETRIES,
+        self.transact(cell_id, "set_edge_metadata", || {
+            self.set_edge_metadata_txn(cell_id, edge_type, src, dst, metadata.clone())
         })
+        .await
     }
 
     pub async fn set_edge_metadata_batch(
@@ -3599,40 +2796,10 @@ impl GraphShard {
         edge_type: &str,
         updates: Vec<(VertexId, VertexId, EdgeMetadata)>,
     ) -> Result<usize> {
-        let _permit = self
-            .acquire_graph_write_permit("set_edge_metadata_batch")
-            .instrument(
-                tracing::info_span!("shard.write_permit", hydradb.cell_id = %cell_id, hydradb.write.operation = "set_edge_metadata_batch"),
-            )
-            .await?;
-        let _writer = self
-            .writer_lane(cell_id)
-            .lock()
-            .instrument(tracing::info_span!("shard.writer_lane", hydradb.cell_id = %cell_id))
-            .await;
-        for attempt in 0..GRAPH_TXN_MAX_RETRIES {
-            match self
-                .set_edge_metadata_batch_txn(cell_id, edge_type, updates.clone())
-                .instrument(tracing::info_span!("storage.txn"))
-                .await
-            {
-                Err(err) if is_retryable_write_conflict(&err) && attempt + 1 < GRAPH_TXN_MAX_RETRIES => {
-                    self.operation_metrics.write_retries.fetch_add(1, Ordering::Relaxed);
-                    tokio::task::yield_now().await;
-                }
-                Ok(changed) => {
-                    if changed > 0 {
-                        self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
-                    }
-                    return Ok(changed);
-                }
-                result => return result,
-            }
-        }
-        Err(GraphError::RetryExhausted {
-            operation: "graph transaction",
-            attempts: GRAPH_TXN_MAX_RETRIES,
+        self.transact(cell_id, "set_edge_metadata_batch", || {
+            self.set_edge_metadata_batch_txn(cell_id, edge_type, updates.clone())
         })
+        .await
     }
 
     pub async fn import_relationships_batch(
@@ -3686,40 +2853,10 @@ impl GraphShard {
             relationships.len() as u64,
             self.limits.max_bulk_import_edges as u64,
         )?;
-        let _permit = self
-            .acquire_graph_write_permit("install_relationship_merge_indexes_batch")
-            .instrument(tracing::info_span!(
-                "shard.write_permit",
-                hydradb.cell_id = %cell_id,
-                hydradb.write.operation = "install_relationship_merge_indexes_batch"
-            ))
-            .await?;
-        let _writer = self
-            .writer_lane(cell_id)
-            .lock()
-            .instrument(tracing::info_span!("shard.writer_lane", hydradb.cell_id = %cell_id))
-            .await;
-        for attempt in 0..GRAPH_TXN_MAX_RETRIES {
-            match self
-                .install_relationship_merge_indexes_batch_txn(cell_id, edge_type, &relationships)
-                .instrument(tracing::info_span!("storage.txn"))
-                .await
-            {
-                Err(error) if is_retryable_write_conflict(&error) && attempt + 1 < GRAPH_TXN_MAX_RETRIES => {
-                    self.operation_metrics.write_retries.fetch_add(1, Ordering::Relaxed);
-                    tokio::task::yield_now().await;
-                }
-                Ok(installed) => {
-                    self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(installed);
-                }
-                result => return result,
-            }
-        }
-        Err(GraphError::RetryExhausted {
-            operation: "install relationship merge indexes",
-            attempts: GRAPH_TXN_MAX_RETRIES,
+        self.transact(cell_id, "install_relationship_merge_indexes_batch", || {
+            self.install_relationship_merge_indexes_batch_txn(cell_id, edge_type, &relationships)
         })
+        .await
     }
 
     async fn install_relationship_merge_indexes_batch_txn(
@@ -3729,7 +2866,7 @@ impl GraphShard {
         relationships: &[RelationshipMutation],
     ) -> Result<u64> {
         self.validate_changing_write().await?;
-        let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        let txn = self.storage.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, cell_id, "install_relationship_merge_indexes_batch")
             .await?;
         let record_keys = relationships
@@ -3799,6 +2936,9 @@ impl GraphShard {
                         reason: format!("offline relationship identity already points to {existing}, expected {relationship_id}"),
                     });
                 }
+                // Already current: rewriting it would only give concurrent
+                // writers a key to conflict on.
+                continue;
             }
             txn.put(pointer_key.as_bytes(), encode_u64(*relationship_id))?;
         }
@@ -4041,306 +3181,14 @@ impl GraphShard {
         };
 
         let span = write_txn_span(cell_id, Some(edge_type));
-        let result = self.run_write_pipeline(async {
-            let mut retries = WriteRetryCount::new();
-            // Best effort: a failed warm only means the guarded reads stay
-            // cold, which is today's behaviour. Real storage errors surface
-            // again from the guarded transaction.
-            if let Err(error) = self
-                .warm_relationship_import_reads(cell_id, edge_type, &relationships, idempotency_key, options)
-                .await
-            {
-                tracing::debug!(%error, "relationship import warm failed; guarded reads stay cold");
-            }
-            let _permit = self
-                .acquire_graph_write_permit(options.operation)
-                .instrument(tracing::info_span!("shard.write_permit", hydradb.cell_id = %cell_id, hydradb.write.operation = options.operation))
-                .await?;
-            let _writer = self
-                .writer_lane(cell_id)
-                .lock()
-                .instrument(tracing::info_span!("shard.writer_lane", hydradb.cell_id = %cell_id))
-                .await;
-            for attempt in 0..GRAPH_TXN_MAX_RETRIES {
-                match self
-                    .import_relationships_batch_txn(
-                        cell_id,
-                        edge_type,
-                        &relationships,
-                        idempotency_key,
-                        fingerprint,
-                        options,
-                    )
+        self.run_write_pipeline(
+            self.transact(cell_id, options.operation, || {
+                self.import_relationships_batch_txn(cell_id, edge_type, &relationships, idempotency_key, fingerprint, options)
                     .instrument(relationship_import_txn_span(options.operation, relationships.len()))
-                    .await
-                {
-                    Err(err)
-                        if is_retryable_write_conflict(&err)
-                            && attempt + 1 < GRAPH_TXN_MAX_RETRIES =>
-                    {
-                        self.operation_metrics
-                            .write_retries
-                            .fetch_add(1, Ordering::Relaxed);
-                        retries.note_retry();
-                        tokio::task::yield_now().await;
-                    }
-                    Ok(result) => {
-                        tracing::Span::current().record("hydradb.commit_epoch", result.end_epoch);
-                        return Ok(result);
-                    }
-                    result => return result.inspect_err(record_error_class),
-                }
-            }
-            Err(GraphError::RetryExhausted {
-                operation: "graph transaction",
-                attempts: GRAPH_TXN_MAX_RETRIES,
             })
-            .inspect_err(record_error_class)
-        }
-        .instrument(span))
-        .await;
-        if result.is_ok() {
-            self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
-        }
-        result
-    }
-
-    /// Warm, before the writer permit, the reads a relationship import makes
-    /// while holding it.
-    ///
-    /// On staging a MERGE batch held the permit for ~100 ms, ~58 ms of it in
-    /// the identity lookup and ~33 ms reading degree counters
-    /// (`hydradb.shard.relationship_import.*`). Both were cold object-store
-    /// reads. A new relationship has no merge pointer, so the lookup falls
-    /// back to a property-index scan, and that scan runs with
-    /// `cache_blocks(false)`: it went to object storage every time, with every
-    /// other writer queued behind it.
-    ///
-    /// Values are discarded. The guarded transaction still reads every key at
-    /// its own snapshot and merges the memtable and newer SSTs, so writes made
-    /// after this warm are still seen; only immutable SST blocks are admitted
-    /// here, so a cached block cannot go stale. SlateDB checks the block cache
-    /// on every read whatever `cache_blocks` says (the flag only controls
-    /// admission), so the guarded scan keeps its uncached options and still
-    /// hits what this warm admitted. Batches above the cached-read limit are
-    /// skipped so an import cannot sweep the cache.
-    async fn warm_relationship_import_reads(
-        &self,
-        cell_id: &str,
-        edge_type: &str,
-        relationships: &[RelationshipMutation],
-        idempotency_key: &str,
-        options: RelationshipImportOptions<'_>,
-    ) -> Result<()> {
-        if !self.storage.has_block_cache() || relationships.len() > RELATIONSHIP_IMPORT_WARM_MAX_ROWS {
-            return Ok(());
-        }
-        let span = tracing::info_span!(
-            "write.relimport_warm",
-            hydradb.relimport.relationships = relationships.len() as u64,
-            hydradb.warm.budget = RELATIONSHIP_IMPORT_WARM_MAX_READS as u64,
-            hydradb.warm.replay = tracing::field::Empty,
-            hydradb.warm.point_keys = tracing::field::Empty,
-            hydradb.warm.identity_pointers = tracing::field::Empty,
-            hydradb.warm.identity_scans = tracing::field::Empty,
-            hydradb.warm.reads = tracing::field::Empty,
-            hydradb.warm.truncated = tracing::field::Empty,
-        );
-        let snapshot = self.snapshot(cell_id).instrument(span.clone()).await?;
-        let storage = &snapshot.storage_snapshot;
-        let read_options = ReadOptions::default();
-
-        // An already-recorded idempotency key means the guarded transaction will
-        // return its durable result without reading a single relationship, so
-        // warming the batch behind it buys nothing. Read that one key first and
-        // stop; the guarded read of it is warm either way. A key recorded for a
-        // different batch is the same story — that request fails on the
-        // fingerprint rather than reading the rows.
-        let idempotency_key_name = keys::idempotency(cell_id, "relationship-import", idempotency_key);
-        let replay = storage
-            .get_with_options(idempotency_key_name.as_bytes(), &read_options)
-            .await?
-            .is_some();
-        span.record("hydradb.warm.replay", replay);
-        if replay {
-            return Ok(());
-        }
-        let budget = WarmBudget::new(RELATIONSHIP_IMPORT_WARM_MAX_READS);
-
-        // Every point key the guarded transaction reads, over-approximated to
-        // every endpoint and pair in the batch whether or not the edge turns
-        // out to be new: the idempotency record, the fence markers, the id
-        // counter, both endpoints (label check), the direct edge (structural
-        // check) and the degree and relationship counters. The counters are
-        // the measured cost; the rest are cheap and warmed so no guarded point
-        // read is left cold.
-        let write_reverse_index = self.writes_reverse_index();
-        let mut point_keys = BTreeSet::from([
-            keys::cell_drop_marker(cell_id),
-            keys::cell_drop_pending_marker(cell_id),
-            keys::last_relationship_id(cell_id),
-        ]);
-        for relationship in relationships {
-            if options.endpoint_labels.is_some() {
-                point_keys.insert(keys::vertex(cell_id, relationship.src));
-                point_keys.insert(keys::vertex(cell_id, relationship.dst));
-            }
-            point_keys.insert(keys::out_edge(cell_id, edge_type, relationship.src, relationship.dst));
-            point_keys.insert(keys::degree_out(cell_id, edge_type, relationship.src));
-            if write_reverse_index {
-                point_keys.insert(keys::degree_in(cell_id, edge_type, relationship.dst));
-            }
-            point_keys.insert(keys::relationship_count(cell_id, edge_type, relationship.src, relationship.dst));
-        }
-        span.record("hydradb.warm.point_keys", point_keys.len() as u64);
-        let warm_points = stream::iter(point_keys)
-            .map(|key| {
-                let (read_options, budget) = (&read_options, &budget);
-                async move {
-                    tokio::task::consume_budget().await;
-                    if !budget.charge() {
-                        return Ok::<_, GraphError>(());
-                    }
-                    storage.get_with_options(key.as_bytes(), read_options).await?;
-                    Ok::<_, GraphError>(())
-                }
-                .boxed()
-            })
-            .buffer_unordered(RELATIONSHIP_IMPORT_READ_CONCURRENCY)
-            .boxed()
-            .try_for_each(|()| async { Ok(()) });
-
-        #[cfg(feature = "opencypher")]
-        let warm_identities = self
-            .warm_relationship_merge_identities(storage, cell_id, edge_type, relationships, options, &budget)
-            .boxed();
-        #[cfg(not(feature = "opencypher"))]
-        let warm_identities = {
-            let _ = options;
-            async { Ok::<_, GraphError>(WarmedIdentities::default()) }
-        };
-
-        let warmed = async { tokio::try_join!(warm_points, warm_identities) }
-            .instrument(span.clone())
-            .await;
-        // The budget is reported however the warm ended: a failure that stopped
-        // it early still spent what it spent.
-        span.record("hydradb.warm.reads", budget.reads());
-        span.record("hydradb.warm.truncated", budget.spent());
-        let ((), identities) = warmed?;
-        span.record("hydradb.warm.identity_pointers", identities.pointers);
-        span.record("hydradb.warm.identity_scans", identities.scans);
-        Ok(())
-    }
-
-    /// The MERGE identity lookup, warmed: the merge pointer for every row, then
-    /// the record it names, or the property-index scan the guarded lookup falls
-    /// back to when there is no pointer (always true for a new relationship).
-    #[cfg(feature = "opencypher")]
-    async fn warm_relationship_merge_identities(
-        &self,
-        storage: &GraphStorageSnapshot,
-        cell_id: &str,
-        edge_type: &str,
-        relationships: &[RelationshipMutation],
-        options: RelationshipImportOptions<'_>,
-        budget: &WarmBudget,
-    ) -> Result<WarmedIdentities> {
-        if options.create_always || !options.update_existing_metadata {
-            return Ok(WarmedIdentities::default());
-        }
-        let read_options = ReadOptions::default();
-        let scan_options = ScanOptions::default().with_cache_blocks(true);
-        let pointers = std::sync::atomic::AtomicU64::new(0);
-        let scans = std::sync::atomic::AtomicU64::new(0);
-        stream::iter(relationships)
-            .map(|relationship| {
-                let (read_options, scan_options, pointers, scans, budget) = (&read_options, &scan_options, &pointers, &scans, budget);
-                async move {
-                    tokio::task::consume_budget().await;
-                    if budget.spent() {
-                        return Ok::<_, GraphError>(());
-                    }
-                    let identity = VertexPropertyValue::Integer(relationship.relationship_id);
-                    if relationship.metadata.properties.get(RELATIONSHIP_IDENTITY_PROPERTY) != Some(&identity) {
-                        // The guarded lookup rejects this row; nothing to warm.
-                        return Ok::<_, GraphError>(());
-                    }
-                    let encoded = encode_vertex_property_value_key(&identity);
-                    let pointer_key = keys::relationship_merge_index(
-                        cell_id,
-                        edge_type,
-                        RELATIONSHIP_IDENTITY_PROPERTY,
-                        &encoded,
-                        relationship.src,
-                        relationship.dst,
-                    );
-                    if !budget.charge() {
-                        return Ok(());
-                    }
-                    pointers.fetch_add(1, Ordering::Relaxed);
-                    if let Some(pointer) = storage.get_with_options(pointer_key.as_bytes(), read_options).await? {
-                        if let Ok(relationship_id) = decode_u64(&pointer_key, &pointer) {
-                            let record_key = keys::relationship(cell_id, edge_type, relationship.src, relationship.dst, relationship_id);
-                            if !budget.charge() {
-                                return Ok(());
-                            }
-                            // Trust the pointer exactly as far as the guarded
-                            // lookup does: it must name a live record that
-                            // carries this identity. Otherwise that lookup falls
-                            // back to the property-index scan, and leaving here
-                            // would hand it a cold one while it holds the
-                            // permit. A record that fails to decode is the same
-                            // case — corruption stays loud in the guarded read,
-                            // which is where it can be reported.
-                            let named = storage.get_with_options(record_key.as_bytes(), read_options).await?;
-                            let answered = named
-                                .and_then(|value| decode_relationship_record(&record_key, &value).ok())
-                                .is_some_and(|record| record.metadata.properties.get(RELATIONSHIP_IDENTITY_PROPERTY) == Some(&identity));
-                            if answered {
-                                return Ok(());
-                            }
-                        }
-                    }
-                    if !budget.charge() {
-                        return Ok(());
-                    }
-                    scans.fetch_add(1, Ordering::Relaxed);
-                    let prefix = keys::relationship_property_index_edge_prefix(
-                        cell_id,
-                        edge_type,
-                        RELATIONSHIP_IDENTITY_PROPERTY,
-                        &encoded,
-                        relationship.src,
-                        relationship.dst,
-                    );
-                    let mut iter = storage.scan_prefix_with_options(prefix.as_bytes(), .., scan_options).await?;
-                    // One identity names one row except for legitimately
-                    // parallel relationships; a few entries admit the blocks.
-                    for _ in 0..RELATIONSHIP_IMPORT_WARM_MAX_SCAN_ENTRIES {
-                        // `iter.next()` is the read, so the charge comes first.
-                        // Checking afterwards lets every in-flight scan admit one
-                        // more block once the budget is gone, and reports a read
-                        // count that does not include them.
-                        if !budget.charge() {
-                            break;
-                        }
-                        if iter.next().await?.is_none() {
-                            break;
-                        }
-                    }
-                    Ok(())
-                }
-                .boxed()
-            })
-            .buffer_unordered(RELATIONSHIP_IMPORT_READ_CONCURRENCY)
-            .boxed()
-            .try_for_each(|()| async { Ok(()) })
-            .await?;
-        Ok(WarmedIdentities {
-            pointers: pointers.load(Ordering::Relaxed),
-            scans: scans.load(Ordering::Relaxed),
-        })
+            .instrument(span),
+        )
+        .await
     }
 
     async fn set_edge_metadata_txn(
@@ -4351,20 +3199,7 @@ impl GraphShard {
         dst: VertexId,
         metadata: EdgeMetadata,
     ) -> Result<bool> {
-        let lock = self.acquire_local_write_guard_no_fence(cell_id, "set_edge_metadata").await?;
-        let result = self.set_edge_metadata_txn_locked(cell_id, edge_type, src, dst, metadata).await;
-        finish_local_write(lock, result).await
-    }
-
-    async fn set_edge_metadata_txn_locked(
-        &self,
-        cell_id: &str,
-        edge_type: &str,
-        src: VertexId,
-        dst: VertexId,
-        metadata: EdgeMetadata,
-    ) -> Result<bool> {
-        let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        let txn = self.storage.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, cell_id, "set_edge_metadata")
             .instrument(tracing::info_span!("write.fence_validate", hydradb.cell_id = %cell_id))
             .await?;
@@ -4387,7 +3222,7 @@ impl GraphShard {
         if previous == metadata {
             return Ok(false);
         }
-        let epoch = next_epoch_txn(&txn, cell_id).await?;
+        let epoch = txn.commit_epoch()?;
         apply_edge_metadata_update_txn(
             &txn,
             EdgeMetadataTarget {
@@ -4410,18 +3245,7 @@ impl GraphShard {
         edge_type: &str,
         updates: Vec<(VertexId, VertexId, EdgeMetadata)>,
     ) -> Result<usize> {
-        let lock = self.acquire_local_write_guard_no_fence(cell_id, "set_edge_metadata_batch").await?;
-        let result = self.set_edge_metadata_batch_txn_locked(cell_id, edge_type, updates).await;
-        finish_local_write(lock, result).await
-    }
-
-    async fn set_edge_metadata_batch_txn_locked(
-        &self,
-        cell_id: &str,
-        edge_type: &str,
-        updates: Vec<(VertexId, VertexId, EdgeMetadata)>,
-    ) -> Result<usize> {
-        let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        let txn = self.storage.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, cell_id, "set_edge_metadata_batch").await?;
         let current_epoch = txn.seqnum();
         let mut changed = Vec::new();
@@ -4448,7 +3272,7 @@ impl GraphShard {
         if changed.is_empty() {
             return Ok(0);
         }
-        let epoch = next_epoch_txn(&txn, cell_id).await?;
+        let epoch = txn.commit_epoch()?;
         for (src, dst, previous, metadata) in &changed {
             apply_edge_metadata_update_txn(
                 &txn,
@@ -4477,24 +3301,8 @@ impl GraphShard {
         fingerprint: u64,
         options: RelationshipImportOptions<'_>,
     ) -> Result<RelationshipImportResult> {
-        let lock = self.acquire_local_write_guard_no_fence(cell_id, options.operation).await?;
-        let result = self
-            .import_relationships_batch_txn_locked(cell_id, edge_type, relationships, idempotency_key, fingerprint, options)
-            .await;
-        finish_local_write(lock, result).await
-    }
-
-    async fn import_relationships_batch_txn_locked(
-        &self,
-        cell_id: &str,
-        edge_type: &str,
-        relationships: &[RelationshipMutation],
-        idempotency_key: &str,
-        fingerprint: u64,
-        options: RelationshipImportOptions<'_>,
-    ) -> Result<RelationshipImportResult> {
         self.validate_changing_write().await?;
-        let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        let txn = self.storage.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, cell_id, options.operation).await?;
 
         // A replay is defined by the original request, not by whether its
@@ -4534,29 +3342,17 @@ impl GraphShard {
                     required_labels.entry(vertex).or_default().insert(label);
                 }
             }
-            let endpoint_keys = required_labels.keys().map(|vertex| keys::vertex(cell_id, *vertex));
-            let endpoint_values = read_txn_remote_many(&txn, endpoint_keys).await?;
-            let mut matched_labels = BTreeMap::<VertexId, BTreeSet<String>>::new();
-            for (vertex, labels) in required_labels {
-                let key = keys::vertex(cell_id, vertex);
-                let Some(value) = endpoint_values.get(&key).and_then(Option::as_ref) else {
-                    continue;
-                };
-                let metadata = decode_vertex_metadata(&key, value)?;
-                for label in labels {
-                    if metadata.labels.contains(label) {
-                        matched_labels.entry(vertex).or_default().insert(label.to_string());
-                    }
-                }
-            }
+            // The label index, not the records: a concurrent property update
+            // on an endpoint must not make this import retry.
+            let pairs = required_labels
+                .iter()
+                .flat_map(|(vertex, labels)| labels.iter().map(|label| (*vertex, *label)))
+                .collect::<Vec<_>>();
+            let matched = vertices_with_labels_txn(&txn, cell_id, pairs).await?;
             let requested = relationships.len();
             relationships.retain(|relationship| {
-                matched_labels
-                    .get(&relationship.src)
-                    .is_some_and(|labels| labels.contains(source_label))
-                    && matched_labels
-                        .get(&relationship.dst)
-                        .is_some_and(|labels| labels.contains(destination_label))
+                matched.contains(&(relationship.src, source_label.to_string()))
+                    && matched.contains(&(relationship.dst, destination_label.to_string()))
             });
             let skipped = requested.saturating_sub(relationships.len());
             if skipped > 0 {
@@ -4592,19 +3388,14 @@ impl GraphShard {
             txn_span.record("hydradb.relimport.endpoint_check_us", duration_micros_u64(profile.endpoint_check));
         }
         let current_epoch = txn.seqnum();
-        let current_relationship_id = read_counter_txn(&txn, &keys::last_relationship_id(cell_id)).await?;
         let mut prefetched_relationships = BTreeMap::<RelationshipId, RelationshipRecord>::new();
-        let mut next_relationship_id = current_relationship_id;
-        // `rmerge_idx` pointer writes the MERGE branch has proven correct:
-        // `Some(id)` when exactly one live row carries the identity, `None`
-        // (delete) when the identity is ambiguous. Applied after the insert
-        // and update loops, whose index hooks blindly invalidate the pointer,
-        // so within this transaction these entries have the last word.
         #[cfg(feature = "opencypher")]
-        let mut merge_pointer_updates = BTreeMap::<String, Option<RelationshipId>>::new();
+        let mut merge_pointers = MergePointerPlan::default();
         if options.create_always {
-            let allocated =
-                next_available_relationship_ids_txn(&txn, cell_id, &mut next_relationship_id, relationships.len(), "CREATE").await?;
+            let allocated = self
+                .storage
+                .allocate_relationship_ids(&txn, cell_id, relationships.len(), "CREATE")
+                .await?;
             for (relationship, relationship_id) in relationships.iter_mut().zip(allocated) {
                 relationship.relationship_id = relationship_id;
             }
@@ -4618,17 +3409,19 @@ impl GraphShard {
             #[cfg(feature = "opencypher")]
             {
                 // Identity resolution: point get on the unique `rmerge_idx`
-                // pointer first, prefix scan only on a miss. The get can use
-                // bloom filters; the scan structurally cannot (it must open
-                // every overlapping SST), so the pointer is what keeps this
-                // phase flat as the scope's file count grows. A miss falls
-                // back to the scan and heals the pointer for the next batch,
-                // so pre-pointer data never needs a backfill.
+                // pointer first, prefix scan only on a miss. A new identity
+                // always misses; its scan skips every SST whose identity
+                // prefix filter rules the pair out (`prefix_filter`), so it
+                // opens only the memtables and the files that may hold it.
+                // A miss heals the pointer for the next batch, so pre-pointer
+                // data never needs a backfill.
                 let identity_scan_started = std::time::Instant::now();
                 let pointer_read_options = relationship_import_read_options(relationships.len());
+                let identity_scan_options = relationship_scan_options(relationships.len());
                 let lookups = stream::iter(relationships.into_iter().map(|relationship| {
                     let txn = &txn;
                     let pointer_read_options = &pointer_read_options;
+                    let identity_scan_options = &identity_scan_options;
                     async move {
                         let external_id = relationship.relationship_id;
                         let identity = VertexPropertyValue::Integer(external_id);
@@ -4680,6 +3473,7 @@ impl GraphShard {
                             let existing = relationship_records_for_edge_property_txn(
                                 txn,
                                 RelationshipPropertyTxnLookup {
+                                    scan: identity_scan_options,
                                     cell_id,
                                     edge_type,
                                     src: relationship.src,
@@ -4698,6 +3492,7 @@ impl GraphShard {
                         let existing = relationship_records_for_edge_property_txn(
                             txn,
                             RelationshipPropertyTxnLookup {
+                                scan: identity_scan_options,
                                 cell_id,
                                 edge_type,
                                 src: relationship.src,
@@ -4723,7 +3518,7 @@ impl GraphShard {
                 // sharing an identity value — MERGE updates them all) must
                 // leave no pointer, since a pointer can only ever name one
                 // row. Duplicate identities within this batch are ambiguous
-                // for the same reason. Recorded into `merge_pointer_updates`
+                // for the same reason. Recorded into `merge_pointers`
                 // rather than written here; rows with no match get their
                 // pointer when the insert below allocates their id.
                 for lookup in &lookups {
@@ -4733,11 +3528,14 @@ impl GraphShard {
                     }
                     let pointer_key = lookup.outcome.pointer_key();
                     match lookup.existing.as_slice() {
-                        [record] => note_merge_pointer(&mut merge_pointer_updates, pointer_key, record.relationship_id),
-                        [] => {}
-                        _ => {
-                            merge_pointer_updates.insert(pointer_key.to_string(), None);
+                        [record] => {
+                            if matches!(lookup.outcome, MergePointerOutcome::Hit(_)) {
+                                merge_pointers.observed(pointer_key, record.relationship_id);
+                            }
+                            merge_pointers.propose(pointer_key, record.relationship_id);
                         }
+                        [] => {}
+                        _ => merge_pointers.ambiguous(pointer_key),
                     }
                 }
                 profile.identity_scan = identity_scan_started.elapsed();
@@ -4745,7 +3543,7 @@ impl GraphShard {
                 txn_span.record("hydradb.relimport.identity_pointer_hits", profile.identity_pointer_hits);
                 txn_span.record("hydradb.relimport.identity_pointer_misses", profile.identity_pointer_misses);
                 let missing = lookups.iter().filter(|lookup| lookup.existing.is_empty()).count();
-                let allocated = next_available_relationship_ids_txn(&txn, cell_id, &mut next_relationship_id, missing, "MERGE").await?;
+                let allocated = self.storage.allocate_relationship_ids(&txn, cell_id, missing, "MERGE").await?;
                 let mut allocated = allocated.into_iter();
                 let mut resolved = Vec::with_capacity(lookups.len());
                 for lookup in lookups {
@@ -4770,7 +3568,7 @@ impl GraphShard {
                             key: keys::last_relationship_id(cell_id),
                             reason: "relationship id allocation returned too few ids".to_string(),
                         })?;
-                        note_merge_pointer(&mut merge_pointer_updates, outcome.pointer_key(), inserted.relationship_id);
+                        merge_pointers.propose(outcome.pointer_key(), inserted.relationship_id);
                         resolved.push(inserted);
                     } else {
                         for record in existing {
@@ -5019,14 +3817,7 @@ impl GraphShard {
             reason: format!("too many relationships in one import: {err}"),
         })?;
         let changed = relationships_inserted_count > 0 || structural_edges_inserted > 0 || !relationships_updated.is_empty();
-        let epoch = if changed {
-            current_epoch.checked_add(1).ok_or_else(|| GraphError::CorruptValue {
-                key: "storage_sequence".to_string(),
-                reason: "epoch overflow during relationship import".to_string(),
-            })?
-        } else {
-            current_epoch
-        };
+        let epoch = if changed { txn.commit_epoch()? } else { current_epoch };
         let result = RelationshipImportResult {
             start_epoch: epoch,
             end_epoch: epoch,
@@ -5051,23 +3842,6 @@ impl GraphShard {
                 .entry((relationship.src, relationship.dst))
                 .or_insert(0) += 1;
         }
-        let counter_keys = out_increments
-            .keys()
-            .map(|src| keys::degree_out(cell_id, edge_type, *src))
-            .chain(in_increments.keys().map(|dst| keys::degree_in(cell_id, edge_type, *dst)))
-            .chain(
-                relationship_count_increments
-                    .keys()
-                    .map(|(src, dst)| keys::relationship_count(cell_id, edge_type, *src, *dst)),
-            );
-        let counter_read_started = std::time::Instant::now();
-        let counter_values = if fresh_cell {
-            BTreeMap::new()
-        } else {
-            read_txn_remote_many(&txn, counter_keys).await?
-        };
-        profile.counter_read = counter_read_started.elapsed();
-        txn_span.record("hydradb.relimport.counter_read_us", duration_micros_u64(profile.counter_read));
         let topology_changes = structural_edges_to_insert
             .iter()
             .map(|(src, dst)| (*src, *dst, true))
@@ -5090,15 +3864,11 @@ impl GraphShard {
             }
         }
         for (src, increment) in out_increments {
-            let key = keys::degree_out(cell_id, edge_type, src);
-            let base = counter_value(&counter_values, &key, fresh_cell)?;
-            txn.put(key.as_bytes(), encode_u64(base + increment))?;
+            increment_counter_txn(&txn, &keys::degree_out(cell_id, edge_type, src), increment)?;
         }
         if write_reverse_index {
             for (dst, increment) in in_increments {
-                let key = keys::degree_in(cell_id, edge_type, dst);
-                let base = counter_value(&counter_values, &key, fresh_cell)?;
-                txn.put(key.as_bytes(), encode_u64(base + increment))?;
+                increment_counter_txn(&txn, &keys::degree_in(cell_id, edge_type, dst), increment)?;
             }
         }
         for relationship in &relationships_inserted {
@@ -5128,15 +3898,13 @@ impl GraphShard {
             put_relationship_property_indexes_txn(&txn, record)?;
         }
         for ((src, dst), increment) in relationship_count_increments {
-            let key = keys::relationship_count(cell_id, edge_type, src, dst);
-            let base = counter_value(&counter_values, &key, fresh_cell)?;
-            txn.put(key.as_bytes(), encode_u64(base + increment))?;
+            increment_counter_txn(&txn, &keys::relationship_count(cell_id, edge_type, src, dst), increment)?;
         }
-        if max_requested_relationship_id > current_relationship_id {
-            txn.put(
-                keys::last_relationship_id(cell_id).as_bytes(),
-                encode_u64(max_requested_relationship_id),
-            )?;
+        if max_requested_relationship_id > 0 {
+            // Ids a caller chose, rather than allocated, still raise the mark.
+            self.storage
+                .observe_relationship_id(&txn, cell_id, max_requested_relationship_id)
+                .await?;
         }
         // A labelled import only kept rows whose endpoints already exist.
         if options.endpoint_labels.is_none() {
@@ -5158,11 +3926,17 @@ impl GraphShard {
         // Last so these outrank the blind invalidations the property-index
         // hooks above issued for the same keys within this transaction.
         #[cfg(feature = "opencypher")]
-        for (pointer_key, update) in &merge_pointer_updates {
-            match update {
-                Some(relationship_id) => txn.put(pointer_key.as_bytes(), encode_u64(*relationship_id).as_slice())?,
-                None => txn.delete(pointer_key.as_bytes())?,
+        {
+            // The index hooks of every record put above deleted that record's
+            // pointer, under its new and, for an update, its previous identity.
+            for relationship in &relationships_inserted {
+                merge_pointers.invalidated(cell_id, edge_type, relationship.src, relationship.dst, &relationship.metadata);
             }
+            for (record, previous_metadata) in &relationships_updated {
+                merge_pointers.invalidated(cell_id, edge_type, record.src, record.dst, &record.metadata);
+                merge_pointers.invalidated(cell_id, edge_type, record.src, record.dst, previous_metadata);
+            }
+            merge_pointers.apply(&txn)?;
         }
         let commit_started = std::time::Instant::now();
         commit_txn_traced(txn, self.await_durable_writes, cell_id, edge_type, epoch).await?;
@@ -5217,38 +3991,10 @@ impl GraphShard {
         edge_metadata: EdgeMetadata,
     ) -> Result<RelationshipCreateResult> {
         let fingerprint = relationship_create_fingerprint(&mutation, metadata_updates.as_slice(), &edge_metadata);
-        let _permit = self
-            .acquire_graph_write_permit("create_relationship")
-            .instrument(
-                tracing::info_span!("shard.write_permit", hydradb.cell_id = %mutation.cell_id, hydradb.write.operation = "create_relationship"),
-            )
-            .await?;
-        let _writer = self
-            .writer_lane(&mutation.cell_id)
-            .lock()
-            .instrument(tracing::info_span!("shard.writer_lane", hydradb.cell_id = %mutation.cell_id))
-            .await;
-        for attempt in 0..GRAPH_TXN_MAX_RETRIES {
-            match self
-                .create_relationship_txn(&mutation, &metadata_updates, &edge_metadata, fingerprint)
-                .instrument(tracing::info_span!("storage.txn"))
-                .await
-            {
-                Err(err) if is_retryable_write_conflict(&err) && attempt + 1 < GRAPH_TXN_MAX_RETRIES => {
-                    self.operation_metrics.write_retries.fetch_add(1, Ordering::Relaxed);
-                    tokio::task::yield_now().await;
-                }
-                Ok(result) => {
-                    self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(result);
-                }
-                result => return result,
-            }
-        }
-        Err(GraphError::RetryExhausted {
-            operation: "graph transaction",
-            attempts: GRAPH_TXN_MAX_RETRIES,
+        self.transact(&mutation.cell_id, "create_relationship", || {
+            self.create_relationship_txn(&mutation, &metadata_updates, &edge_metadata, fingerprint)
         })
+        .await
     }
 
     async fn create_relationship_txn(
@@ -5258,23 +4004,7 @@ impl GraphShard {
         edge_metadata: &EdgeMetadata,
         fingerprint: u64,
     ) -> Result<RelationshipCreateResult> {
-        let lock = self
-            .acquire_local_write_guard_no_fence(&mutation.cell_id, "create_relationship")
-            .await?;
-        let result = self
-            .create_relationship_txn_locked(mutation, metadata_updates, edge_metadata, fingerprint)
-            .await;
-        finish_local_write(lock, result).await
-    }
-
-    async fn create_relationship_txn_locked(
-        &self,
-        mutation: &EdgeMutation,
-        metadata_updates: &[(VertexId, VertexMetadata)],
-        edge_metadata: &EdgeMetadata,
-        fingerprint: u64,
-    ) -> Result<RelationshipCreateResult> {
-        let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        let txn = self.storage.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, &mutation.cell_id, "create_relationship")
             .instrument(tracing::info_span!("write.fence_validate", hydradb.cell_id = %mutation.cell_id))
             .await?;
@@ -5294,24 +4024,14 @@ impl GraphShard {
         )
         .await?;
         let structural_edge_inserted = existing_edge_epoch.is_none();
-        let epoch = current_epoch.checked_add(1).ok_or_else(|| GraphError::CorruptValue {
-            key: "storage_sequence".to_string(),
-            reason: "epoch overflow during relationship create".to_string(),
-        })?;
+        let epoch = txn.commit_epoch()?;
 
-        let mut relationship_id = next_relationship_id(
-            read_counter_txn(&txn, &keys::last_relationship_id(&mutation.cell_id)).await?,
-            &mutation.cell_id,
-        )?;
-        loop {
-            if read_txn_remote(&txn, &keys::relationship_id(&mutation.cell_id, relationship_id))
-                .await?
-                .is_none()
-            {
-                break;
-            }
-            relationship_id = next_relationship_id(relationship_id, &mutation.cell_id)?;
-        }
+        let [relationship_id] = self
+            .storage
+            .allocate_relationship_ids(&txn, &mutation.cell_id, 1, "CREATE")
+            .await?
+            .try_into()
+            .expect("one id was requested");
 
         let mut changed_metadata = Vec::new();
         // Shared with the updates below, which look up the same names.
@@ -5334,10 +4054,6 @@ impl GraphShard {
                 changed_metadata.push((*vertex_id, existing, next));
             }
         }
-        txn.put(
-            keys::last_relationship_id(&mutation.cell_id).as_bytes(),
-            encode_u64(relationship_id),
-        )?;
         for (vertex_id, previous, next) in &changed_metadata {
             apply_vertex_metadata_update_txn(
                 &txn,
@@ -5369,15 +4085,15 @@ impl GraphShard {
                 &[(mutation.src, mutation.dst, true)],
             )
             .await?;
-            let out_degree_key = keys::degree_out(&mutation.cell_id, &mutation.edge_type, mutation.src);
-            let out_degree = read_counter_txn(&txn, &out_degree_key).await? + 1;
-            let in_degree = if self.writes_reverse_index() {
-                let in_degree_key = keys::degree_in(&mutation.cell_id, &mutation.edge_type, mutation.dst);
-                let in_degree = read_counter_txn(&txn, &in_degree_key).await? + 1;
-                Some((in_degree_key, in_degree))
-            } else {
-                None
-            };
+            add_edge_degrees_txn(
+                &txn,
+                &mutation.cell_id,
+                &mutation.edge_type,
+                mutation.src,
+                mutation.dst,
+                self.writes_reverse_index(),
+                1,
+            )?;
             txn.put(
                 keys::out_edge(&mutation.cell_id, &mutation.edge_type, mutation.src, mutation.dst).as_bytes(),
                 &edge_value,
@@ -5387,10 +4103,6 @@ impl GraphShard {
                     keys::in_edge(&mutation.cell_id, &mutation.edge_type, mutation.dst, mutation.src).as_bytes(),
                     &edge_value,
                 )?;
-            }
-            txn.put(out_degree_key.as_bytes(), encode_u64(out_degree))?;
-            if let Some((in_degree_key, in_degree)) = in_degree {
-                txn.put(in_degree_key.as_bytes(), encode_u64(in_degree))?;
             }
         }
 
@@ -5408,9 +4120,11 @@ impl GraphShard {
             keys::relationship_id(&mutation.cell_id, relationship_id).as_bytes(),
             relationship_key.as_bytes(),
         )?;
-        let relationship_count_key = keys::relationship_count(&mutation.cell_id, &mutation.edge_type, mutation.src, mutation.dst);
-        let relationship_count = read_counter_txn(&txn, &relationship_count_key).await? + 1;
-        txn.put(relationship_count_key.as_bytes(), encode_u64(relationship_count))?;
+        add_counter_txn(
+            &txn,
+            &keys::relationship_count(&mutation.cell_id, &mutation.edge_type, mutation.src, mutation.dst),
+            1,
+        )?;
         put_relationship_property_indexes_txn(&txn, &record)?;
 
         let result = RelationshipCreateResult {
@@ -5462,38 +4176,10 @@ impl GraphShard {
         relationship_id: RelationshipId,
         metadata: EdgeMetadata,
     ) -> Result<bool> {
-        let _permit = self
-            .acquire_graph_write_permit("set_relationship_metadata")
-            .instrument(tracing::info_span!("shard.write_permit", hydradb.cell_id = %cell_id, hydradb.write.operation = "set_relationship_metadata"))
-            .await?;
-        let _writer = self
-            .writer_lane(cell_id)
-            .lock()
-            .instrument(tracing::info_span!("shard.writer_lane", hydradb.cell_id = %cell_id))
-            .await;
-        for attempt in 0..GRAPH_TXN_MAX_RETRIES {
-            match self
-                .set_relationship_metadata_txn(cell_id, edge_type, src, dst, relationship_id, metadata.clone())
-                .instrument(tracing::info_span!("storage.txn"))
-                .await
-            {
-                Err(err) if is_retryable_write_conflict(&err) && attempt + 1 < GRAPH_TXN_MAX_RETRIES => {
-                    self.operation_metrics.write_retries.fetch_add(1, Ordering::Relaxed);
-                    tokio::task::yield_now().await;
-                }
-                Ok(changed) => {
-                    if changed {
-                        self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
-                    }
-                    return Ok(changed);
-                }
-                result => return result,
-            }
-        }
-        Err(GraphError::RetryExhausted {
-            operation: "graph transaction",
-            attempts: GRAPH_TXN_MAX_RETRIES,
+        self.transact(cell_id, "set_relationship_metadata", || {
+            self.set_relationship_metadata_txn(cell_id, edge_type, src, dst, relationship_id, metadata.clone())
         })
+        .await
     }
 
     async fn set_relationship_metadata_txn(
@@ -5505,25 +4191,7 @@ impl GraphShard {
         relationship_id: RelationshipId,
         metadata: EdgeMetadata,
     ) -> Result<bool> {
-        let lock = self
-            .acquire_local_write_guard_no_fence(cell_id, "set_relationship_metadata")
-            .await?;
-        let result = self
-            .set_relationship_metadata_txn_locked(cell_id, edge_type, src, dst, relationship_id, metadata)
-            .await;
-        finish_local_write(lock, result).await
-    }
-
-    async fn set_relationship_metadata_txn_locked(
-        &self,
-        cell_id: &str,
-        edge_type: &str,
-        src: VertexId,
-        dst: VertexId,
-        relationship_id: RelationshipId,
-        metadata: EdgeMetadata,
-    ) -> Result<bool> {
-        let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        let txn = self.storage.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, cell_id, "set_relationship_metadata")
             .instrument(tracing::info_span!("write.fence_validate", hydradb.cell_id = %cell_id))
             .await?;
@@ -5595,52 +4263,17 @@ impl GraphShard {
             )
             .collect::<Vec<_>>();
         self.run_write_pipeline_fencing_noops(async {
-            let _permit = self
-                .acquire_graph_write_permit("set_relationship_metadata_batch")
-                .instrument(tracing::info_span!(
-                    "shard.write_permit",
-                    hydradb.cell_id = %cell_id,
-                    hydradb.write.operation = "set_relationship_metadata_batch"
-                ))
-                .await?;
-            let _writer = self
-                .writer_lane(cell_id)
-                .lock()
-                .instrument(tracing::info_span!("shard.writer_lane", hydradb.cell_id = %cell_id))
-                .await;
-            for attempt in 0..GRAPH_TXN_MAX_RETRIES {
-                let lock = self
-                    .acquire_local_write_guard_no_fence(cell_id, "set_relationship_metadata_batch")
-                    .await?;
-                let result = self
-                    .set_relationship_metadata_batch_txn_locked(cell_id, &updates)
-                    .instrument(tracing::info_span!("storage.txn"))
-                    .await;
-                match finish_local_write(lock, result).await {
-                    Err(err) if is_retryable_write_conflict(&err) && attempt + 1 < GRAPH_TXN_MAX_RETRIES => {
-                        self.operation_metrics.write_retries.fetch_add(1, Ordering::Relaxed);
-                        tokio::task::yield_now().await;
-                    }
-                    Ok(changed) => {
-                        if changed > 0 {
-                            self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
-                        }
-                        return Ok(changed);
-                    }
-                    result => return result,
-                }
-            }
-            Err(GraphError::RetryExhausted {
-                operation: "graph transaction",
-                attempts: GRAPH_TXN_MAX_RETRIES,
+            self.transact(cell_id, "set_relationship_metadata_batch", || {
+                self.set_relationship_metadata_batch_txn(cell_id, &updates)
             })
+            .await
         })
         .await
     }
 
     #[cfg(feature = "opencypher")]
-    async fn set_relationship_metadata_batch_txn_locked(&self, cell_id: &str, updates: &[RelationshipMetadataUpdate]) -> Result<usize> {
-        let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+    async fn set_relationship_metadata_batch_txn(&self, cell_id: &str, updates: &[RelationshipMetadataUpdate]) -> Result<usize> {
+        let txn = self.storage.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, cell_id, "set_relationship_metadata_batch")
             .instrument(tracing::info_span!("write.fence_validate", hydradb.cell_id = %cell_id))
             .await?;
@@ -5739,7 +4372,7 @@ impl GraphShard {
             put_relationship_property_indexes_txn(&txn, record)?;
         }
         if !changed_edges.is_empty() {
-            let epoch = next_epoch_txn(&txn, cell_id).await?;
+            let epoch = txn.commit_epoch()?;
             for (update, previous) in &changed_edges {
                 apply_edge_metadata_update_txn(
                     &txn,
@@ -5771,50 +4404,14 @@ impl GraphShard {
     }
 
     async fn delete_relationship_inline(&self, mutation: EdgeMutation, relationship_id: RelationshipId) -> Result<DeleteResult> {
-        let _permit = self
-            .acquire_graph_write_permit("delete_relationship")
-            .instrument(
-                tracing::info_span!("shard.write_permit", hydradb.cell_id = %mutation.cell_id, hydradb.write.operation = "delete_relationship"),
-            )
-            .await?;
-        let _writer = self
-            .writer_lane(&mutation.cell_id)
-            .lock()
-            .instrument(tracing::info_span!("shard.writer_lane", hydradb.cell_id = %mutation.cell_id))
-            .await;
-        for attempt in 0..GRAPH_TXN_MAX_RETRIES {
-            match self
-                .delete_relationship_txn(&mutation, relationship_id)
-                .instrument(tracing::info_span!("storage.txn"))
-                .await
-            {
-                Err(err) if is_retryable_write_conflict(&err) && attempt + 1 < GRAPH_TXN_MAX_RETRIES => {
-                    self.operation_metrics.write_retries.fetch_add(1, Ordering::Relaxed);
-                    tokio::task::yield_now().await;
-                }
-                Ok(result) => {
-                    self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(result);
-                }
-                result => return result,
-            }
-        }
-        Err(GraphError::RetryExhausted {
-            operation: "graph transaction",
-            attempts: GRAPH_TXN_MAX_RETRIES,
+        self.transact(&mutation.cell_id, "delete_relationship", || {
+            self.delete_relationship_txn(&mutation, relationship_id)
         })
+        .await
     }
 
     async fn delete_relationship_txn(&self, mutation: &EdgeMutation, relationship_id: RelationshipId) -> Result<DeleteResult> {
-        let lock = self
-            .acquire_local_write_guard_no_fence(&mutation.cell_id, "delete_relationship")
-            .await?;
-        let result = self.delete_relationship_txn_locked(mutation, relationship_id).await;
-        finish_local_write(lock, result).await
-    }
-
-    async fn delete_relationship_txn_locked(&self, mutation: &EdgeMutation, relationship_id: RelationshipId) -> Result<DeleteResult> {
-        let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        let txn = self.storage.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, &mutation.cell_id, "delete_relationship")
             .instrument(tracing::info_span!("write.fence_validate", hydradb.cell_id = %mutation.cell_id))
             .await?;
@@ -5845,10 +4442,7 @@ impl GraphShard {
             return Ok(result);
         };
         let record = decode_relationship_record(&key, &value)?;
-        let epoch = current_epoch.checked_add(1).ok_or_else(|| GraphError::CorruptValue {
-            key: "storage_sequence".to_string(),
-            reason: "epoch overflow during relationship delete".to_string(),
-        })?;
+        let epoch = txn.commit_epoch()?;
         let other_live_relationships = live_relationships_for_edge_txn(
             &txn,
             &mutation.cell_id,
@@ -5863,16 +4457,17 @@ impl GraphShard {
         txn.delete(key.as_bytes())?;
         txn.delete(keys::relationship_id(&mutation.cell_id, relationship_id).as_bytes())?;
         let relationship_count_key = keys::relationship_count(&mutation.cell_id, &mutation.edge_type, mutation.src, mutation.dst);
-        let relationship_count = read_counter_txn(&txn, &relationship_count_key).await?.saturating_sub(1);
-        if relationship_count == 0 {
-            txn.delete(relationship_count_key.as_bytes())?;
+        // The pair's last relationship takes its count with it; the structure,
+        // not the counter, says when that is.
+        if other_live_relationships {
+            add_counter_txn(&txn, &relationship_count_key, -1)?;
         } else {
-            txn.put(relationship_count_key.as_bytes(), encode_u64(relationship_count))?;
+            txn.delete(relationship_count_key.as_bytes())?;
         }
         delete_relationship_property_indexes_txn(&txn, &record, &record.metadata)?;
 
         if !other_live_relationships {
-            delete_structural_edge_txn(self.writes_reverse_index(), &self.xlog_floor_ensured, &txn, mutation, epoch).await?;
+            delete_structural_edge_txn(self.writes_reverse_index(), &self.topology_marks, &txn, mutation, epoch).await?;
         }
 
         let result = DeleteResult { epoch, deleted: true };
@@ -5925,6 +4520,25 @@ impl GraphShard {
         if deletions.is_empty() {
             return Ok(RelationshipDeleteBatchResult::default());
         }
+        self.validate_relationship_delete_batch(cell_id, &deletions, &structural_delete_guards)?;
+        self.run_write_pipeline_fencing_noops(self.delete_relationship_mutations_batch_with_guards_inline(
+            cell_id,
+            deletions,
+            structural_delete_guards,
+        ))
+        .await
+    }
+
+    /// Refuse a relationship delete batch over a limit, naming another cell
+    /// or naming a relationship or idempotency key twice. These checks run
+    /// before the write pipeline admits the batch.
+    #[cfg(feature = "opencypher")]
+    fn validate_relationship_delete_batch(
+        &self,
+        cell_id: &str,
+        deletions: &[(EdgeMutation, RelationshipId)],
+        structural_delete_guards: &[EdgeMutation],
+    ) -> Result<()> {
         ensure_limit(
             "delete_relationship_mutations_batch",
             deletions.len() as u64,
@@ -5937,11 +4551,11 @@ impl GraphShard {
             structural_delete_guards.len() as u64,
             self.limits.max_bulk_import_edges as u64,
         )?;
-        validate_edge_mutations_for_cell(cell_id, &structural_delete_guards, "reserve_edge_delete_noops_batch")?;
-        validate_unique_delete_mutation_identities(&structural_delete_guards)?;
+        validate_edge_mutations_for_cell(cell_id, structural_delete_guards, "reserve_edge_delete_noops_batch")?;
+        validate_unique_delete_mutation_identities(structural_delete_guards)?;
         let mut identities = BTreeSet::new();
         let mut idempotency_keys = BTreeSet::new();
-        for (mutation, relationship_id) in &deletions {
+        for (mutation, relationship_id) in deletions {
             if !idempotency_keys.insert(&mutation.idempotency_key) {
                 return Err(GraphError::IdempotencyConflict {
                     operation: "relationship-delete",
@@ -5957,12 +4571,7 @@ impl GraphShard {
                 });
             }
         }
-        self.run_write_pipeline_fencing_noops(self.delete_relationship_mutations_batch_with_guards_inline(
-            cell_id,
-            deletions,
-            structural_delete_guards,
-        ))
-        .await
+        Ok(())
     }
 
     #[cfg(feature = "opencypher")]
@@ -5974,249 +4583,12 @@ impl GraphShard {
     ) -> Result<RelationshipDeleteBatchResult> {
         let mutations = deletions.iter().map(|(mutation, _)| mutation.clone()).collect::<Vec<_>>();
         let span = write_txn_span(cell_id, common_edge_type(&mutations));
-        async {
-            let mut retries = WriteRetryCount::new();
-            // Cancellable, as vertex-delete preparation is: a query that expires
-            // while the warm waits on object storage stops here, before it takes
-            // the permit, instead of holding query capacity until the warm ends.
-            // Any other warm failure is best effort: the guarded reads stay
-            // cold, which is today's behaviour, and real storage errors surface
-            // again from the guarded transaction.
-            match run_cancellable_delete_preparation(self.warm_relationship_delete_reads(
-                cell_id,
-                &deletions,
-                &structural_delete_guards,
-            ))
-            .await
-            {
-                Ok(()) => {}
-                Err(
-                    error @ GraphError::QueryTimeout {
-                        operation: "query_cancelled",
-                        ..
-                    },
-                ) => return Err(error).inspect_err(record_error_class),
-                Err(error) => {
-                    tracing::debug!(%error, "relationship delete warm failed; guarded reads stay cold");
-                }
-            }
-            let _permit = self
-                .acquire_graph_write_permit("delete_relationship_mutations_batch")
-                .instrument(tracing::info_span!("shard.write_permit", hydradb.cell_id = %cell_id, hydradb.write.operation = "delete_relationship_mutations_batch"))
-                .await?;
-            let _writer = self
-                .writer_lane(cell_id)
-                .lock()
-                .instrument(tracing::info_span!("shard.writer_lane", hydradb.cell_id = %cell_id))
-                .await;
-            for attempt in 0..GRAPH_TXN_MAX_RETRIES {
-                match self
-                    .delete_relationship_mutations_batch_txn(cell_id, &deletions, &structural_delete_guards)
-                    .instrument(tracing::info_span!("storage.txn"))
-                    .await
-                {
-                    Err(error)
-                        if is_retryable_write_conflict(&error)
-                            && attempt + 1 < GRAPH_TXN_MAX_RETRIES =>
-                    {
-                        self.operation_metrics
-                            .write_retries
-                            .fetch_add(1, Ordering::Relaxed);
-                        retries.note_retry();
-                        tokio::task::yield_now().await;
-                    }
-                    Ok(result) => {
-                        self.operation_metrics
-                            .write_commits
-                            .fetch_add(1, Ordering::Relaxed);
-                        return Ok(result);
-                    }
-                    result => return result.inspect_err(record_error_class),
-                }
-            }
-            Err(GraphError::RetryExhausted {
-                operation: "graph transaction",
-                attempts: GRAPH_TXN_MAX_RETRIES,
-            })
-            .inspect_err(record_error_class)
-        }
+        // `transact` records a failure's class on this span.
+        self.transact(cell_id, "delete_relationship_mutations_batch", || {
+            self.delete_relationship_mutations_batch_txn(cell_id, &deletions, &structural_delete_guards)
+        })
         .instrument(span)
         .await
-    }
-
-    /// Warm what the guarded relationship delete reads, before the writer
-    /// permit. Production traces put the whole cost of a slow relationship
-    /// delete inside the guard, on reads that went to object storage: a few
-    /// survivor-check prefix scans (`has_surviving_relationship_txn`, which
-    /// scans uncached), and the replay-guard idempotency keys.
-    ///
-    /// Two parts, running concurrently:
-    ///
-    /// - point keys: the fence markers, the replay-guard and relationship-delete
-    ///   idempotency keys, each relationship record, and for every edge the
-    ///   relationship counter plus what a structural delete reads (direct edge,
-    ///   edge metadata, degree counters, xlog low-water). The structural keys
-    ///   are over-approximated to every edge, since which edges lose their last
-    ///   relationship is only known under the guard.
-    /// - one survivor-check prefix per edge, read no further than the guarded
-    ///   check can: the relationships being deleted, then one more.
-    ///
-    /// Bounded two ways. A batch of more than `RELATIONSHIP_DELETE_WARM_MAX_ROWS`
-    /// deletions is skipped before any key is built, and replay guards beyond
-    /// one budget's worth are never turned into keys, so preparation work is
-    /// bounded as well as reads. Within that, `RELATIONSHIP_DELETE_WARM_MAX_READS` is split
-    /// between the parts rather than raced for (`split_relationship_delete_warm_budget`):
-    /// the survivor scans are the measured cost, and a shared allowance let a
-    /// point-heavy batch spend it before a single scan ran.
-    ///
-    /// Same contract as the other warms: values are discarded, and the guarded
-    /// transaction reads every key again at its own snapshot, so writes made
-    /// after the warm are still seen. Only immutable SST blocks are admitted,
-    /// so a cached block cannot go stale. Every read is charged before it is
-    /// made; a part that exhausts its share stops warming and the guarded
-    /// transaction reads the rest cold, as it always has.
-    #[cfg(feature = "opencypher")]
-    async fn warm_relationship_delete_reads(
-        &self,
-        cell_id: &str,
-        deletions: &[(EdgeMutation, RelationshipId)],
-        structural_delete_guards: &[EdgeMutation],
-    ) -> Result<()> {
-        if !self.storage.has_block_cache() {
-            return Ok(());
-        }
-        let span = tracing::info_span!(
-            "write.reldelete_warm",
-            hydradb.reldelete.relationships = deletions.len() as u64,
-            hydradb.warm.budget = RELATIONSHIP_DELETE_WARM_MAX_READS as u64,
-            hydradb.warm.skipped = tracing::field::Empty,
-            hydradb.warm.point_keys = tracing::field::Empty,
-            hydradb.warm.prefixes = tracing::field::Empty,
-            hydradb.warm.point_reads = tracing::field::Empty,
-            hydradb.warm.prefix_reads = tracing::field::Empty,
-            hydradb.warm.reads = tracing::field::Empty,
-            hydradb.warm.truncated = tracing::field::Empty,
-        );
-        let skipped = deletions.len() > RELATIONSHIP_DELETE_WARM_MAX_ROWS;
-        span.record("hydradb.warm.skipped", skipped);
-        if skipped {
-            return Ok(());
-        }
-        let snapshot = self.snapshot(cell_id).instrument(span.clone()).await?;
-        let storage = &snapshot.storage_snapshot;
-        let read_options = ReadOptions::default();
-        let scan_options = ScanOptions::default().with_cache_blocks(true);
-
-        let write_reverse_index = self.writes_reverse_index();
-        let mut point_keys = BTreeSet::from([keys::cell_drop_marker(cell_id), keys::cell_drop_pending_marker(cell_id)]);
-        // More guard keys than one budget could never all be read.
-        point_keys.extend(
-            structural_delete_guards
-                .iter()
-                .take(RELATIONSHIP_DELETE_WARM_MAX_READS)
-                .map(|guard| keys::idempotency(cell_id, "delete", &guard.idempotency_key)),
-        );
-        let mut deleting_by_edge = BTreeMap::<(&str, VertexId, VertexId), BTreeSet<RelationshipId>>::new();
-        for (mutation, relationship_id) in deletions {
-            point_keys.insert(keys::idempotency(cell_id, "relationship-delete", &mutation.idempotency_key));
-            point_keys.insert(keys::relationship(
-                cell_id,
-                &mutation.edge_type,
-                mutation.src,
-                mutation.dst,
-                *relationship_id,
-            ));
-            deleting_by_edge
-                .entry((mutation.edge_type.as_str(), mutation.src, mutation.dst))
-                .or_default()
-                .insert(*relationship_id);
-        }
-        for (edge_type, src, dst) in deleting_by_edge.keys() {
-            point_keys.extend([
-                keys::relationship_count(cell_id, edge_type, *src, *dst),
-                keys::out_edge(cell_id, edge_type, *src, *dst),
-                keys::edge_metadata(cell_id, edge_type, *src, *dst),
-                keys::degree_out(cell_id, edge_type, *src),
-                keys::xlog_low_water(cell_id, edge_type),
-            ]);
-            if write_reverse_index {
-                point_keys.insert(keys::degree_in(cell_id, edge_type, *dst));
-            }
-        }
-        span.record("hydradb.warm.point_keys", point_keys.len() as u64);
-        span.record("hydradb.warm.prefixes", deleting_by_edge.len() as u64);
-        // A prefix costs its seek plus at most `deleting + 1` records.
-        let prefix_need = deleting_by_edge
-            .values()
-            .fold(0_usize, |need, deleting| need.saturating_add(deleting.len().saturating_add(2)));
-        let (point_share, prefix_share) = split_relationship_delete_warm_budget(point_keys.len(), prefix_need);
-        let point_budget = WarmBudget::new(point_share);
-        let prefix_budget = WarmBudget::new(prefix_share);
-
-        let warm_points = stream::iter(point_keys)
-            .map(|key| {
-                let (read_options, budget) = (&read_options, &point_budget);
-                async move {
-                    tokio::task::consume_budget().await;
-                    if !budget.charge() {
-                        return Ok::<_, GraphError>(());
-                    }
-                    storage.get_with_options(key.as_bytes(), read_options).await?;
-                    Ok::<_, GraphError>(())
-                }
-                .boxed()
-            })
-            .buffer_unordered(RELATIONSHIP_IMPORT_READ_CONCURRENCY)
-            .boxed()
-            .try_for_each(|()| async { Ok(()) });
-        let warm_prefixes = stream::iter(&deleting_by_edge)
-            .map(|((edge_type, src, dst), deleting)| {
-                let (scan_options, budget) = (&scan_options, &prefix_budget);
-                async move {
-                    tokio::task::consume_budget().await;
-                    // The seek is a read too: an empty prefix can still cost an
-                    // object-store request.
-                    if !budget.charge() {
-                        return Ok::<_, GraphError>(());
-                    }
-                    let prefix = keys::relationship_edge_prefix(cell_id, edge_type, *src, *dst);
-                    let mut iter = storage.scan_prefix_with_options(prefix.as_bytes(), .., scan_options).await?;
-                    // Read exactly what the guarded check reads: records up to
-                    // and including the first one it is not deleting. Each
-                    // deleted id appears once, so that is at most every deleted
-                    // record and one more. A record that fails to decode stops
-                    // the warm too; the guarded check is where it gets reported.
-                    loop {
-                        if !budget.charge() {
-                            break;
-                        }
-                        let Some(kv) = iter.next().await? else {
-                            break;
-                        };
-                        let key = String::from_utf8_lossy(&kv.key);
-                        match decode_relationship_record(&key, &kv.value) {
-                            Ok(record) if deleting.contains(&record.relationship_id) => {}
-                            _ => break,
-                        }
-                    }
-                    Ok::<_, GraphError>(())
-                }
-                .boxed()
-            })
-            .buffer_unordered(RELATIONSHIP_DELETE_SURVIVOR_CONCURRENCY)
-            .boxed()
-            .try_for_each(|()| async { Ok(()) });
-
-        let warmed = async { tokio::try_join!(warm_points, warm_prefixes) }
-            .instrument(span.clone())
-            .await;
-        // The budget is reported however the warm ended: a failure that stopped
-        // it early still spent what it spent.
-        span.record("hydradb.warm.point_reads", point_budget.reads());
-        span.record("hydradb.warm.prefix_reads", prefix_budget.reads());
-        span.record("hydradb.warm.reads", point_budget.reads() + prefix_budget.reads());
-        span.record("hydradb.warm.truncated", point_budget.spent() || prefix_budget.spent());
-        warmed.map(|_| ())
     }
 
     #[cfg(feature = "opencypher")]
@@ -6226,39 +4598,48 @@ impl GraphShard {
         deletions: &[(EdgeMutation, RelationshipId)],
         structural_delete_guards: &[EdgeMutation],
     ) -> Result<RelationshipDeleteBatchResult> {
-        let lock = self
-            .acquire_local_write_guard_no_fence(cell_id, "delete_relationship_mutations_batch")
-            .await?;
-        let result = self
-            .delete_relationship_mutations_batch_txn_locked(cell_id, deletions, structural_delete_guards)
-            .await;
-        finish_local_write(lock, result).await
-    }
-
-    #[cfg(feature = "opencypher")]
-    async fn delete_relationship_mutations_batch_txn_locked(
-        &self,
-        cell_id: &str,
-        deletions: &[(EdgeMutation, RelationshipId)],
-        structural_delete_guards: &[EdgeMutation],
-    ) -> Result<RelationshipDeleteBatchResult> {
-        let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        let txn = self.storage.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, cell_id, "delete_relationship_mutations_batch")
             .instrument(tracing::info_span!("write.fence_validate", hydradb.cell_id = %cell_id))
             .await?;
+        let (result, _) = self
+            .stage_relationship_deletes_txn(&txn, cell_id, deletions, structural_delete_guards)
+            .await?;
+        let recorded_epoch = if result.deleted > 0 {
+            txn.commit_epoch()?
+        } else {
+            txn.read_epoch()
+        };
+        let edge_type = deletions
+            .first()
+            .map(|(mutation, _)| mutation.edge_type.as_str())
+            .filter(|first| deletions.iter().all(|(mutation, _)| mutation.edge_type == *first))
+            .unwrap_or("");
+        commit_txn_traced(txn, self.await_durable_writes, cell_id, edge_type, recorded_epoch).await?;
+        Ok(result)
+    }
+
+    /// Write a relationship delete batch into `txn` without committing it, so
+    /// a caller can commit it together with other writes. Returns the batch
+    /// result and every structural edge it removed because no relationship
+    /// on it survives.
+    #[cfg(feature = "opencypher")]
+    pub(crate) async fn stage_relationship_deletes_txn(
+        &self,
+        txn: &ScopeTxn,
+        cell_id: &str,
+        deletions: &[(EdgeMutation, RelationshipId)],
+        structural_delete_guards: &[EdgeMutation],
+    ) -> Result<(RelationshipDeleteBatchResult, Vec<(String, VertexId, VertexId)>)> {
         let current_epoch = txn.seqnum();
         // The structural replay guards must become durable with the identified
         // deletions, without a separate commit or a second turn in the write queue.
-        reserve_edge_delete_noops_txn(&txn, cell_id, structural_delete_guards)
+        reserve_edge_delete_noops_txn(txn, cell_id, structural_delete_guards)
             .instrument(tracing::info_span!(
                 "write.delete_replay_guards",
                 items = structural_delete_guards.len()
             ))
             .await?;
-        let commit_epoch = current_epoch.checked_add(1).ok_or_else(|| GraphError::CorruptValue {
-            key: "storage_sequence".to_string(),
-            reason: "epoch overflow during relationship delete batch".to_string(),
-        })?;
         let mut deleted = 0_u64;
         let mut already_deleted = 0_u64;
         let mut pending = Vec::new();
@@ -6269,7 +4650,7 @@ impl GraphShard {
                 keys::relationship(cell_id, &mutation.edge_type, mutation.src, mutation.dst, *relationship_id),
             ]
         });
-        let existing = read_txn_remote_many(&txn, read_keys)
+        let existing = read_txn_remote_many(txn, read_keys)
             .instrument(tracing::info_span!("write.delete_canonical_read", items = deletions.len()))
             .await?;
         for (mutation, relationship_id) in deletions {
@@ -6310,18 +4691,19 @@ impl GraphShard {
         }
 
         // Every read the batch needs before it writes: whether each edge keeps a
-        // relationship, and each edge's relationship counter. These ran one
+        // relationship. These ran one
         // edge at a time, and a few cold survivor scans in a batch held the
         // writer guard for seconds. They are read-only and nothing is written
         // until all of them return, so they run concurrently against the one
         // transaction, as `read_txn_remote_many` already does; each still
         // records its read for conflict detection. `buffered` keeps the
         // structural deletes in edge order.
+        let survivor_scan = relationship_scan_options(deleting_by_edge.len());
         let survivor_checks = stream::iter(&deleting_by_edge)
             .map(|((edge_type, src, dst), deleting)| {
-                let txn = &txn;
+                let survivor_scan = &survivor_scan;
                 async move {
-                    let has_survivor = has_surviving_relationship_txn(txn, cell_id, edge_type, *src, *dst, deleting)
+                    let has_survivor = has_surviving_relationship_txn(txn, survivor_scan, cell_id, edge_type, *src, *dst, deleting)
                         .instrument(tracing::info_span!("write.delete_survivor_check", items = deleting.len()))
                         .await?;
                     Ok::<_, GraphError>((!has_survivor).then(|| (edge_type.clone(), *src, *dst)))
@@ -6331,17 +4713,16 @@ impl GraphShard {
             .buffered(RELATIONSHIP_DELETE_SURVIVOR_CONCURRENCY)
             .boxed()
             .try_collect::<Vec<_>>();
-        let count_keys = deleting_by_edge
-            .keys()
-            .map(|(edge_type, src, dst)| keys::relationship_count(cell_id, edge_type, *src, *dst));
-        let count_reads = read_txn_remote_many(&txn, count_keys);
-        let (survivors, counts) = tokio::try_join!(survivor_checks, count_reads)?;
-        let structural_deletes = survivors.into_iter().flatten().collect::<Vec<_>>();
+        let structural_deletes = survivor_checks.await?.into_iter().flatten().collect::<Vec<_>>();
+
+        // Every read is done: the ticket is taken at the first write, and a
+        // batch with nothing left to delete takes none.
+        let commit_epoch = if pending.is_empty() { current_epoch } else { txn.commit_epoch()? };
 
         for (mutation, relationship_id, relationship_key, idem_key, record) in pending {
             txn.delete(relationship_key.as_bytes())?;
             txn.delete(keys::relationship_id(cell_id, relationship_id).as_bytes())?;
-            delete_relationship_property_indexes_txn(&txn, &record, &record.metadata)?;
+            delete_relationship_property_indexes_txn(txn, &record, &record.metadata)?;
             let result = DeleteResult {
                 epoch: commit_epoch,
                 deleted: true,
@@ -6353,41 +4734,35 @@ impl GraphShard {
             deleted = deleted.saturating_add(1);
         }
 
-        for ((edge_type, src, dst), deleting) in &deleting_by_edge {
+        // An edge losing its last relationships loses its count with them; the
+        // survivor checks, not the counter, say which edges those are.
+        let losing_every_relationship: BTreeSet<_> = structural_deletes.iter().collect();
+        for (edge @ (edge_type, src, dst), deleting) in &deleting_by_edge {
             let count_key = keys::relationship_count(cell_id, edge_type, *src, *dst);
-            let count = match counts.get(&count_key).and_then(Option::as_ref) {
-                Some(value) => decode_u64(&count_key, value)?,
-                None => 0,
-            }
-            .saturating_sub(deleting.len() as u64);
-            if count == 0 {
+            if losing_every_relationship.contains(edge) {
                 txn.delete(count_key.as_bytes())?;
             } else {
-                txn.put(count_key.as_bytes(), encode_u64(count))?;
+                decrement_counter_txn(txn, &count_key, deleting.len() as u64)?;
             }
         }
         let mut topology_changed = false;
-        for edge in structural_deletes {
+        for edge in &structural_deletes {
             let mutation = mutation_by_edge
-                .get(&edge)
+                .get(edge)
                 .expect("structural delete came from a pending relationship");
             topology_changed |=
-                delete_structural_edge_txn(self.writes_reverse_index(), &self.xlog_floor_ensured, &txn, mutation, commit_epoch).await?;
+                delete_structural_edge_txn(self.writes_reverse_index(), &self.topology_marks, txn, mutation, commit_epoch).await?;
         }
         let topology_sequence = topology_changed.then_some(commit_epoch);
 
-        let recorded_epoch = if deleted > 0 { commit_epoch } else { current_epoch };
-        let edge_type = deletions
-            .first()
-            .map(|(mutation, _)| mutation.edge_type.as_str())
-            .filter(|first| deletions.iter().all(|(mutation, _)| mutation.edge_type == *first))
-            .unwrap_or("");
-        commit_txn_traced(txn, self.await_durable_writes, cell_id, edge_type, recorded_epoch).await?;
-        Ok(RelationshipDeleteBatchResult {
-            deleted,
-            already_deleted,
-            topology_sequence,
-        })
+        Ok((
+            RelationshipDeleteBatchResult {
+                deleted,
+                already_deleted,
+                topology_sequence,
+            },
+            structural_deletes,
+        ))
     }
 
     pub async fn write_edge(&self, mutation: EdgeMutation) -> Result<CommitResult> {
@@ -6404,51 +4779,16 @@ impl GraphShard {
     pub(crate) async fn write_edge_inline(&self, mutation: EdgeMutation) -> Result<CommitResult> {
         let span = write_txn_span(&mutation.cell_id, Some(&mutation.edge_type));
         async {
-            let mut retries = WriteRetryCount::new();
-            let _permit = self
-                .acquire_graph_write_permit("write_edge")
-                .instrument(
-                    tracing::info_span!("shard.write_permit", hydradb.cell_id = %mutation.cell_id, hydradb.write.operation = "write_edge"),
-                )
-                .await?;
-            let _writer = self
-                .writer_lane(&mutation.cell_id)
-                .lock()
-                .instrument(tracing::info_span!("shard.writer_lane", hydradb.cell_id = %mutation.cell_id))
-                .await;
-            for attempt in 0..GRAPH_TXN_MAX_RETRIES {
-                match self.write_edge_txn(&mutation).instrument(tracing::info_span!("storage.txn")).await {
-                    Err(err) if is_retryable_write_conflict(&err) && attempt + 1 < GRAPH_TXN_MAX_RETRIES => {
-                        self.operation_metrics.write_retries.fetch_add(1, Ordering::Relaxed);
-                        retries.note_retry();
-                        tokio::task::yield_now().await;
-                    }
-                    Ok(result) => {
-                        self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
-                        tracing::Span::current().record("hydradb.commit_epoch", result.epoch);
-                        return Ok(result);
-                    }
-                    result => return result.inspect_err(record_error_class),
-                }
-            }
-            Err(GraphError::RetryExhausted {
-                operation: "graph transaction",
-                attempts: GRAPH_TXN_MAX_RETRIES,
-            })
-            .inspect_err(record_error_class)
+            self.transact(&mutation.cell_id, "write_edge", || self.write_edge_txn(&mutation))
+                .await
+                .inspect_err(record_error_class)
         }
         .instrument(span)
         .await
     }
 
     pub(crate) async fn write_edge_txn(&self, mutation: &EdgeMutation) -> Result<CommitResult> {
-        let lock = self.acquire_local_write_guard_no_fence(&mutation.cell_id, "write_edge").await?;
-        let result = self.write_edge_txn_locked(mutation).await;
-        finish_local_write(lock, result).await
-    }
-
-    async fn write_edge_txn_locked(&self, mutation: &EdgeMutation) -> Result<CommitResult> {
-        self.write_edge_txn_locked_with_metadata(mutation, &[], &EdgeMetadata::default(), "write_edge")
+        self.write_edge_txn_with_metadata(mutation, &[], &EdgeMetadata::default(), "write_edge")
             .await
     }
 
@@ -6477,38 +4817,10 @@ impl GraphShard {
         mutation: EdgeMutation,
         metadata_updates: Vec<(VertexId, VertexMetadata)>,
     ) -> Result<CommitResult> {
-        let _permit = self
-            .acquire_graph_write_permit("write_edge_with_vertex_metadata")
-            .instrument(
-                tracing::info_span!("shard.write_permit", hydradb.cell_id = %mutation.cell_id, hydradb.write.operation = "write_edge_with_vertex_metadata"),
-            )
-            .await?;
-        let _writer = self
-            .writer_lane(&mutation.cell_id)
-            .lock()
-            .instrument(tracing::info_span!("shard.writer_lane", hydradb.cell_id = %mutation.cell_id))
-            .await;
-        for attempt in 0..GRAPH_TXN_MAX_RETRIES {
-            match self
-                .write_edge_with_vertex_metadata_txn(&mutation, &metadata_updates)
-                .instrument(tracing::info_span!("storage.txn"))
-                .await
-            {
-                Err(err) if is_retryable_write_conflict(&err) && attempt + 1 < GRAPH_TXN_MAX_RETRIES => {
-                    self.operation_metrics.write_retries.fetch_add(1, Ordering::Relaxed);
-                    tokio::task::yield_now().await;
-                }
-                Ok(result) => {
-                    self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(result);
-                }
-                result => return result,
-            }
-        }
-        Err(GraphError::RetryExhausted {
-            operation: "graph transaction",
-            attempts: GRAPH_TXN_MAX_RETRIES,
+        self.transact(&mutation.cell_id, "write_edge_with_vertex_metadata", || {
+            self.write_edge_with_vertex_metadata_txn(&mutation, &metadata_updates)
         })
+        .await
     }
 
     async fn write_edge_with_vertex_metadata_txn(
@@ -6516,18 +4828,15 @@ impl GraphShard {
         mutation: &EdgeMutation,
         metadata_updates: &[(VertexId, VertexMetadata)],
     ) -> Result<CommitResult> {
-        let lock = self
-            .acquire_local_write_guard_no_fence(&mutation.cell_id, "write_edge_with_vertex_metadata")
-            .await?;
         let result = self
-            .write_edge_txn_locked_with_metadata(
+            .write_edge_txn_with_metadata(
                 mutation,
                 metadata_updates,
                 &EdgeMetadata::default(),
                 "write_edge_with_vertex_metadata",
             )
             .await;
-        finish_local_write(lock, result).await
+        result
     }
 
     pub async fn write_edge_with_full_metadata(
@@ -6558,38 +4867,10 @@ impl GraphShard {
         metadata_updates: Vec<(VertexId, VertexMetadata)>,
         edge_metadata: EdgeMetadata,
     ) -> Result<CommitResult> {
-        let _permit = self
-            .acquire_graph_write_permit("write_edge_with_full_metadata")
-            .instrument(
-                tracing::info_span!("shard.write_permit", hydradb.cell_id = %mutation.cell_id, hydradb.write.operation = "write_edge_with_full_metadata"),
-            )
-            .await?;
-        let _writer = self
-            .writer_lane(&mutation.cell_id)
-            .lock()
-            .instrument(tracing::info_span!("shard.writer_lane", hydradb.cell_id = %mutation.cell_id))
-            .await;
-        for attempt in 0..GRAPH_TXN_MAX_RETRIES {
-            match self
-                .write_edge_with_full_metadata_txn(&mutation, &metadata_updates, &edge_metadata)
-                .instrument(tracing::info_span!("storage.txn"))
-                .await
-            {
-                Err(err) if is_retryable_write_conflict(&err) && attempt + 1 < GRAPH_TXN_MAX_RETRIES => {
-                    self.operation_metrics.write_retries.fetch_add(1, Ordering::Relaxed);
-                    tokio::task::yield_now().await;
-                }
-                Ok(result) => {
-                    self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(result);
-                }
-                result => return result,
-            }
-        }
-        Err(GraphError::RetryExhausted {
-            operation: "graph transaction",
-            attempts: GRAPH_TXN_MAX_RETRIES,
+        self.transact(&mutation.cell_id, "write_edge_with_full_metadata", || {
+            self.write_edge_with_full_metadata_txn(&mutation, &metadata_updates, &edge_metadata)
         })
+        .await
     }
 
     async fn write_edge_with_full_metadata_txn(
@@ -6598,23 +4879,20 @@ impl GraphShard {
         metadata_updates: &[(VertexId, VertexMetadata)],
         edge_metadata: &EdgeMetadata,
     ) -> Result<CommitResult> {
-        let lock = self
-            .acquire_local_write_guard_no_fence(&mutation.cell_id, "write_edge_with_full_metadata")
-            .await?;
         let result = self
-            .write_edge_txn_locked_with_metadata(mutation, metadata_updates, edge_metadata, "write_edge_with_full_metadata")
+            .write_edge_txn_with_metadata(mutation, metadata_updates, edge_metadata, "write_edge_with_full_metadata")
             .await;
-        finish_local_write(lock, result).await
+        result
     }
 
-    async fn write_edge_txn_locked_with_metadata(
+    async fn write_edge_txn_with_metadata(
         &self,
         mutation: &EdgeMutation,
         metadata_updates: &[(VertexId, VertexMetadata)],
         edge_metadata: &EdgeMetadata,
         operation: &'static str,
     ) -> Result<CommitResult> {
-        let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        let txn = self.storage.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, &mutation.cell_id, operation)
             .instrument(tracing::info_span!("write.fence_validate", hydradb.cell_id = %mutation.cell_id))
             .await?;
@@ -6676,10 +4954,7 @@ impl GraphShard {
             }
         }
 
-        let epoch = current_epoch.checked_add(1).ok_or_else(|| GraphError::CorruptValue {
-            key: "storage_sequence".to_string(),
-            reason: "epoch overflow".to_string(),
-        })?;
+        let epoch = txn.commit_epoch()?;
         let result = CommitResult {
             epoch,
             already_existed: existing_edge_epoch.is_some(),
@@ -6733,15 +5008,15 @@ impl GraphShard {
             &[(mutation.src, mutation.dst, true)],
         )
         .await?;
-        let out_degree_key = keys::degree_out(&mutation.cell_id, &mutation.edge_type, mutation.src);
-        let out_degree = read_counter_txn(&txn, &out_degree_key).await? + 1;
-        let in_degree = if self.writes_reverse_index() {
-            let in_degree_key = keys::degree_in(&mutation.cell_id, &mutation.edge_type, mutation.dst);
-            let in_degree = read_counter_txn(&txn, &in_degree_key).await? + 1;
-            Some((in_degree_key, in_degree))
-        } else {
-            None
-        };
+        add_edge_degrees_txn(
+            &txn,
+            &mutation.cell_id,
+            &mutation.edge_type,
+            mutation.src,
+            mutation.dst,
+            self.writes_reverse_index(),
+            1,
+        )?;
 
         txn.put(
             keys::out_edge(&mutation.cell_id, &mutation.edge_type, mutation.src, mutation.dst).as_bytes(),
@@ -6752,10 +5027,6 @@ impl GraphShard {
                 keys::in_edge(&mutation.cell_id, &mutation.edge_type, mutation.dst, mutation.src).as_bytes(),
                 &edge_value,
             )?;
-        }
-        txn.put(out_degree_key.as_bytes(), encode_u64(out_degree))?;
-        if let Some((in_degree_key, in_degree)) = in_degree {
-            txn.put(in_degree_key.as_bytes(), encode_u64(in_degree))?;
         }
         txn.put(idem_key.as_bytes(), encode_commit_idempotency(mutation, &result))?;
 
@@ -6887,60 +5158,31 @@ impl GraphShard {
                 results: Vec::new(),
             });
         }
+        self.validate_edge_delete_batch(cell_id, &mutations)?;
+        self.run_write_pipeline_fencing_noops(self.delete_edge_mutations_batch_inline(cell_id, mutations))
+            .await
+    }
+
+    /// Refuse a structural edge delete batch over a limit, naming another
+    /// cell or naming an edge twice. These checks run before the write
+    /// pipeline admits the batch.
+    fn validate_edge_delete_batch(&self, cell_id: &str, mutations: &[EdgeMutation]) -> Result<()> {
         ensure_limit(
             "delete_edge_mutations_batch",
             mutations.len() as u64,
             self.limits.max_bulk_import_edges as u64,
         )?;
-        validate_edge_mutations_for_cell(cell_id, &mutations, "delete_edge_mutations_batch")?;
-        validate_unique_delete_mutation_identities(&mutations)?;
-        self.run_write_pipeline_fencing_noops(self.delete_edge_mutations_batch_inline(cell_id, mutations))
-            .await
+        validate_edge_mutations_for_cell(cell_id, mutations, "delete_edge_mutations_batch")?;
+        validate_unique_delete_mutation_identities(mutations)
     }
 
     async fn delete_edge_mutations_batch_inline(&self, cell_id: &str, mutations: Vec<EdgeMutation>) -> Result<EdgeDeleteBatchResult> {
         let span = write_txn_span(cell_id, common_edge_type(&mutations));
         async {
-            let mut retries = WriteRetryCount::new();
-            let _permit = self
-                .acquire_graph_write_permit("delete_edge_mutations_batch")
-                .instrument(tracing::info_span!("shard.write_permit", hydradb.cell_id = %cell_id, hydradb.write.operation = "delete_edge_mutations_batch"))
-                .await?;
-            let _writer = self
-                .writer_lane(cell_id)
-                .lock()
-                .instrument(tracing::info_span!("shard.writer_lane", hydradb.cell_id = %cell_id))
-                .await;
-            for attempt in 0..GRAPH_TXN_MAX_RETRIES {
-                match self
-                    .delete_edge_mutations_batch_txn(cell_id, &mutations)
-                    .instrument(tracing::info_span!("storage.txn"))
-                    .await
-                {
-                    Err(err)
-                        if is_retryable_write_conflict(&err)
-                            && attempt + 1 < GRAPH_TXN_MAX_RETRIES =>
-                    {
-                        self.operation_metrics
-                            .write_retries
-                            .fetch_add(1, Ordering::Relaxed);
-                        retries.note_retry();
-                        tokio::task::yield_now().await;
-                    }
-                    Ok(result) => {
-                        self.operation_metrics
-                            .write_commits
-                            .fetch_add(1, Ordering::Relaxed);
-                        tracing::Span::current().record("hydradb.commit_epoch", result.end_epoch);
-                        return Ok(result);
-                    }
-                    result => return result.inspect_err(record_error_class),
-                }
-            }
-            Err(GraphError::RetryExhausted {
-                operation: "graph transaction",
-                attempts: GRAPH_TXN_MAX_RETRIES,
+            self.transact(cell_id, "delete_edge_mutations_batch", || {
+                self.delete_edge_mutations_batch_txn(cell_id, &mutations)
             })
+            .await
             .inspect_err(record_error_class)
         }
         .instrument(span)
@@ -6948,24 +5190,25 @@ impl GraphShard {
     }
 
     async fn delete_edge_mutations_batch_txn(&self, cell_id: &str, mutations: &[EdgeMutation]) -> Result<EdgeDeleteBatchResult> {
-        let lock = self
-            .acquire_local_write_guard_no_fence(cell_id, "delete_edge_mutations_batch")
-            .await?;
-        let result = self.delete_edge_mutations_batch_txn_locked(cell_id, mutations).await;
-        finish_local_write(lock, result).await
-    }
-
-    async fn delete_edge_mutations_batch_txn_locked(&self, cell_id: &str, mutations: &[EdgeMutation]) -> Result<EdgeDeleteBatchResult> {
-        let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        let txn = self.storage.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, cell_id, "delete_edge_mutations_batch")
             .instrument(tracing::info_span!("write.fence_validate", hydradb.cell_id = %cell_id))
             .await?;
+        let result = self.stage_edge_deletes_txn(&txn, cell_id, mutations).await?;
+        let commit_epoch = txn.commit_epoch()?;
+        commit_txn_traced(txn, self.await_durable_writes, cell_id, "", commit_epoch).await?;
+        Ok(result)
+    }
 
+    /// Write a structural edge delete batch into `txn` without committing
+    /// it, so a caller can commit it together with other writes.
+    pub(crate) async fn stage_edge_deletes_txn(
+        &self,
+        txn: &ScopeTxn,
+        cell_id: &str,
+        mutations: &[EdgeMutation],
+    ) -> Result<EdgeDeleteBatchResult> {
         let current_epoch = txn.seqnum();
-        let commit_epoch = current_epoch.checked_add(1).ok_or_else(|| GraphError::CorruptValue {
-            key: "storage_sequence".to_string(),
-            reason: "SlateDB storage sequence overflow during edge delete batch".to_string(),
-        })?;
         let mut next_epoch = current_epoch;
         let mut results = Vec::with_capacity(mutations.len());
         let mut deleted = 0_u64;
@@ -6975,91 +5218,169 @@ impl GraphShard {
         let mut segment_edges_by_type_src = BTreeMap::<(String, VertexId), BTreeMap<VertexId, StorageSequence>>::new();
         let write_reverse_index = self.writes_reverse_index();
 
-        for mutation in mutations {
+        // Read phase: every read of the batch runs before its first write, so
+        // the commit ticket is not held while the batch reads. Nothing is
+        // written here, so the plan tracks what earlier mutations of the same
+        // batch will have written.
+        enum Planned {
+            Replay(DeleteResult),
+            SameKeyAs(usize),
+            Absent,
+            Delete {
+                canonical: bool,
+                metadata: EdgeMetadata,
+                relationships: Vec<RelationshipRecord>,
+            },
+        }
+        let mut plans = Vec::<Planned>::with_capacity(mutations.len());
+        let mut planned_keys = BTreeMap::<&str, usize>::new();
+        let mut canonical_deleted = BTreeSet::<(&str, VertexId, VertexId)>::new();
+        let mut edge_cleared = BTreeSet::<(&str, VertexId, VertexId)>::new();
+        for (index, mutation) in mutations.iter().enumerate() {
+            if let Some(first) = planned_keys.get(mutation.idempotency_key.as_str()).copied() {
+                plans.push(Planned::SameKeyAs(first));
+                continue;
+            }
+            planned_keys.insert(mutation.idempotency_key.as_str(), index);
             let idem_key = keys::idempotency(cell_id, "delete", &mutation.idempotency_key);
-            if let Some(value) = read_txn_remote(&txn, &idem_key).await? {
-                let result = decode_delete_idempotency(&idem_key, mutation, &value)?;
-                if result.deleted {
-                    deleted = deleted.saturating_add(1);
-                } else {
-                    already_deleted = already_deleted.saturating_add(1);
-                }
-                results.push(result);
+            if let Some(value) = read_txn_remote(txn, &idem_key).await? {
+                plans.push(Planned::Replay(decode_delete_idempotency(&idem_key, mutation, &value)?));
                 continue;
             }
 
+            let identity = (mutation.edge_type.as_str(), mutation.src, mutation.dst);
             let edge_key = keys::out_edge(cell_id, &mutation.edge_type, mutation.src, mutation.dst);
-            let canonical = match read_txn_remote(&txn, &edge_key).await? {
-                Some(value) => Some(decode_edge_record(&edge_key, &value)?),
-                None => None,
-            };
-            let segment_epoch = if canonical.is_none() && !write_reverse_index {
-                let cache_key = (mutation.edge_type.clone(), mutation.src);
-                match segment_edges_by_type_src.get(&cache_key) {
-                    Some(edges) => edges.get(&mutation.dst).copied(),
-                    None => {
-                        let edges = out_segment_edges_for_src_txn(&txn, cell_id, &mutation.edge_type, mutation.src, current_epoch).await?;
-                        let epoch = edges.get(&mutation.dst).copied();
-                        segment_edges_by_type_src.insert(cache_key, edges);
-                        epoch
-                    }
-                }
+            let canonical = if canonical_deleted.contains(&identity) {
+                false
             } else {
-                None
+                match read_txn_remote(txn, &edge_key).await? {
+                    Some(value) => {
+                        decode_edge_record(&edge_key, &value)?;
+                        true
+                    }
+                    None => false,
+                }
             };
-
-            if canonical.is_none() && segment_epoch.is_none() {
-                let result = DeleteResult {
-                    epoch: current_epoch,
-                    deleted: false,
-                };
-                txn.put(idem_key.as_bytes(), encode_delete_idempotency(mutation, &result))?;
-                already_deleted = already_deleted.saturating_add(1);
-                results.push(result);
+            let in_segment = if !canonical && !write_reverse_index {
+                let cache_key = (mutation.edge_type.clone(), mutation.src);
+                if !segment_edges_by_type_src.contains_key(&cache_key) {
+                    let edges = out_segment_edges_for_src_txn(txn, cell_id, &mutation.edge_type, mutation.src, current_epoch).await?;
+                    segment_edges_by_type_src.insert(cache_key.clone(), edges);
+                }
+                // Removed, so a second delete of the edge in this batch finds
+                // it gone, as it would behind the first one's tombstone.
+                segment_edges_by_type_src
+                    .get_mut(&cache_key)
+                    .is_some_and(|edges| edges.remove(&mutation.dst).is_some())
+            } else {
+                false
+            };
+            if !canonical && !in_segment {
+                plans.push(Planned::Absent);
                 continue;
             }
+            if canonical {
+                canonical_deleted.insert(identity);
+            }
+            // An earlier delete of this edge in the batch already clears its
+            // metadata and relationships.
+            let (metadata, relationships) = if edge_cleared.insert(identity) {
+                let edge_metadata_key = keys::edge_metadata(cell_id, &mutation.edge_type, mutation.src, mutation.dst);
+                let metadata = match read_txn_remote(txn, &edge_metadata_key).await? {
+                    Some(value) => decode_edge_metadata(&edge_metadata_key, &value)?,
+                    None => EdgeMetadata::default(),
+                };
+                let relationships =
+                    live_relationships_for_edge_txn(txn, cell_id, &mutation.edge_type, mutation.src, mutation.dst, current_epoch).await?;
+                (metadata, relationships)
+            } else {
+                (EdgeMetadata::default(), Vec::new())
+            };
+            plans.push(Planned::Delete {
+                canonical,
+                metadata,
+                relationships,
+            });
+        }
 
-            next_epoch = commit_epoch;
+        // Write phase. The ticket is taken here, and only by a batch that
+        // deletes an edge. The marks `mark_topology_change_txn` reads, once
+        // per edge type, are the only reads behind it.
+        if plans.iter().any(|plan| matches!(plan, Planned::Delete { .. })) {
+            next_epoch = txn.commit_epoch()?;
+        }
+        for (mutation, plan) in mutations.iter().zip(plans) {
+            let idem_key = keys::idempotency(cell_id, "delete", &mutation.idempotency_key);
+            let (canonical, metadata, relationships) = match plan {
+                Planned::Replay(result) => {
+                    if result.deleted {
+                        deleted = deleted.saturating_add(1);
+                    } else {
+                        already_deleted = already_deleted.saturating_add(1);
+                    }
+                    results.push(result);
+                    continue;
+                }
+                Planned::SameKeyAs(first) => {
+                    let stored = encode_delete_idempotency(&mutations[first], &results[first]);
+                    let result = decode_delete_idempotency(&idem_key, mutation, stored.as_ref())?;
+                    if result.deleted {
+                        deleted = deleted.saturating_add(1);
+                    } else {
+                        already_deleted = already_deleted.saturating_add(1);
+                    }
+                    results.push(result);
+                    continue;
+                }
+                Planned::Absent => {
+                    let result = DeleteResult {
+                        epoch: current_epoch,
+                        deleted: false,
+                    };
+                    txn.put(idem_key.as_bytes(), encode_delete_idempotency(mutation, &result))?;
+                    already_deleted = already_deleted.saturating_add(1);
+                    results.push(result);
+                    continue;
+                }
+                Planned::Delete {
+                    canonical,
+                    metadata,
+                    relationships,
+                } => (canonical, metadata, relationships),
+            };
             let result = DeleteResult {
                 epoch: next_epoch,
                 deleted: true,
             };
             self.mark_topology_change_txn(
-                &txn,
+                txn,
                 cell_id,
                 &mutation.edge_type,
                 next_epoch,
                 &[(mutation.src, mutation.dst, false)],
             )
             .await?;
-            let edge_metadata_key = keys::edge_metadata(cell_id, &mutation.edge_type, mutation.src, mutation.dst);
-            let previous_edge_metadata = match read_txn_remote(&txn, &edge_metadata_key).await? {
-                Some(value) => decode_edge_metadata(&edge_metadata_key, &value)?,
-                None => EdgeMetadata::default(),
-            };
-            delete_relationships_for_structural_edge_txn(&txn, mutation, current_epoch).await?;
-            if !previous_edge_metadata.properties.is_empty() {
+            delete_prepared_relationships_for_structural_edge_txn(txn, mutation, &relationships)?;
+            if !metadata.properties.is_empty() {
                 apply_edge_metadata_update_txn(
-                    &txn,
+                    txn,
                     EdgeMetadataTarget {
                         cell_id,
                         edge_type: &mutation.edge_type,
                         src: mutation.src,
                         dst: mutation.dst,
                     },
-                    &previous_edge_metadata,
+                    &metadata,
                     &EdgeMetadata::default(),
                     next_epoch,
                 )?;
             }
 
-            if canonical.is_some() {
+            if canonical {
                 txn.delete(keys::edge(cell_id, &mutation.edge_type, mutation.src, mutation.dst).as_bytes())?;
-                txn.delete(edge_key.as_bytes())?;
+                txn.delete(keys::out_edge(cell_id, &mutation.edge_type, mutation.src, mutation.dst).as_bytes())?;
                 if write_reverse_index {
                     txn.delete(keys::in_edge(cell_id, &mutation.edge_type, mutation.dst, mutation.src).as_bytes())?;
-                }
-                if write_reverse_index {
                     *in_decrements.entry((mutation.edge_type.clone(), mutation.dst)).or_insert(0) += 1;
                 }
             } else {
@@ -7074,20 +5395,15 @@ impl GraphShard {
             results.push(result);
         }
         for ((edge_type, src), decrement) in out_decrements {
-            let key = keys::degree_out(cell_id, &edge_type, src);
-            let base = read_counter_txn(&txn, &key).await?;
-            txn.put(key.as_bytes(), encode_u64(base.saturating_sub(decrement)))?;
+            decrement_counter_txn(txn, &keys::degree_out(cell_id, &edge_type, src), decrement)?;
         }
         if write_reverse_index {
             for ((edge_type, dst), decrement) in in_decrements {
-                let key = keys::degree_in(cell_id, &edge_type, dst);
-                let base = read_counter_txn(&txn, &key).await?;
-                txn.put(key.as_bytes(), encode_u64(base.saturating_sub(decrement)))?;
+                decrement_counter_txn(txn, &keys::degree_in(cell_id, &edge_type, dst), decrement)?;
             }
         }
         let deleted_start_epoch = results.iter().filter(|result| result.deleted).map(|result| result.epoch).min();
         let deleted_end_epoch = results.iter().filter(|result| result.deleted).map(|result| result.epoch).max();
-        commit_txn_traced(txn, self.await_durable_writes, cell_id, "", commit_epoch).await?;
         Ok(EdgeDeleteBatchResult {
             start_epoch: deleted_start_epoch.unwrap_or(current_epoch),
             end_epoch: deleted_end_epoch.unwrap_or(next_epoch),
@@ -7110,51 +5426,16 @@ impl GraphShard {
     async fn delete_edge_inline(&self, mutation: EdgeMutation) -> Result<DeleteResult> {
         let span = write_txn_span(&mutation.cell_id, Some(&mutation.edge_type));
         async {
-            let mut retries = WriteRetryCount::new();
-            let _permit = self
-                .acquire_graph_write_permit("delete_edge")
-                .instrument(
-                    tracing::info_span!("shard.write_permit", hydradb.cell_id = %mutation.cell_id, hydradb.write.operation = "delete_edge"),
-                )
-                .await?;
-            let _writer = self
-                .writer_lane(&mutation.cell_id)
-                .lock()
-                .instrument(tracing::info_span!("shard.writer_lane", hydradb.cell_id = %mutation.cell_id))
-                .await;
-            for attempt in 0..GRAPH_TXN_MAX_RETRIES {
-                match self.delete_edge_txn(&mutation).instrument(tracing::info_span!("storage.txn")).await {
-                    Err(err) if is_retryable_write_conflict(&err) && attempt + 1 < GRAPH_TXN_MAX_RETRIES => {
-                        self.operation_metrics.write_retries.fetch_add(1, Ordering::Relaxed);
-                        retries.note_retry();
-                        tokio::task::yield_now().await;
-                    }
-                    Ok(result) => {
-                        self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
-                        tracing::Span::current().record("hydradb.commit_epoch", result.epoch);
-                        return Ok(result);
-                    }
-                    result => return result.inspect_err(record_error_class),
-                }
-            }
-            Err(GraphError::RetryExhausted {
-                operation: "graph transaction",
-                attempts: GRAPH_TXN_MAX_RETRIES,
-            })
-            .inspect_err(record_error_class)
+            self.transact(&mutation.cell_id, "delete_edge", || self.delete_edge_txn(&mutation))
+                .await
+                .inspect_err(record_error_class)
         }
         .instrument(span)
         .await
     }
 
     pub(crate) async fn delete_edge_txn(&self, mutation: &EdgeMutation) -> Result<DeleteResult> {
-        let lock = self.acquire_local_write_guard_no_fence(&mutation.cell_id, "delete_edge").await?;
-        let result = self.delete_edge_txn_locked(mutation).await;
-        finish_local_write(lock, result).await
-    }
-
-    async fn delete_edge_txn_locked(&self, mutation: &EdgeMutation) -> Result<DeleteResult> {
-        let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        let txn = self.storage.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, &mutation.cell_id, "delete_edge").await?;
         let idem_key = keys::idempotency(&mutation.cell_id, "delete", &mutation.idempotency_key);
 
@@ -7167,13 +5448,17 @@ impl GraphShard {
 
         let Some(existing) = read_txn_remote(&txn, &edge_key).await? else {
             let current_epoch = txn.seqnum();
-            let segment_edge = if self.writes_reverse_index() {
+            // Read through the transaction, so a concurrent segment append or
+            // tombstone for this edge conflicts with the delete.
+            let segment_sequence = if self.writes_reverse_index() {
                 None
             } else {
-                self.out_segment_edge_record_at(&mutation.cell_id, &mutation.edge_type, mutation.src, mutation.dst, current_epoch)
+                out_segment_edges_for_src_txn(&txn, &mutation.cell_id, &mutation.edge_type, mutation.src, current_epoch)
                     .await?
+                    .get(&mutation.dst)
+                    .copied()
             };
-            let Some((segment_sequence, _segment_edge)) = segment_edge else {
+            let Some(segment_sequence) = segment_sequence else {
                 let result = DeleteResult {
                     epoch: current_epoch,
                     deleted: false,
@@ -7209,10 +5494,7 @@ impl GraphShard {
                     return Ok(result);
                 }
             }
-            let epoch = current_epoch.checked_add(1).ok_or_else(|| GraphError::CorruptValue {
-                key: "storage_sequence".to_string(),
-                reason: "epoch overflow".to_string(),
-            })?;
+            let epoch = txn.commit_epoch()?;
             let result = DeleteResult { epoch, deleted: true };
             self.mark_topology_change_txn(
                 &txn,
@@ -7222,8 +5504,7 @@ impl GraphShard {
                 &[(mutation.src, mutation.dst, false)],
             )
             .await?;
-            let out_degree_key = keys::degree_out(&mutation.cell_id, &mutation.edge_type, mutation.src);
-            let out_degree = read_counter_txn(&txn, &out_degree_key).await?.saturating_sub(1);
+            add_counter_txn(&txn, &keys::degree_out(&mutation.cell_id, &mutation.edge_type, mutation.src), -1)?;
             let edge_metadata_key = keys::edge_metadata(&mutation.cell_id, &mutation.edge_type, mutation.src, mutation.dst);
             let previous_edge_metadata = match read_txn_remote(&txn, &edge_metadata_key).await? {
                 Some(value) => decode_edge_metadata(&edge_metadata_key, &value)?,
@@ -7246,14 +5527,13 @@ impl GraphShard {
                 )?;
             }
             txn.put(tombstone_key.as_bytes(), encode_u64(epoch))?;
-            txn.put(out_degree_key.as_bytes(), encode_u64(out_degree))?;
             txn.put(idem_key.as_bytes(), encode_delete_idempotency(mutation, &result))?;
             commit_txn_traced(txn, self.await_durable_writes, &mutation.cell_id, &mutation.edge_type, epoch).await?;
             return Ok(result);
         };
 
         decode_edge_record(&edge_key, &existing)?;
-        let epoch = next_epoch_txn(&txn, &mutation.cell_id).await?;
+        let epoch = txn.commit_epoch()?;
         let result = DeleteResult { epoch, deleted: true };
         self.mark_topology_change_txn(
             &txn,
@@ -7264,15 +5544,15 @@ impl GraphShard {
         )
         .await?;
 
-        let out_degree_key = keys::degree_out(&mutation.cell_id, &mutation.edge_type, mutation.src);
-        let out_degree = read_counter_txn(&txn, &out_degree_key).await?.saturating_sub(1);
-        let in_degree = if self.writes_reverse_index() {
-            let in_degree_key = keys::degree_in(&mutation.cell_id, &mutation.edge_type, mutation.dst);
-            let in_degree = read_counter_txn(&txn, &in_degree_key).await?.saturating_sub(1);
-            Some((in_degree_key, in_degree))
-        } else {
-            None
-        };
+        add_edge_degrees_txn(
+            &txn,
+            &mutation.cell_id,
+            &mutation.edge_type,
+            mutation.src,
+            mutation.dst,
+            self.writes_reverse_index(),
+            -1,
+        )?;
         let edge_metadata_key = keys::edge_metadata(&mutation.cell_id, &mutation.edge_type, mutation.src, mutation.dst);
         let previous_edge_metadata = match read_txn_remote(&txn, &edge_metadata_key).await? {
             Some(value) => decode_edge_metadata(&edge_metadata_key, &value)?,
@@ -7297,10 +5577,6 @@ impl GraphShard {
         txn.delete(canonical_key.as_bytes())?;
         txn.delete(keys::out_edge(&mutation.cell_id, &mutation.edge_type, mutation.src, mutation.dst).as_bytes())?;
         txn.delete(keys::in_edge(&mutation.cell_id, &mutation.edge_type, mutation.dst, mutation.src).as_bytes())?;
-        txn.put(out_degree_key.as_bytes(), encode_u64(out_degree))?;
-        if let Some((in_degree_key, in_degree)) = in_degree {
-            txn.put(in_degree_key.as_bytes(), encode_u64(in_degree))?;
-        }
         txn.put(idem_key.as_bytes(), encode_delete_idempotency(mutation, &result))?;
 
         commit_txn_traced(txn, self.await_durable_writes, &mutation.cell_id, &mutation.edge_type, epoch).await?;
@@ -7406,36 +5682,10 @@ impl GraphShard {
         let edges: Vec<_> = dsts.iter().copied().map(|dst| (src, dst)).collect();
         let fingerprint = bulk_import_fingerprint(cell_id, edge_type, &edges);
 
-        let _permit = self
-            .acquire_graph_write_permit("bulk_append_out_adjacency_segment_trusted")
-            .instrument(tracing::info_span!("shard.write_permit", hydradb.cell_id = %cell_id, hydradb.write.operation = "bulk_append_out_adjacency_segment_trusted"))
-            .await?;
-        let _writer = self
-            .writer_lane(cell_id)
-            .lock()
-            .instrument(tracing::info_span!("shard.writer_lane", hydradb.cell_id = %cell_id))
-            .await;
-        for attempt in 0..GRAPH_TXN_MAX_RETRIES {
-            match self
-                .bulk_append_out_adjacency_segment_trusted_txn(cell_id, edge_type, src, &dsts, idempotency_key, fingerprint)
-                .instrument(tracing::info_span!("storage.txn"))
-                .await
-            {
-                Err(err) if is_retryable_write_conflict(&err) && attempt + 1 < GRAPH_TXN_MAX_RETRIES => {
-                    self.operation_metrics.write_retries.fetch_add(1, Ordering::Relaxed);
-                    tokio::task::yield_now().await;
-                }
-                Ok(result) => {
-                    self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(result);
-                }
-                result => return result,
-            }
-        }
-        Err(GraphError::RetryExhausted {
-            operation: "graph transaction",
-            attempts: GRAPH_TXN_MAX_RETRIES,
+        self.transact(cell_id, "bulk_append_out_adjacency_segment_trusted", || {
+            self.bulk_append_out_adjacency_segment_trusted_txn(cell_id, edge_type, src, &dsts, idempotency_key, fingerprint)
         })
+        .await
     }
 
     pub async fn bulk_import_edges_with_options(
@@ -7457,38 +5707,10 @@ impl GraphShard {
         edges.dedup();
         let fingerprint = bulk_import_fingerprint(cell_id, edge_type, &edges);
 
-        let _permit = self
-            .acquire_graph_write_permit("bulk_import_edges")
-            .instrument(
-                tracing::info_span!("shard.write_permit", hydradb.cell_id = %cell_id, hydradb.write.operation = "bulk_import_edges"),
-            )
-            .await?;
-        let _writer = self
-            .writer_lane(cell_id)
-            .lock()
-            .instrument(tracing::info_span!("shard.writer_lane", hydradb.cell_id = %cell_id))
-            .await;
-        for attempt in 0..GRAPH_TXN_MAX_RETRIES {
-            match self
-                .bulk_import_edges_txn(cell_id, edge_type, &edges, idempotency_key, fingerprint, options)
-                .instrument(tracing::info_span!("storage.txn"))
-                .await
-            {
-                Err(err) if is_retryable_write_conflict(&err) && attempt + 1 < GRAPH_TXN_MAX_RETRIES => {
-                    self.operation_metrics.write_retries.fetch_add(1, Ordering::Relaxed);
-                    tokio::task::yield_now().await;
-                }
-                Ok(result) => {
-                    self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(result);
-                }
-                result => return result,
-            }
-        }
-        Err(GraphError::RetryExhausted {
-            operation: "graph transaction",
-            attempts: GRAPH_TXN_MAX_RETRIES,
+        self.transact(cell_id, "bulk_import_edges", || {
+            self.bulk_import_edges_txn(cell_id, edge_type, &edges, idempotency_key, fingerprint, options)
         })
+        .await
     }
 
     pub async fn write_edge_mutations_batch(
@@ -7572,39 +5794,10 @@ impl GraphShard {
     ) -> Result<EdgeMutationBatchResult> {
         let span = write_txn_span(cell_id, common_edge_type(&mutations));
         async {
-            let mut retries = WriteRetryCount::new();
-            let _permit = self
-                .acquire_graph_write_permit(operation)
-                .instrument(tracing::info_span!("shard.write_permit", hydradb.cell_id = %cell_id, hydradb.write.operation = operation))
-                .await?;
-            let _writer = self
-                .writer_lane(cell_id)
-                .lock()
-                .instrument(tracing::info_span!("shard.writer_lane", hydradb.cell_id = %cell_id))
-                .await;
-            for attempt in 0..GRAPH_TXN_MAX_RETRIES {
-                match self
-                    .write_edge_mutations_batch_txn(cell_id, &mutations, operation, endpoint_labels)
-                    .instrument(tracing::info_span!("storage.txn"))
-                    .await
-                {
-                    Err(err) if is_retryable_write_conflict(&err) && attempt + 1 < GRAPH_TXN_MAX_RETRIES => {
-                        self.operation_metrics.write_retries.fetch_add(1, Ordering::Relaxed);
-                        retries.note_retry();
-                        tokio::task::yield_now().await;
-                    }
-                    Ok(result) => {
-                        self.operation_metrics.write_commits.fetch_add(1, Ordering::Relaxed);
-                        tracing::Span::current().record("hydradb.commit_epoch", result.end_epoch);
-                        return Ok(result);
-                    }
-                    result => return result.inspect_err(record_error_class),
-                }
-            }
-            Err(GraphError::RetryExhausted {
-                operation: "graph transaction",
-                attempts: GRAPH_TXN_MAX_RETRIES,
+            self.transact(cell_id, operation, || {
+                self.write_edge_mutations_batch_txn(cell_id, &mutations, operation, endpoint_labels)
             })
+            .await
             .inspect_err(record_error_class)
         }
         .instrument(span)
@@ -7686,21 +5879,7 @@ impl GraphShard {
         operation: &'static str,
         endpoint_labels: Option<(&str, &str)>,
     ) -> Result<EdgeMutationBatchResult> {
-        let lock = self.acquire_local_write_guard_no_fence(cell_id, operation).await?;
-        let result = self
-            .write_edge_mutations_batch_txn_locked(cell_id, mutations, operation, endpoint_labels)
-            .await;
-        finish_local_write(lock, result).await
-    }
-
-    async fn write_edge_mutations_batch_txn_locked(
-        &self,
-        cell_id: &str,
-        mutations: &[EdgeMutation],
-        operation: &'static str,
-        endpoint_labels: Option<(&str, &str)>,
-    ) -> Result<EdgeMutationBatchResult> {
-        let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        let txn = self.storage.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, cell_id, operation)
             .instrument(tracing::info_span!("write.fence_validate", hydradb.cell_id = %cell_id))
             .await?;
@@ -7717,13 +5896,10 @@ impl GraphShard {
         }
 
         let current_epoch = txn.seqnum();
-        let commit_epoch = current_epoch.checked_add(1).ok_or_else(|| GraphError::CorruptValue {
-            key: operation.to_string(),
-            reason: "SlateDB storage sequence overflow during edge mutation batch".to_string(),
-        })?;
         let mut next_epoch = current_epoch;
         let mut results = Vec::with_capacity(mutations.len());
-        let mut known_edges = BTreeMap::<(String, VertexId, VertexId), StorageSequence>::new();
+        // `None` marks an edge this batch inserts: its epoch is the commit epoch.
+        let mut known_edges = BTreeMap::<(String, VertexId, VertexId), Option<StorageSequence>>::new();
         let mut validated_endpoints = BTreeSet::<(VertexId, String)>::new();
         let mut segment_edges_by_type_src = BTreeMap::<(String, VertexId), BTreeMap<VertexId, StorageSequence>>::new();
         let mut out_increments = BTreeMap::<(String, VertexId), u64>::new();
@@ -7735,16 +5911,20 @@ impl GraphShard {
         // endpoints exist, so only an unlabelled one establishes them.
         let mut inserted_endpoints = BTreeSet::<VertexId>::new();
 
+        // Read phase: every read of the batch runs before its first write, so
+        // the commit ticket is not held while the batch reads.
+        enum Planned {
+            Replay(CommitResult),
+            Exists(StorageSequence),
+            // The edge is inserted by an earlier mutation of this batch.
+            InsertedEarlier,
+            Insert,
+        }
+        let mut plans = Vec::<Planned>::with_capacity(mutations.len());
         for mutation in mutations {
             let idem_key = keys::idempotency(cell_id, "create", &mutation.idempotency_key);
             if let Some(value) = read_txn_remote(&txn, &idem_key).await? {
-                let result = decode_commit_idempotency(&idem_key, mutation, &value)?;
-                if result.already_existed {
-                    already_existed = already_existed.saturating_add(1);
-                } else {
-                    inserted = inserted.saturating_add(1);
-                }
-                results.push(result);
+                plans.push(Planned::Replay(decode_commit_idempotency(&idem_key, mutation, &value)?));
                 continue;
             }
 
@@ -7753,48 +5933,39 @@ impl GraphShard {
                     if !validated_endpoints.insert((vertex, label.to_string())) {
                         continue;
                     }
-                    let key = keys::vertex(cell_id, vertex);
-                    let Some(value) = read_txn_remote(&txn, &key).await? else {
+                    // The label index, not the record: a concurrent property
+                    // update on the endpoint must not make this write retry.
+                    if vertices_with_labels_txn(&txn, cell_id, vec![(vertex, label)]).await?.is_empty() {
+                        // Failing anyway, so reading the record to say which
+                        // half of the MATCH failed costs no conflict surface.
+                        let exists = read_txn_remote(&txn, &keys::vertex(cell_id, vertex)).await?.is_some();
                         return Err(GraphError::UnsupportedQuery {
                             reason: QueryFailureReason::Mutation,
                             dialect: "OpenCypher",
-                            feature: format!("MATCH endpoint vertex {vertex} with label {label} does not exist"),
-                        });
-                    };
-                    let metadata = decode_vertex_metadata(&key, &value)?;
-                    if !metadata.labels.contains(label) {
-                        return Err(GraphError::UnsupportedQuery {
-                            reason: QueryFailureReason::Mutation,
-                            dialect: "OpenCypher",
-                            feature: format!("MATCH endpoint vertex {vertex} does not have label {label}"),
+                            feature: if exists {
+                                format!("MATCH endpoint vertex {vertex} does not have label {label}")
+                            } else {
+                                format!("MATCH endpoint vertex {vertex} with label {label} does not exist")
+                            },
                         });
                     }
                 }
             }
 
             let identity = (mutation.edge_type.clone(), mutation.src, mutation.dst);
-            if let Some(epoch) = known_edges.get(&identity).copied() {
-                let result = CommitResult {
-                    epoch,
-                    already_existed: true,
-                };
-                txn.put(idem_key.as_bytes(), encode_commit_idempotency(mutation, &result))?;
-                already_existed = already_existed.saturating_add(1);
-                results.push(result);
+            if let Some(known) = known_edges.get(&identity).copied() {
+                plans.push(match known {
+                    Some(epoch) => Planned::Exists(epoch),
+                    None => Planned::InsertedEarlier,
+                });
                 continue;
             }
 
             let edge_key = keys::out_edge(cell_id, &mutation.edge_type, mutation.src, mutation.dst);
             if let Some(value) = read_txn_remote(&txn, &edge_key).await? {
                 decode_edge_record(&edge_key, &value)?;
-                let result = CommitResult {
-                    epoch: current_epoch,
-                    already_existed: true,
-                };
-                known_edges.insert(identity, current_epoch);
-                txn.put(idem_key.as_bytes(), encode_commit_idempotency(mutation, &result))?;
-                already_existed = already_existed.saturating_add(1);
-                results.push(result);
+                known_edges.insert(identity, Some(current_epoch));
+                plans.push(Planned::Exists(current_epoch));
                 continue;
             }
 
@@ -7809,18 +5980,46 @@ impl GraphShard {
                 }
             };
             if let Some(epoch) = segment_epoch {
+                known_edges.insert(identity, Some(epoch));
+                plans.push(Planned::Exists(epoch));
+                continue;
+            }
+            known_edges.insert(identity, None);
+            plans.push(Planned::Insert);
+        }
+
+        // Write phase. The ticket is taken here, and only by a batch that
+        // inserts an edge. The marks `mark_topology_change_txn` reads, once
+        // per edge type, are the only reads behind it.
+        if plans.iter().any(|plan| matches!(plan, Planned::Insert)) {
+            next_epoch = txn.commit_epoch()?;
+        }
+        for (mutation, plan) in mutations.iter().zip(plans) {
+            let idem_key = keys::idempotency(cell_id, "create", &mutation.idempotency_key);
+            let existing_epoch = match plan {
+                Planned::Replay(result) => {
+                    if result.already_existed {
+                        already_existed = already_existed.saturating_add(1);
+                    } else {
+                        inserted = inserted.saturating_add(1);
+                    }
+                    results.push(result);
+                    continue;
+                }
+                Planned::Exists(epoch) => Some(epoch),
+                Planned::InsertedEarlier => Some(next_epoch),
+                Planned::Insert => None,
+            };
+            if let Some(epoch) = existing_epoch {
                 let result = CommitResult {
                     epoch,
                     already_existed: true,
                 };
-                known_edges.insert(identity, epoch);
                 txn.put(idem_key.as_bytes(), encode_commit_idempotency(mutation, &result))?;
                 already_existed = already_existed.saturating_add(1);
                 results.push(result);
                 continue;
             }
-
-            next_epoch = commit_epoch;
             let record = EdgeRecord {
                 cell_id: cell_id.to_string(),
                 edge_type: mutation.edge_type.clone(),
@@ -7851,7 +6050,6 @@ impl GraphShard {
                 )?;
             }
             txn.put(idem_key.as_bytes(), encode_commit_idempotency(mutation, &result))?;
-            known_edges.insert(identity, next_epoch);
             if endpoint_labels.is_none() {
                 inserted_endpoints.extend([mutation.src, mutation.dst]);
             }
@@ -7864,15 +6062,11 @@ impl GraphShard {
         }
 
         for ((edge_type, src), increment) in out_increments {
-            let key = keys::degree_out(cell_id, &edge_type, src);
-            let base = read_counter_txn(&txn, &key).await?;
-            txn.put(key.as_bytes(), encode_u64(base + increment))?;
+            increment_counter_txn(&txn, &keys::degree_out(cell_id, &edge_type, src), increment)?;
         }
         if write_reverse_index {
             for ((edge_type, dst), increment) in in_increments {
-                let key = keys::degree_in(cell_id, &edge_type, dst);
-                let base = read_counter_txn(&txn, &key).await?;
-                txn.put(key.as_bytes(), encode_u64(base + increment))?;
+                increment_counter_txn(&txn, &keys::degree_in(cell_id, &edge_type, dst), increment)?;
             }
         }
         ensure_vertex_records_txn(&txn, cell_id, inserted_endpoints, &BTreeSet::new(), current_epoch == 0).await?;
@@ -7886,6 +6080,7 @@ impl GraphShard {
             .filter(|result| !result.already_existed)
             .map(|result| result.epoch)
             .max();
+        let commit_epoch = txn.commit_epoch()?;
         commit_txn_traced(txn, self.await_durable_writes, cell_id, "", commit_epoch).await?;
         Ok(EdgeMutationBatchResult {
             start_epoch: inserted_start_epoch.unwrap_or(current_epoch),
@@ -8032,25 +6227,8 @@ impl GraphShard {
         idempotency_key: &str,
         fingerprint: u64,
     ) -> Result<BulkImportResult> {
-        let lock = self
-            .acquire_local_write_guard(cell_id, "bulk_append_out_adjacency_segment_trusted")
-            .await?;
-        let result = self
-            .bulk_append_out_adjacency_segment_trusted_txn_locked(cell_id, edge_type, src, dsts, idempotency_key, fingerprint)
-            .await;
-        finish_local_write(lock, result).await
-    }
-
-    async fn bulk_append_out_adjacency_segment_trusted_txn_locked(
-        &self,
-        cell_id: &str,
-        edge_type: &str,
-        src: VertexId,
-        dsts: &[VertexId],
-        idempotency_key: &str,
-        fingerprint: u64,
-    ) -> Result<BulkImportResult> {
-        let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        self.storage.refresh_writer_fence().await?;
+        let txn = self.storage.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, cell_id, "bulk_append_out_adjacency_segment_trusted")
             .await?;
         let idem_key = keys::idempotency(cell_id, "segment-import", idempotency_key);
@@ -8068,14 +6246,7 @@ impl GraphShard {
             key: "segment_import".to_string(),
             reason: format!("too many edges in one segment import: {err}"),
         })?;
-        let start_epoch = if inserted == 0 {
-            current_epoch
-        } else {
-            current_epoch.checked_add(1).ok_or_else(|| GraphError::CorruptValue {
-                key: "segment_import".to_string(),
-                reason: "SlateDB storage sequence overflow during segment import".to_string(),
-            })?
-        };
+        let start_epoch = if inserted == 0 { current_epoch } else { txn.commit_epoch()? };
         let end_epoch = start_epoch;
         let result = BulkImportResult {
             start_epoch,
@@ -8102,13 +6273,7 @@ impl GraphShard {
                 keys::out_segment(cell_id, edge_type, src, end_epoch, idempotency_key).as_bytes(),
                 encode_out_edge_segment_records(&inserted_dsts),
             )?;
-            let degree_key = keys::degree_out(cell_id, edge_type, src);
-            let base = if current_epoch == 0 {
-                0
-            } else {
-                read_counter_txn(&txn, &degree_key).await?
-            };
-            txn.put(degree_key.as_bytes(), encode_u64(base + inserted))?;
+            increment_counter_txn(&txn, &keys::degree_out(cell_id, edge_type, src), inserted)?;
         }
         txn.put(
             idem_key.as_bytes(),
@@ -8127,24 +6292,9 @@ impl GraphShard {
         fingerprint: u64,
         options: BulkImportOptions,
     ) -> Result<BulkImportResult> {
-        let lock = self.acquire_local_write_guard(cell_id, "bulk_import_edges").await?;
-        let result = self
-            .bulk_import_edges_txn_locked(cell_id, edge_type, edges, idempotency_key, fingerprint, options)
-            .await;
-        finish_local_write(lock, result).await
-    }
-
-    async fn bulk_import_edges_txn_locked(
-        &self,
-        cell_id: &str,
-        edge_type: &str,
-        edges: &[(VertexId, VertexId)],
-        idempotency_key: &str,
-        fingerprint: u64,
-        options: BulkImportOptions,
-    ) -> Result<BulkImportResult> {
+        self.storage.refresh_writer_fence().await?;
         let preflight_started = std::time::Instant::now();
-        let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        let txn = self.storage.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, cell_id, "bulk_import_edges").await?;
         let idem_key = keys::idempotency(cell_id, "bulk-import", idempotency_key);
         if let Some(value) = read_txn_remote(&txn, &idem_key).await? {
@@ -8187,14 +6337,7 @@ impl GraphShard {
             key: "bulk_import".to_string(),
             reason: format!("too many edges in one import: {err}"),
         })?;
-        let start_epoch = if inserted == 0 {
-            current_epoch
-        } else {
-            current_epoch.checked_add(1).ok_or_else(|| GraphError::CorruptValue {
-                key: "bulk_import".to_string(),
-                reason: "SlateDB storage sequence overflow during bulk import".to_string(),
-            })?
-        };
+        let start_epoch = if inserted == 0 { current_epoch } else { txn.commit_epoch()? };
         let end_epoch = start_epoch;
         let result = BulkImportResult {
             start_epoch,
@@ -8229,20 +6372,14 @@ impl GraphShard {
         }
         let batch_build_elapsed = batch_build_started.elapsed();
 
-        let counter_read_started = std::time::Instant::now();
         for (src, increment) in out_increments {
-            let key = keys::degree_out(cell_id, edge_type, src);
-            let base = if fresh_cell { 0 } else { read_counter_txn(&txn, &key).await? };
-            txn.put(key.as_bytes(), encode_u64(base + increment))?;
+            increment_counter_txn(&txn, &keys::degree_out(cell_id, edge_type, src), increment)?;
         }
         if write_reverse_index {
             for (dst, increment) in in_increments {
-                let key = keys::degree_in(cell_id, edge_type, dst);
-                let base = if fresh_cell { 0 } else { read_counter_txn(&txn, &key).await? };
-                txn.put(key.as_bytes(), encode_u64(base + increment))?;
+                increment_counter_txn(&txn, &keys::degree_in(cell_id, edge_type, dst), increment)?;
             }
         }
-        let counter_read_elapsed = counter_read_started.elapsed();
         ensure_vertex_records_txn(
             &txn,
             cell_id,
@@ -8265,7 +6402,7 @@ impl GraphShard {
         let commit_started = std::time::Instant::now();
         commit_txn_strict(txn, self.await_durable_writes).await?;
         let commit_elapsed = commit_started.elapsed();
-        self.record_bulk_import_profile(preflight_elapsed, batch_build_elapsed, counter_read_elapsed, commit_elapsed);
+        self.record_bulk_import_profile(preflight_elapsed, batch_build_elapsed, commit_elapsed);
         Ok(result)
     }
 }
@@ -8281,15 +6418,6 @@ fn validate_unique_delete_mutation_identities(mutations: &[EdgeMutation]) -> Res
                 reason: "two keys in one batch delete the same edge",
             });
         }
-    }
-    Ok(())
-}
-
-async fn renew_vertex_delete_lock_after_items(lock: &LocalWriteGuard, items: u64) -> Result<()> {
-    if items == 0
-        || (items >= VERTEX_DELETE_LOCK_RENEW_ITEMS && items / VERTEX_DELETE_LOCK_RENEW_ITEMS * VERTEX_DELETE_LOCK_RENEW_ITEMS == items)
-    {
-        lock.renew().await?;
     }
     Ok(())
 }
@@ -8748,81 +6876,13 @@ pub(crate) struct RelationshipMetadataUpdate {
     pub(crate) read: Option<EdgeMetadata>,
 }
 
-/// One read allowance shared by every phase of a warm.
-///
-/// The phases run concurrently, so the allowance is a counter they share rather
-/// than a limit each applies to itself: two phases each holding their own copy
-/// of the budget spend twice what was promised.
-/// What an identity warm touched, for the caller to report.
-#[derive(Default)]
-struct WarmedIdentities {
-    pointers: u64,
-    scans: u64,
-}
-
-struct WarmBudget {
-    budget: usize,
-    charged: std::sync::atomic::AtomicUsize,
-    made: std::sync::atomic::AtomicUsize,
-    truncated: std::sync::atomic::AtomicBool,
-}
-
-impl WarmBudget {
-    fn new(budget: usize) -> Self {
-        Self {
-            budget,
-            charged: std::sync::atomic::AtomicUsize::new(0),
-            made: std::sync::atomic::AtomicUsize::new(0),
-            truncated: std::sync::atomic::AtomicBool::new(false),
-        }
-    }
-
-    /// Charge one read. `false` means the allowance is gone and the caller must
-    /// not make the read: the charge is taken before the read, so no more than
-    /// `budget` of them ever happen.
-    fn charge(&self) -> bool {
-        if self.charged.fetch_add(1, Ordering::Relaxed).saturating_add(1) > self.budget {
-            self.truncated.store(true, Ordering::Relaxed);
-            return false;
-        }
-        self.made.fetch_add(1, Ordering::Relaxed);
-        true
-    }
-
-    fn spent(&self) -> bool {
-        self.truncated.load(Ordering::Relaxed)
-    }
-
-    fn reads(&self) -> u64 {
-        self.made.load(Ordering::Relaxed) as u64
-    }
-}
-
-/// Split `RELATIONSHIP_DELETE_WARM_MAX_READS` between a relationship delete's
-/// point keys and its survivor prefixes, given what each would read in full.
-///
-/// When both fit, each gets its need. Otherwise the prefixes, which are the
-/// measured cost under the writer guard, are guaranteed half the budget (or
-/// all they need, if less) and take more when the point keys leave it unused;
-/// the point keys get the rest. Returns `(point, prefix)`.
-#[cfg(feature = "opencypher")]
-fn split_relationship_delete_warm_budget(point_need: usize, prefix_need: usize) -> (usize, usize) {
-    let total = RELATIONSHIP_DELETE_WARM_MAX_READS;
-    let prefix = prefix_need.min(total.saturating_sub(point_need).max(total / 2));
-    (point_need.min(total - prefix), prefix)
-}
-
-#[cfg(feature = "opencypher")]
-fn relationship_import_scan_options() -> ScanOptions {
-    ScanOptions::default().with_cache_blocks(false)
-}
-
 #[cfg(feature = "opencypher")]
 async fn relationship_records_for_edge_property_txn(
     txn: &DbTransaction,
     lookup: RelationshipPropertyTxnLookup<'_>,
 ) -> Result<Vec<RelationshipRecord>> {
     let RelationshipPropertyTxnLookup {
+        scan,
         cell_id,
         edge_type,
         src,
@@ -8832,9 +6892,7 @@ async fn relationship_records_for_edge_property_txn(
     } = lookup;
     if !value.is_scalar_indexable() {
         let prefix = keys::relationship_edge_prefix(cell_id, edge_type, src, dst);
-        let mut iter = txn
-            .scan_prefix_with_options(prefix.as_bytes(), .., &relationship_import_scan_options())
-            .await?;
+        let mut iter = txn.scan_prefix_with_options(prefix.as_bytes(), .., scan).await?;
         let mut relationships = Vec::new();
         while let Some(kv) = iter.next().await? {
             let key = String::from_utf8_lossy(&kv.key).into_owned();
@@ -8847,8 +6905,7 @@ async fn relationship_records_for_edge_property_txn(
     }
     let encoded = encode_vertex_property_value_key(value);
     let prefix = keys::relationship_property_index_edge_prefix(cell_id, edge_type, property, &encoded, src, dst);
-    let scan_options = relationship_import_scan_options();
-    let mut iter = txn.scan_prefix_with_options(prefix.as_bytes(), .., &scan_options).await?;
+    let mut iter = txn.scan_prefix_with_options(prefix.as_bytes(), .., scan).await?;
     let mut relationship_keys = BTreeMap::new();
     while let Some(kv) = iter.next().await? {
         let key = String::from_utf8_lossy(&kv.key).into_owned();
@@ -8916,6 +6973,7 @@ async fn reserve_edge_delete_noops_txn(txn: &DbTransaction, cell_id: &str, mutat
 #[cfg(feature = "opencypher")]
 async fn has_surviving_relationship_txn(
     txn: &DbTransaction,
+    scan: &ScanOptions,
     cell_id: &str,
     edge_type: &str,
     src: VertexId,
@@ -8923,7 +6981,7 @@ async fn has_surviving_relationship_txn(
     deleting: &BTreeSet<RelationshipId>,
 ) -> Result<bool> {
     let prefix = keys::relationship_edge_prefix(cell_id, edge_type, src, dst);
-    let mut iter = txn.scan_prefix(prefix.as_bytes(), ..).await?;
+    let mut iter = txn.scan_prefix_with_options(prefix.as_bytes(), .., scan).await?;
     while let Some(kv) = iter.next().await? {
         let key = String::from_utf8_lossy(&kv.key).into_owned();
         let record = decode_relationship_record(&key, &kv.value)?;
@@ -8966,7 +7024,7 @@ impl GraphShard {
         epoch: StorageSequence,
         changes: &[(VertexId, VertexId, bool)],
     ) -> Result<()> {
-        mark_topology_change_txn_inner(&self.xlog_floor_ensured, txn, cell_id, edge_type, epoch, changes).await
+        mark_topology_change_txn_inner(&self.topology_marks, txn, cell_id, edge_type, epoch, changes).await
     }
 }
 

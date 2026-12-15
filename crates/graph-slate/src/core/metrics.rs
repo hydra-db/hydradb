@@ -1,5 +1,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod storage;
+
+pub(crate) use storage::collect_storage_metrics;
+pub use storage::{GraphStorageMetricsSnapshot, ObjectStoreRequestsByComponent};
+
 use crate::{AtomicDurationHistogram, DurationHistogramSnapshot, GraphError, SparseKernelBackend};
 
 /// One counter per [`GraphError`] class, indexed by
@@ -369,7 +374,7 @@ snapshot_fields!(GraphCacheMetricsSnapshot {
     histograms {}
 });
 
-/// One committed `import_relationships_batch_txn_locked` transaction's storage
+/// One committed `import_relationships_batch_txn` transaction's storage
 /// time, split by phase. Built incrementally by the write path and handed to
 /// `GraphShard::record_relationship_import_profile` after the commit, so the
 /// counters only ever see whole, successful batches.
@@ -383,7 +388,6 @@ pub struct RelationshipImportProfile {
     pub structural_check: std::time::Duration,
     pub segment_scans: u64,
     pub segment_neighbors: u64,
-    pub counter_read: std::time::Duration,
     pub commit: std::time::Duration,
 }
 
@@ -395,9 +399,8 @@ pub struct GraphOperationalMetricsSnapshot {
     pub bulk_import_batches_profiled: u64,
     pub bulk_import_preflight_us: u64,
     pub bulk_import_batch_build_us: u64,
-    pub bulk_import_counter_read_us: u64,
     pub bulk_import_commit_us: u64,
-    /// Batches profiled through `import_relationships_batch_txn_locked` — the
+    /// Batches profiled through `import_relationships_batch_txn` — the
     /// relationship CREATE/MERGE path every Bolt `UNWIND` write lands on. The
     /// `relationship_import_*_us` sums below share this denominator, exactly as
     /// the `bulk_import_*_us` sums share `bulk_import_batches_profiled`.
@@ -425,8 +428,6 @@ pub struct GraphOperationalMetricsSnapshot {
     /// decoded to answer per-pair existence questions. If write latency tracks
     /// this rather than batch size, the cost is the source's fan-out.
     pub relationship_import_segment_neighbors: u64,
-    /// Degree and relationship-count counter reads. Skipped on a fresh cell.
-    pub relationship_import_counter_read_us: u64,
     /// The transaction commit, including the durable WAL wait.
     pub relationship_import_commit_us: u64,
     /// Relationship import batches that hit a durable idempotency record and
@@ -442,7 +443,7 @@ pub struct GraphOperationalMetricsSnapshot {
     /// an idempotency replay — the transaction returned cached results without
     /// committing.
     pub delete_vertex_batch_all_replays: u64,
-    /// Batches profiled through `merge_vertex_metadata_batch_txn_locked`.
+    /// Batches profiled through `merge_vertex_metadata_batch_txn`.
     pub merge_vertex_metadata_batches_profiled: u64,
     /// Items (vertices) in the batch.
     pub merge_vertex_metadata_batch_items: u64,
@@ -450,7 +451,7 @@ pub struct GraphOperationalMetricsSnapshot {
     pub merge_vertex_metadata_read_us: u64,
     /// Microseconds for the full transaction (excluding permit/lock wait).
     pub merge_vertex_metadata_txn_us: u64,
-    /// Batches profiled through `delete_vertex_mutations_batch_txn_locked`.
+    /// Batches profiled through `delete_vertex_mutations_batch_txn`.
     pub delete_vertex_batch_batches_profiled: u64,
     /// Items (vertices) in the batch.
     pub delete_vertex_batch_items: u64,
@@ -615,6 +616,13 @@ pub struct GraphOperationalMetricsSnapshot {
     pub query_graphblas_artifact_snapshots: u64,
     pub query_graphblas_rebuilt_snapshots: u64,
     pub query_rust_sparse_fallbacks: u64,
+    /// Bytes successfully read from object storage for CSC generations.
+    pub graph_index_generation_load_bytes: u64,
+    /// Completed expansion lookups, including empty results, by execution path.
+    pub query_expansion_csc_lookups: u64,
+    pub query_expansion_adjacency_lookups: u64,
+    pub query_expansion_seek_lookups: u64,
+    pub query_expansion_page_lookups: u64,
     /// Row-query plans built, and the shapes among them worth watching.
     ///
     /// One increment per executed row query — the per-group re-planning inside
@@ -653,23 +661,22 @@ pub struct GraphOperationalMetricsSnapshot {
     /// and once per algorithm call that missed the projected graph cache.
     pub gds_assemblies: u64,
     pub backpressure_waits: u64,
-    /// Successful acquisitions of the per-shard graph write permit
-    /// (`max_concurrent_graph_writes`, one per cell in production). With
-    /// [`Self::write_permit_held_us`] it gives the mean hold; against
-    /// `write_commits` it gives permits per committed write.
-    pub write_permit_acquisitions: u64,
-    /// Microseconds requests spent queued for the graph write permit before
-    /// acquiring it. Counted on acquisition only: a request cancelled while
-    /// queued adds nothing, since `backpressure_waits` already counted its
-    /// arrival at a full gate.
-    pub write_permit_wait_us: u64,
-    /// Microseconds the graph write permit was held, added when each permit
-    /// is released — on success, error and unwind alike, since the guard
-    /// records on drop. `rate()` of this over wall time is the permit's
-    /// residency: the fraction of time the cell's single writer slot was
-    /// occupied, which is the signal that says whether the graph path is the
-    /// ingestion bottleneck.
-    pub write_permit_held_us: u64,
+    /// Commits that took their turn in the scope's commit order (see
+    /// `sequencer`): one per transaction that reached SlateDB.
+    pub commit_turns: u64,
+    /// Microseconds commits waited for every earlier ticket to finish before
+    /// taking their turn. Against `commit_turns` it is the mean wait; a
+    /// growing mean says a slow transaction is holding back the ones behind
+    /// it.
+    pub commit_turn_wait_us: u64,
+    /// Writes that took a place under `GRAPH_SCOPE_WRITE_CONCURRENCY`'s gate.
+    /// Zero when the gate is off.
+    pub write_execution_holds: u64,
+    /// Microseconds those writes held their place: against
+    /// `write_execution_holds`, the mean time one write keeps the others out.
+    pub write_execution_hold_us: u64,
+    /// Microseconds writes waited for a place under the gate.
+    pub write_execution_wait_us: u64,
     pub create_relationships_batch_latency: DurationHistogramSnapshot,
     pub delete_relationship_mutations_batch_latency: DurationHistogramSnapshot,
     pub delete_vertices_and_isolated_candidates_batch_latency: DurationHistogramSnapshot,
@@ -699,6 +706,17 @@ pub struct GraphOperationalMetricsSnapshot {
     pub query_experimental_access_guard_latency: DurationHistogramSnapshot,
     /// The same for requests in which neither statistics nor the probe chose.
     pub query_experimental_access_default_latency: DurationHistogramSnapshot,
+    /// Object-store body load time for an indexer-published CSC generation.
+    /// The histogram count is the number of attempted generation loads.
+    pub graph_index_generation_load_latency: DurationHistogramSnapshot,
+    /// Decode and identity-validation time for a loaded CSC generation.
+    pub graph_index_generation_decode_latency: DurationHistogramSnapshot,
+    /// Compilation time for an indexer-published CSC generation on a node.
+    pub graph_index_generation_compile_latency: DurationHistogramSnapshot,
+    /// Time spent reconstructing the WAL overlay between a compiled generation
+    /// and the query's pinned read epoch. Counts replay attempts (including
+    /// failures), excluding freshness-only checks that need no replay.
+    pub graph_index_wal_overlay_latency: DurationHistogramSnapshot,
     /// Per physical-operator totals from the experimental engine, one entry
     /// per operator that has run on this shard, sorted by operator name.
     /// Structured rather than enumerated as counters: the operator is a label
@@ -798,7 +816,6 @@ snapshot_fields!(GraphOperationalMetricsSnapshot {
         bulk_import_batches_profiled,
         bulk_import_preflight_us,
         bulk_import_batch_build_us,
-        bulk_import_counter_read_us,
         bulk_import_commit_us,
         relationship_import_batches_profiled,
         relationship_import_endpoint_check_us,
@@ -809,7 +826,6 @@ snapshot_fields!(GraphOperationalMetricsSnapshot {
         relationship_import_structural_check_us,
         relationship_import_segment_scans,
         relationship_import_segment_neighbors,
-        relationship_import_counter_read_us,
         relationship_import_commit_us,
         relationship_import_idempotency_replays,
         merge_vertex_metadata_nochange_exits,
@@ -887,6 +903,11 @@ snapshot_fields!(GraphOperationalMetricsSnapshot {
         query_graphblas_artifact_snapshots,
         query_graphblas_rebuilt_snapshots,
         query_rust_sparse_fallbacks,
+        graph_index_generation_load_bytes,
+        query_expansion_csc_lookups,
+        query_expansion_adjacency_lookups,
+        query_expansion_seek_lookups,
+        query_expansion_page_lookups,
         query_plans_total,
         query_plans_with_label_scan,
         query_plans_with_property_index,
@@ -897,9 +918,11 @@ snapshot_fields!(GraphOperationalMetricsSnapshot {
         graph_compute_duration_us,
         gds_assemblies,
         backpressure_waits,
-        write_permit_acquisitions,
-        write_permit_wait_us,
-        write_permit_held_us,
+        commit_turns,
+        commit_turn_wait_us,
+        write_execution_holds,
+        write_execution_hold_us,
+        write_execution_wait_us,
     }
     histograms {
         query_rows_latency,
@@ -921,6 +944,10 @@ snapshot_fields!(GraphOperationalMetricsSnapshot {
         query_experimental_access_probe_latency,
         query_experimental_access_guard_latency,
         query_experimental_access_default_latency,
+        graph_index_generation_load_latency,
+        graph_index_generation_decode_latency,
+        graph_index_generation_compile_latency,
+        graph_index_wal_overlay_latency,
     }
     class_counters {
         query_rows_failed_by_class,
@@ -958,7 +985,6 @@ pub struct GraphOperationalMetrics {
     pub bulk_import_batches_profiled: AtomicU64,
     pub bulk_import_preflight_us: AtomicU64,
     pub bulk_import_batch_build_us: AtomicU64,
-    pub bulk_import_counter_read_us: AtomicU64,
     pub bulk_import_commit_us: AtomicU64,
     pub relationship_import_batches_profiled: AtomicU64,
     pub relationship_import_endpoint_check_us: AtomicU64,
@@ -969,7 +995,6 @@ pub struct GraphOperationalMetrics {
     pub relationship_import_structural_check_us: AtomicU64,
     pub relationship_import_segment_scans: AtomicU64,
     pub relationship_import_segment_neighbors: AtomicU64,
-    pub relationship_import_counter_read_us: AtomicU64,
     pub relationship_import_commit_us: AtomicU64,
     pub relationship_import_idempotency_replays: AtomicU64,
     pub merge_vertex_metadata_nochange_exits: AtomicU64,
@@ -1052,6 +1077,11 @@ pub struct GraphOperationalMetrics {
     pub query_graphblas_artifact_snapshots: AtomicU64,
     pub query_graphblas_rebuilt_snapshots: AtomicU64,
     pub query_rust_sparse_fallbacks: AtomicU64,
+    pub graph_index_generation_load_bytes: AtomicU64,
+    pub query_expansion_csc_lookups: AtomicU64,
+    pub query_expansion_adjacency_lookups: AtomicU64,
+    pub query_expansion_seek_lookups: AtomicU64,
+    pub query_expansion_page_lookups: AtomicU64,
     pub query_plans_total: AtomicU64,
     pub query_plans_with_label_scan: AtomicU64,
     pub query_plans_with_property_index: AtomicU64,
@@ -1062,9 +1092,11 @@ pub struct GraphOperationalMetrics {
     pub graph_compute_duration_us: AtomicU64,
     pub gds_assemblies: AtomicU64,
     pub backpressure_waits: AtomicU64,
-    pub write_permit_acquisitions: AtomicU64,
-    pub write_permit_wait_us: AtomicU64,
-    pub write_permit_held_us: AtomicU64,
+    pub commit_turns: AtomicU64,
+    pub commit_turn_wait_us: AtomicU64,
+    pub write_execution_holds: AtomicU64,
+    pub write_execution_hold_us: AtomicU64,
+    pub write_execution_wait_us: AtomicU64,
     pub create_relationships_batch_latency: AtomicDurationHistogram,
     pub delete_relationship_mutations_batch_latency: AtomicDurationHistogram,
     pub delete_vertices_and_isolated_candidates_batch_latency: AtomicDurationHistogram,
@@ -1082,6 +1114,10 @@ pub struct GraphOperationalMetrics {
     pub query_experimental_access_probe_latency: AtomicDurationHistogram,
     pub query_experimental_access_guard_latency: AtomicDurationHistogram,
     pub query_experimental_access_default_latency: AtomicDurationHistogram,
+    pub graph_index_generation_load_latency: AtomicDurationHistogram,
+    pub graph_index_generation_decode_latency: AtomicDurationHistogram,
+    pub graph_index_generation_compile_latency: AtomicDurationHistogram,
+    pub graph_index_wal_overlay_latency: AtomicDurationHistogram,
     /// Folded once per experimental request, under one lock, never per
     /// operator invocation.
     pub experimental_operators: std::sync::Mutex<std::collections::BTreeMap<&'static str, ExperimentalOperatorMetricsSnapshot>>,
@@ -1185,7 +1221,6 @@ impl GraphOperationalMetrics {
             bulk_import_batches_profiled: self.bulk_import_batches_profiled.load(Ordering::Relaxed),
             bulk_import_preflight_us: self.bulk_import_preflight_us.load(Ordering::Relaxed),
             bulk_import_batch_build_us: self.bulk_import_batch_build_us.load(Ordering::Relaxed),
-            bulk_import_counter_read_us: self.bulk_import_counter_read_us.load(Ordering::Relaxed),
             bulk_import_commit_us: self.bulk_import_commit_us.load(Ordering::Relaxed),
             relationship_import_batches_profiled: self.relationship_import_batches_profiled.load(Ordering::Relaxed),
             relationship_import_endpoint_check_us: self.relationship_import_endpoint_check_us.load(Ordering::Relaxed),
@@ -1196,7 +1231,6 @@ impl GraphOperationalMetrics {
             relationship_import_structural_check_us: self.relationship_import_structural_check_us.load(Ordering::Relaxed),
             relationship_import_segment_scans: self.relationship_import_segment_scans.load(Ordering::Relaxed),
             relationship_import_segment_neighbors: self.relationship_import_segment_neighbors.load(Ordering::Relaxed),
-            relationship_import_counter_read_us: self.relationship_import_counter_read_us.load(Ordering::Relaxed),
             relationship_import_commit_us: self.relationship_import_commit_us.load(Ordering::Relaxed),
             relationship_import_idempotency_replays: self.relationship_import_idempotency_replays.load(Ordering::Relaxed),
             merge_vertex_metadata_nochange_exits: self.merge_vertex_metadata_nochange_exits.load(Ordering::Relaxed),
@@ -1279,6 +1313,11 @@ impl GraphOperationalMetrics {
             query_graphblas_artifact_snapshots: self.query_graphblas_artifact_snapshots.load(Ordering::Relaxed),
             query_graphblas_rebuilt_snapshots: self.query_graphblas_rebuilt_snapshots.load(Ordering::Relaxed),
             query_rust_sparse_fallbacks: self.query_rust_sparse_fallbacks.load(Ordering::Relaxed),
+            graph_index_generation_load_bytes: self.graph_index_generation_load_bytes.load(Ordering::Relaxed),
+            query_expansion_csc_lookups: self.query_expansion_csc_lookups.load(Ordering::Relaxed),
+            query_expansion_adjacency_lookups: self.query_expansion_adjacency_lookups.load(Ordering::Relaxed),
+            query_expansion_seek_lookups: self.query_expansion_seek_lookups.load(Ordering::Relaxed),
+            query_expansion_page_lookups: self.query_expansion_page_lookups.load(Ordering::Relaxed),
             query_plans_total: self.query_plans_total.load(Ordering::Relaxed),
             query_plans_with_label_scan: self.query_plans_with_label_scan.load(Ordering::Relaxed),
             query_plans_with_property_index: self.query_plans_with_property_index.load(Ordering::Relaxed),
@@ -1289,9 +1328,11 @@ impl GraphOperationalMetrics {
             graph_compute_duration_us: self.graph_compute_duration_us.load(Ordering::Relaxed),
             gds_assemblies: self.gds_assemblies.load(Ordering::Relaxed),
             backpressure_waits: self.backpressure_waits.load(Ordering::Relaxed),
-            write_permit_acquisitions: self.write_permit_acquisitions.load(Ordering::Relaxed),
-            write_permit_wait_us: self.write_permit_wait_us.load(Ordering::Relaxed),
-            write_permit_held_us: self.write_permit_held_us.load(Ordering::Relaxed),
+            commit_turns: self.commit_turns.load(Ordering::Relaxed),
+            commit_turn_wait_us: self.commit_turn_wait_us.load(Ordering::Relaxed),
+            write_execution_holds: self.write_execution_holds.load(Ordering::Relaxed),
+            write_execution_hold_us: self.write_execution_hold_us.load(Ordering::Relaxed),
+            write_execution_wait_us: self.write_execution_wait_us.load(Ordering::Relaxed),
             create_relationships_batch_latency: self.create_relationships_batch_latency.snapshot(),
             delete_relationship_mutations_batch_latency: self.delete_relationship_mutations_batch_latency.snapshot(),
             delete_vertices_and_isolated_candidates_batch_latency: self.delete_vertices_and_isolated_candidates_batch_latency.snapshot(),
@@ -1309,6 +1350,10 @@ impl GraphOperationalMetrics {
             query_experimental_access_probe_latency: self.query_experimental_access_probe_latency.snapshot(),
             query_experimental_access_guard_latency: self.query_experimental_access_guard_latency.snapshot(),
             query_experimental_access_default_latency: self.query_experimental_access_default_latency.snapshot(),
+            graph_index_generation_load_latency: self.graph_index_generation_load_latency.snapshot(),
+            graph_index_generation_decode_latency: self.graph_index_generation_decode_latency.snapshot(),
+            graph_index_generation_compile_latency: self.graph_index_generation_compile_latency.snapshot(),
+            graph_index_wal_overlay_latency: self.graph_index_wal_overlay_latency.snapshot(),
             experimental_operators: self
                 .experimental_operators
                 .lock()
