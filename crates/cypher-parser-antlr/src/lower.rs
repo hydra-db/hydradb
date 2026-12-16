@@ -20,7 +20,7 @@ use antlr4_runtime::{RuleNodeView, Token as _};
 use hydradb_cypher_ast::string::decode_unicode_escape;
 use hydradb_cypher_ast::{
     BinaryOperator, CallClause, Clause, CreateClause, CypherDialect, CypherVersion, DeleteClause, Direction, Document, ElementTest,
-    Expression, FilterClause, FloatSize, ForPosition, ForeachClause, Identifier, IntegerSize, IntervalField, IntervalQualifier,
+    Expression, FilterClause, FloatSize, ForPosition, ForeachClause, GroupBy, Identifier, IntegerSize, IntervalField, IntervalQualifier,
     IterationNodes, LabelExpression, LetClause, Literal, MatchClause, MatchMode, MergeClause, MutationClause, NodePattern, NullOrdering,
     OrderByAndPageClause, OrderDirection, PathAlternatives, PathLength, PathMode, PathOperand, PathPattern, PathPrefix, PathSearch,
     PathSearchKind, PatternElement, Projection, ProjectionItems, PropertiesUpdate, Query, QueryConjunction, QueryFailureReason,
@@ -1698,14 +1698,15 @@ impl Lowering<'_> {
         };
 
         let group_by = match node.first(grammar::RULE_GROUP_BY) {
-            // `GROUP BY ()` and `GROUP BY ALL` have no typed form: an empty
-            // key list means "grouping follows from the aggregates".
-            Some(group) if group.has(grammar::LPAREN) || group.has(grammar::ALL) => return self.refuse(),
-            Some(group) => group
-                .rules(grammar::RULE_EXPRESSION)
-                .map(|key| self.expression(key))
-                .collect::<Lowered<Vec<_>>>()?,
-            None => Vec::new(),
+            Some(group) if group.has(grammar::LPAREN) => Some(GroupBy::Empty),
+            Some(group) if group.has(grammar::ALL) => Some(GroupBy::All),
+            Some(group) => Some(GroupBy::Keys(
+                group
+                    .rules(grammar::RULE_EXPRESSION)
+                    .map(|key| self.expression(key))
+                    .collect::<Lowered<Vec<_>>>()?,
+            )),
+            None => None,
         };
         let order_by = match node.first(grammar::RULE_ORDER_BY) {
             Some(order) => self.order_by(order)?,
@@ -2684,7 +2685,7 @@ fn when_value(when: Cst<'_>) -> Option<Cst<'_>> {
 struct ProjectionTail {
     quantifier: Option<SetQuantifier>,
     items: ProjectionItems,
-    group_by: Vec<Expression>,
+    group_by: Option<GroupBy>,
     order_by: Vec<SortItem>,
     skip: Option<Expression>,
     limit: Option<Expression>,
