@@ -166,6 +166,7 @@ impl MemoryDiagnosticGuard {
     pub fn new(stage: MemoryStage, bytes: u64) -> Self {
         Self::tracked_with_limit(Arc::clone(&trackers()[stage as usize]), bytes, stage.detail_limit())
     }
+
     fn tracked_with_limit(tracker: Arc<Tracker>, bytes: u64, limit: usize) -> Self {
         let started = Instant::now();
         let mut state = tracker.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -191,6 +192,7 @@ impl MemoryDiagnosticGuard {
             bytes,
         }
     }
+
     pub fn set_bytes(&mut self, bytes: u64) {
         let mut state = self.tracker.state.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(key) = self.detailed_key {

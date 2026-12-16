@@ -5,7 +5,7 @@
 //! the window.
 //!
 //! What is *not* bounded is the sort's peak retention: its child hands it a
-//! materialized input, so the peak-retained-rows counter reads the
+//! materialized input, so the  peak-retained-rows counter reads the
 //! whole input with or without a window. The assertions below hold it to that
 //! truth rather than to the window, so a future streaming child shows up here
 //! as a failure to update instead of passing silently.
@@ -44,7 +44,7 @@ fn fixture() -> MemoryStorage {
 fn ids(rows: &[QueryRow]) -> Vec<u64> {
     rows.iter()
         .map(|row| match row.values.as_slice() {
-            [QueryValue::VertexId(id)] => *id,
+            [QueryValue::Identity(id)] => *id,
             other => panic!("unexpected row {other:?}"),
         })
         .collect()

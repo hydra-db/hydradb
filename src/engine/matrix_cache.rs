@@ -79,7 +79,10 @@ impl GraphShard {
                 return Ok(None);
             };
             let edge_count = csc.indices.len() as u64;
-            (Arc::new(compile_graphblas_csc_owned(csc, kernel)?), edge_count)
+            let compile_started = Instant::now();
+            let compiled = compile_graphblas_csc_owned(csc, kernel);
+            self.record_graph_index_profile_stage(crate::shard::GraphIndexProfileStage::GenerationCompile, compile_started.elapsed());
+            (Arc::new(compiled?), edge_count)
         } else if kernel == SparseKernelBackend::CompactCsc {
             if let Some((compiled, edge_count)) = self.compact_graphblas_csc_matrix(cell_id, edge_type, base_epoch, kernel).await? {
                 (Arc::new(compiled), edge_count)

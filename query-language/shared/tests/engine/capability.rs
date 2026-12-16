@@ -1,6 +1,6 @@
 //! Capability is decided before storage is touched.
 //!
-//! Two claims, and the second is the one with teeth:
+//!  Workstream 1. Two claims, and the second is the one with teeth:
 //! the engine can name why it will not run a plan, and it can do so without
 //! opening a read session. `MemoryStorage.read_sessions` counts `begin_read`,
 //! so a shape refused with the counter still at zero is a shape that cost no
@@ -8,7 +8,7 @@
 //!
 //! The unsupported plans here are built by hand because lowering cannot yet
 //! produce them: a nested `Project` needs `WITH`, and a binding-level `Union`
-//! needs UNION below an arm boundary. Both arrive in later changes, and
+//! needs UNION below an arm boundary. Both arrive in later  PRs, and
 //! these tests are what will stop them arriving by accident.
 
 mod common;
@@ -73,6 +73,7 @@ fn prepared(physical: GraphPhysicalPlan) -> PreparedQuery {
     PreparedQuery {
         ast: document(),
         logical: Arc::new(GraphLogicalPlan::NodeScan {
+            lookup_ids: None,
             binding: Symbol::from("e"),
             labels: Vec::new(),
         }),

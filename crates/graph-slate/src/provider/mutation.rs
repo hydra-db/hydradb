@@ -35,7 +35,7 @@ pub(super) struct SlateGraphMutationSession {
     request: MutationRequest,
     read_view: Arc<dyn GraphReadView>,
     input_read_view: Arc<dyn GraphReadView>,
-    txn: Option<Arc<Mutex<Option<DbTransaction>>>>,
+    txn: Option<Arc<Mutex<Option<crate::ScopeTxn>>>>,
     guard: Option<DataFusionWriteGuard>,
     receipt_key: String,
     budget: hydradb_graph_provider::BudgetTracker,
@@ -48,6 +48,7 @@ pub(super) struct SlateGraphMutationSession {
     next_action: u64,
     next_batch_sequence: u64,
     next_node_id: Option<u64>,
+    id_properties: bool,
     write_back_catalog: crate::write::DataFusionWriteBackCatalog,
     pending_range: Option<ActionRange>,
     pending_row_ranges: BTreeMap<u64, ActionRange>,
@@ -119,10 +120,7 @@ pub async fn complete_legacy_statement_receipt(
     result: impl FnOnce() -> crate::Result<(MutationCounters, Vec<ReturnManifestRow>)> + Send,
 ) -> crate::Result<u64> {
     let (txn, guard) = shard.begin_datafusion_transaction(lookup.scope.graph()).await?;
-    let sequence = txn.seqnum().checked_add(1).ok_or_else(|| GraphError::CorruptValue {
-        key: "storage_sequence".to_string(),
-        reason: "SlateDB sequence overflow".to_string(),
-    })?;
+    let sequence = txn.commit_epoch()?;
     let key = statement_receipt_key_for(&lookup.scope, &lookup.idempotency);
     if let Some(bytes) = crate::write::datafusion_read_receipt(&txn, &key).await? {
         let stored = decode_receipt(&bytes)?;
@@ -230,6 +228,7 @@ impl SlateGraphMutationSession {
                     next_action: 0,
                     next_batch_sequence: 0,
                     next_node_id: None,
+                    id_properties: false,
                     write_back_catalog: Default::default(),
                     pending_range: None,
                     pending_row_ranges: BTreeMap::new(),
@@ -240,6 +239,18 @@ impl SlateGraphMutationSession {
         }
 
         let (txn, guard) = shard.begin_datafusion_transaction(&cell_id).await.map_err(provider_backend_error)?;
+        let id_properties = match crate::read_txn_remote(&txn, crate::keys::CYPHER_ID_SEMANTICS)
+            .await
+            .map_err(provider_backend_error)?
+            .as_deref()
+        {
+            None => false,
+            Some(value) if value == crate::keys::CYPHER_ID_PROPERTIES_V1 => true,
+            Some(_) => return Err(GraphProviderError::InvalidRequest("unrecognized collection id semantics".into())),
+        };
+        if id_properties && request.atomicity != MutationAtomicityPolicy::Statement {
+            return Err(GraphProviderError::InvalidRequest("BYOG writes require statement atomicity".into()));
+        }
         let txn = Arc::new(Mutex::new(Some(txn)));
         let prior = {
             let transaction = txn.lock().await;
@@ -276,6 +287,7 @@ impl SlateGraphMutationSession {
                     next_action: stored.completed.last().map_or(0, |range| range.0.last.saturating_add(1)),
                     next_batch_sequence: stored.completed.len() as u64,
                     next_node_id: None,
+                    id_properties,
                     write_back_catalog: Default::default(),
                     pending_range: None,
                     pending_row_ranges: BTreeMap::new(),
@@ -313,6 +325,7 @@ impl SlateGraphMutationSession {
                 .map_or(0, |range| range.0.last.saturating_add(1)),
             next_batch_sequence: stored.as_ref().map_or(0, |stored| stored.completed.len() as u64),
             next_node_id: None,
+            id_properties,
             write_back_catalog: Default::default(),
             pending_range: None,
             pending_row_ranges: BTreeMap::new(),
@@ -361,11 +374,7 @@ impl SlateGraphMutationSession {
         let txn = transaction
             .take()
             .ok_or_else(|| GraphProviderError::InvalidRequest("mutation transaction is already closed".into()))?;
-        let sequence = txn.seqnum().checked_add(1).ok_or_else(|| GraphProviderError::Backend {
-            code: "sequence_overflow".into(),
-            message: "SlateDB sequence overflow".into(),
-            retryable: false,
-        })?;
+        let sequence = txn.commit_epoch().map_err(provider_backend_error)?;
         let pipeline = self.guard.as_ref().and_then(|guard| guard.pipeline.clone());
         self.coordinator()
             .commit_datafusion_transaction(txn, pipeline)
@@ -521,7 +530,7 @@ impl ProviderMutationSession for SlateGraphMutationSession {
                 .map_err(|error| self.partial_error(backend_error("allocation", error)))?;
         }
         self.check_request()?;
-        prevalidate_actions(&batch.actions).map_err(|error| self.partial_error(error))?;
+        prevalidate_actions(&batch.actions, self.id_properties).map_err(|error| self.partial_error(error))?;
         if let Some(pending) = self.pending_range {
             if pending.last.checked_add(1) != Some(batch.range.first) {
                 return Err(GraphProviderError::InvalidRequest(
@@ -549,6 +558,7 @@ impl ProviderMutationSession for SlateGraphMutationSession {
                     txn,
                     &cell_id,
                     &action.operation,
+                    self.id_properties,
                     &mut self.next_node_id,
                     &self.request,
                     &self.budget,
@@ -707,10 +717,7 @@ impl ProviderMutationSession for SlateGraphMutationSession {
         let txn = transaction
             .as_ref()
             .ok_or_else(|| GraphProviderError::InvalidRequest("mutation transaction is already closed".into()))?;
-        let sequence = txn
-            .seqnum()
-            .checked_add(1)
-            .ok_or_else(|| GraphProviderError::InvalidRequest("SlateDB sequence overflow".into()))?;
+        let sequence = txn.commit_epoch().map_err(provider_backend_error)?;
         let committed_at = SystemTime::now();
         let checkpoint = StoredCheckpoint {
             boundary,
@@ -779,10 +786,7 @@ impl ProviderMutationSession for SlateGraphMutationSession {
         let txn = transaction
             .as_ref()
             .ok_or_else(|| GraphProviderError::InvalidRequest("mutation transaction is already closed".into()))?;
-        let sequence = txn
-            .seqnum()
-            .checked_add(1)
-            .ok_or_else(|| GraphProviderError::InvalidRequest("SlateDB sequence overflow".into()))?;
+        let sequence = txn.commit_epoch().map_err(provider_backend_error)?;
         let stored = StoredReceipt {
             origin: StatementReceiptOrigin::DataFusion,
             status: StoredStatus::Committed,
@@ -826,7 +830,7 @@ async fn open_session_read_view(
     shard: &SlateGraphStore,
     provider: &ProviderId,
     request: &MutationRequest,
-    transaction: Option<Arc<Mutex<Option<DbTransaction>>>>,
+    transaction: Option<Arc<Mutex<Option<crate::ScopeTxn>>>>,
 ) -> Result<Arc<dyn GraphReadView>> {
     let (snapshot, identity, read_request) = session_read_view_parts(shard, provider, request, &transaction).await?;
     Ok(Arc::new(SlateGraphReadView::new(
@@ -842,7 +846,7 @@ async fn open_session_read_views(
     shard: &SlateGraphStore,
     provider: &ProviderId,
     request: &MutationRequest,
-    transaction: Option<Arc<Mutex<Option<DbTransaction>>>>,
+    transaction: Option<Arc<Mutex<Option<crate::ScopeTxn>>>>,
 ) -> Result<(Arc<dyn GraphReadView>, Arc<dyn GraphReadView>)> {
     let (snapshot, identity, read_request) = session_read_view_parts(shard, provider, request, &transaction).await?;
     let input_view = Arc::new(SlateGraphReadView::new(
@@ -866,7 +870,7 @@ async fn session_read_view_parts(
     shard: &SlateGraphStore,
     provider: &ProviderId,
     request: &MutationRequest,
-    transaction: &Option<Arc<Mutex<Option<DbTransaction>>>>,
+    transaction: &Option<Arc<Mutex<Option<crate::ScopeTxn>>>>,
 ) -> Result<(
     Arc<crate::GraphStorageSnapshot>,
     SnapshotIdentity,
@@ -894,7 +898,7 @@ async fn session_read_view_parts(
     Ok((snapshot, identity, read_request))
 }
 
-fn prevalidate_actions(actions: &[MutationAction]) -> Result<()> {
+fn prevalidate_actions(actions: &[MutationAction], id_properties: bool) -> Result<()> {
     for action in actions {
         match &action.operation {
             MutationOperation::CreateNode { labels, properties, .. } => {
@@ -916,7 +920,7 @@ fn prevalidate_actions(actions: &[MutationAction]) -> Result<()> {
                 validate_property(value)?;
             }
             MutationOperation::RemoveProperty { key, .. } => crate::validate_component("property", key).map_err(provider_backend_error)?,
-            MutationOperation::DeleteNode { detach: true, .. } => {
+            MutationOperation::DeleteNode { detach: true, .. } if !id_properties => {
                 return Err(GraphProviderError::UnsupportedCapability {
                     capability: "DETACH DELETE",
                 });

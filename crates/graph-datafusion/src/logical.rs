@@ -64,13 +64,32 @@ pub struct GraphLogicalNode {
 /// planner. The names are stable and used in DataFusion EXPLAIN output.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum GraphOperator {
+    OrderedRelationships {
+        source: String,
+        target: String,
+        relationship: String,
+        relationship_type: String,
+        property: String,
+        descending: bool,
+        lower_expression: u32,
+        upper_expression: u32,
+        lower_inclusive: bool,
+        upper_inclusive: bool,
+        batch_size: usize,
+    },
     GraphScan {
         binding: String,
         labels: Vec<String>,
         batch_size: usize,
     },
+    GraphRelationshipScan {
+        binding: String,
+        types: Vec<String>,
+        include_properties: bool,
+    },
     GraphSeek {
         binding: String,
+        label: Option<String>,
         property: String,
         value_expression: u32,
         internal_id: bool,
@@ -85,21 +104,29 @@ pub enum GraphOperator {
         internal_id: bool,
         batch_size: usize,
     },
+    GraphSeekCorrelated {
+        label: Option<String>,
+        property: String,
+        batch_size: usize,
+    },
     Expand {
         source: String,
         target: String,
         relationship: String,
-        relationship_type: String,
+        relationship_types: Vec<String>,
         direction: Direction,
         uniqueness: RelationshipUniqueness,
         excluded_relationships: Vec<String>,
+        /// The relationship binding is unused and duplicate rows cannot
+        /// affect the consumer. Storage must independently promise exactness.
+        existence_only: bool,
         batch_size: usize,
     },
     ExpandInto {
         source: String,
         target: String,
         relationship: String,
-        relationship_type: String,
+        relationship_types: Vec<String>,
         direction: Direction,
         uniqueness: RelationshipUniqueness,
         excluded_relationships: Vec<String>,
@@ -122,12 +149,20 @@ pub enum GraphOperator {
         properties: Vec<String>,
         batch_size: usize,
     },
+    NodeLabelFilter {
+        binding: String,
+        labels: Vec<String>,
+    },
     Exists {
         binding: String,
         entity_kind: EntityKind,
     },
     OptionalGraphApply,
     CorrelatedApply,
+    Unwind {
+        parameter: Option<String>,
+        batch_size: usize,
+    },
     MutationProgram {
         atomicity: MutationAtomicity,
     },
@@ -141,15 +176,20 @@ pub enum GraphOperator {
 impl GraphOperator {
     pub fn name(&self) -> &'static str {
         match self {
+            Self::OrderedRelationships { .. } => "OrderedRelationships",
             Self::GraphScan { .. } => "GraphScan",
+            Self::GraphRelationshipScan { .. } => "GraphRelationshipScan",
             Self::GraphSeek { .. } | Self::GraphSeekParameter { .. } => "GraphSeek",
+            Self::GraphSeekCorrelated { .. } => "GraphSeekCorrelated",
             Self::Expand { .. } => "Expand",
             Self::ExpandInto { .. } => "ExpandInto",
             Self::VariableExpand { .. } => "VariableExpand",
             Self::GraphHydrate { .. } => "GraphHydrate",
+            Self::NodeLabelFilter { .. } => "NodeLabelFilter",
             Self::Exists { .. } => "Exists",
             Self::OptionalGraphApply => "OptionalGraphApply",
             Self::CorrelatedApply => "CorrelatedApply",
+            Self::Unwind { .. } => "Unwind",
             Self::MutationProgram { .. } => "MutationProgram",
             Self::MutationSink { .. } => "MutationSink",
         }
@@ -157,7 +197,7 @@ impl GraphOperator {
 
     fn expected_inputs(&self) -> std::ops::RangeInclusive<usize> {
         match self {
-            Self::GraphScan { .. } => 0..=0,
+            Self::GraphScan { .. } | Self::GraphRelationshipScan { .. } => 0..=0,
             Self::GraphSeek { .. } | Self::GraphSeekParameter { .. } => 0..=0,
             Self::OptionalGraphApply | Self::CorrelatedApply => 2..=2,
             _ => 1..=1,
@@ -217,6 +257,27 @@ impl GraphLogicalNode {
         if let GraphOperator::GraphSeek { value_expression, .. } = &operator {
             if *value_expression as usize >= expressions.len() {
                 return internal_err!("GraphSeek value expression index {value_expression} is out of range");
+            }
+        }
+        if matches!(operator, GraphOperator::GraphSeekCorrelated { .. }) && expressions.len() != 1 {
+            return internal_err!("GraphSeekCorrelated expects one key expression");
+        }
+        if let GraphOperator::Unwind { parameter, .. } = &operator {
+            if expressions.len() != usize::from(parameter.is_none()) {
+                return internal_err!("UNWIND requires one expression or one parameter slot");
+            }
+        }
+        if let GraphOperator::OrderedRelationships {
+            lower_expression,
+            upper_expression,
+            ..
+        } = &operator
+        {
+            if [lower_expression, upper_expression]
+                .into_iter()
+                .any(|index| *index as usize >= expressions.len())
+            {
+                return internal_err!("OrderedRelationships bound expression index is out of range");
             }
         }
         if let GraphOperator::GraphSeekParameter { parameter, .. } = &operator {
@@ -393,6 +454,19 @@ pub fn graph_node(plan: &LogicalPlan) -> Option<&GraphLogicalNode> {
 /// Ensure the extension planner receives the exact expression count expected
 /// by a logical descriptor.
 pub(crate) fn validate_expressions(node: &GraphLogicalNode) -> Result<()> {
+    if let GraphOperator::OrderedRelationships {
+        lower_expression,
+        upper_expression,
+        ..
+    } = &node.operator
+    {
+        if [lower_expression, upper_expression]
+            .into_iter()
+            .any(|index| *index as usize >= node.expressions.len())
+        {
+            return internal_err!("OrderedRelationships bound expression index is out of range");
+        }
+    }
     if let GraphOperator::GraphSeek { value_expression, .. } = &node.operator {
         if *value_expression as usize >= node.expressions.len() {
             return internal_err!("GraphSeek value expression index {value_expression} is out of range");

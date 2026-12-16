@@ -324,7 +324,8 @@ fn random_bytes() -> [u8; 16] {
 
 fn build() -> report::Build {
     report::Build {
-        extension_version: env!("CARGO_PKG_VERSION").into(),
+        // Commit-stamped by `build.rs`; see there for why not `CARGO_PKG_VERSION`.
+        extension_version: env!("PG_HYDRADB_VERSION").into(),
         postgres_major: pg_sys::PG_VERSION_NUM / 10_000,
         os: std::env::consts::OS.into(),
         arch: std::env::consts::ARCH.into(),

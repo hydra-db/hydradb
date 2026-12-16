@@ -33,7 +33,9 @@ impl GraphPhysicalPlan {
             Self::RelationshipPropertyMultiSeek { .. } => "RelationshipPropertyMultiSeek",
             Self::RelationshipPropertyRangeProbe { .. } => "RelationshipPropertyRangeProbe",
             Self::RelationshipTypeProbe { .. } => "RelationshipTypeProbe",
+            Self::OrderedNeighborPage { .. } => "OrderedNeighborPage",
             Self::Expand { .. } => "ExpandExec",
+            Self::BoundRelationship { .. } => "BoundRelationshipExec",
             Self::VariableExpand { .. } => "VariableExpandExec",
             // The two join behaviours are separate operators to telemetry for
             // the same reason `EXPLAIN` names them apart: a regression in
@@ -66,8 +68,10 @@ impl GraphPhysicalPlan {
             | Self::RelationshipPropertySeek { .. }
             | Self::RelationshipPropertyMultiSeek { .. } => Vec::new(),
             Self::RelationshipPropertyRangeProbe { fallback, .. } | Self::RelationshipTypeProbe { fallback, .. } => vec![fallback],
+            Self::OrderedNeighborPage { anchor, fallback, .. } => vec![anchor, fallback],
             Self::Unwind { input, .. }
             | Self::Expand { input, .. }
+            | Self::BoundRelationship { input, .. }
             | Self::Filter { input, .. }
             | Self::Sort { input, .. }
             | Self::Skip { input, .. }
@@ -137,6 +141,13 @@ impl GraphPhysicalPlan {
                 }
                 into.insert(to.clone());
             }
+            Self::BoundRelationship {
+                from, relationship, to, ..
+            } => {
+                into.insert(from.clone());
+                into.insert(relationship.clone());
+                into.insert(to.clone());
+            }
             Self::VariableExpand {
                 input,
                 from,
@@ -165,6 +176,8 @@ impl GraphPhysicalPlan {
             | Self::Skip { .. }
             | Self::Limit { .. }
             | Self::Project { .. }
+            // Its fallback binds the same hop.
+            | Self::OrderedNeighborPage { .. }
             | Self::Finish { .. }
             | Self::SelectPaths { .. }
             | Self::BindPath { .. }

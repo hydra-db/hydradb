@@ -84,9 +84,13 @@ impl GraphShard {
                     let adjacency = self.canonical_adjacency_at(cell_id, edge_type, read_epoch).await?;
                     expand_sparse(&adjacency, starts, hops, sparse_kernel)?
                 };
+                let vertices = match starts {
+                    [start] => traversal.vertices.into_iter().filter(|vertex| vertex != start).collect(),
+                    _ => traversal.vertices,
+                };
                 return Ok(MatrixTraversalResult {
                     backend: TraversalBackend::DirectSnapshot,
-                    vertices: traversal.vertices,
+                    vertices,
                     hops,
                     base_epoch,
                     edge_visits: traversal.edge_visits,

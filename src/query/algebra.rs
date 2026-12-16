@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::QueryFailureReason;
 use crate::{
@@ -83,6 +83,46 @@ pub struct QueryBatchRelationshipMerge {
     pub metadata: EdgeMetadata,
 }
 
+#[cfg_attr(feature = "query-transport", derive(serde::Deserialize, serde::Serialize))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueryBatchConstrainedRelationshipMerge {
+    pub relationship: QueryBatchRelationshipMerge,
+    pub source_constraints: VertexMetadata,
+    pub destination_constraints: VertexMetadata,
+}
+
+#[cfg_attr(feature = "query-transport", derive(serde::Deserialize, serde::Serialize))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OwnedRelationshipTarget {
+    pub vertex: VertexId,
+    pub constraints: VertexMetadata,
+}
+
+#[cfg_attr(feature = "query-transport", derive(serde::Deserialize, serde::Serialize))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OwnedRelationshipSetRequest {
+    pub source: VertexId,
+    pub source_constraints: VertexMetadata,
+    pub edge_type: String,
+    pub owner_property: String,
+    pub owner: String,
+    pub properties: EdgeMetadata,
+    pub version: i64,
+    pub operation_id: String,
+    pub content_hash: String,
+    pub complete: bool,
+    pub targets: Vec<OwnedRelationshipTarget>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OwnedRelationshipSetResult {
+    pub applied: bool,
+    pub version: i64,
+    pub created: u64,
+    pub deleted: u64,
+    pub storage_sequence: StorageSequence,
+}
+
 /// How an upsert row lands on a vertex or relationship that already exists:
 /// the `MERGE … ON CREATE SET … ON MATCH SET …` of the writer.
 ///
@@ -148,6 +188,9 @@ impl QueryBatchMergePolicy {
 #[cfg_attr(feature = "query-transport", derive(serde::Deserialize, serde::Serialize))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QueryBatchOperation {
+    ReplaceOwnedRelationshipSet {
+        request: OwnedRelationshipSetRequest,
+    },
     /// `UNWIND $rows AS <alias> MATCH ... [WHERE ...] (SET | REMOVE)+`, run on
     /// the writer as one statement: `query` is lowered once per row with
     /// `<alias>.<field>` bound to that row, and every row's update commits
@@ -165,6 +208,19 @@ pub enum QueryBatchOperation {
     OutNeighbors {
         edge_type: String,
         sources: Vec<VertexId>,
+        source_column: QueryColumn,
+        destination_column: QueryColumn,
+    },
+    /// [`Self::OutNeighbors`] for `(a:L {id: row.f})-[:T]->(b:M)`: a source
+    /// without every one of `source_labels` has no rows, and a destination
+    /// without every one of `destination_labels` is dropped. A variant of its
+    /// own rather than optional fields on `OutNeighbors`, so a node that
+    /// predates it fails to decode it instead of returning unfiltered rows.
+    LabeledOutNeighbors {
+        edge_type: String,
+        sources: Vec<VertexId>,
+        source_labels: BTreeSet<String>,
+        destination_labels: BTreeSet<String>,
         source_column: QueryColumn,
         destination_column: QueryColumn,
     },
@@ -226,13 +282,19 @@ pub enum QueryBatchOperation {
         destination_label: String,
         merge_policy: QueryBatchMergePolicy,
     },
+    ConstrainedMergeRelationshipsBetweenLabeledVertices {
+        edge_type: String,
+        relationships: Vec<QueryBatchConstrainedRelationshipMerge>,
+        merge_policy: Option<QueryBatchMergePolicy>,
+    },
 }
 
 impl QueryBatchOperation {
     pub fn is_write(&self) -> bool {
         matches!(
             self,
-            Self::MatchMutation { .. }
+            Self::ReplaceOwnedRelationshipSet { .. }
+                | Self::MatchMutation { .. }
                 | Self::CreateEdges { .. }
                 | Self::CreateEdgesBetweenLabeledVertices { .. }
                 | Self::DeleteEdges { .. }
@@ -245,13 +307,15 @@ impl QueryBatchOperation {
                 | Self::CreateRelationshipsBetweenLabeledVertices { .. }
                 | Self::MergeRelationshipsBetweenLabeledVertices { .. }
                 | Self::GuardedMergeRelationshipsBetweenLabeledVertices { .. }
+                | Self::ConstrainedMergeRelationshipsBetweenLabeledVertices { .. }
         )
     }
 
     pub fn len(&self) -> usize {
         match self {
+            Self::ReplaceOwnedRelationshipSet { request } => request.targets.len().saturating_add(1),
             Self::MatchMutation { rows, .. } => rows.len(),
-            Self::OutNeighbors { sources, .. } => sources.len(),
+            Self::OutNeighbors { sources, .. } | Self::LabeledOutNeighbors { sources, .. } => sources.len(),
             Self::CreateEdges { edges, .. } | Self::CreateEdgesBetweenLabeledVertices { edges, .. } | Self::DeleteEdges { edges, .. } => {
                 edges.len()
             }
@@ -267,6 +331,7 @@ impl QueryBatchOperation {
             Self::CreateRelationshipsBetweenLabeledVertices { relationships, .. } => relationships.len(),
             Self::MergeRelationshipsBetweenLabeledVertices { relationships, .. }
             | Self::GuardedMergeRelationshipsBetweenLabeledVertices { relationships, .. } => relationships.len(),
+            Self::ConstrainedMergeRelationshipsBetweenLabeledVertices { relationships, .. } => relationships.len(),
         }
     }
 
@@ -352,6 +417,9 @@ pub struct QueryContext {
     /// still has to decode here.
     #[cfg_attr(feature = "query-transport", serde(default))]
     pub list_parameters: BTreeMap<String, Vec<VertexPropertyValue>>,
+    /// Composite Cypher values for the transactional engine; never persisted as graph properties.
+    #[cfg_attr(feature = "query-transport", serde(default, skip_serializing_if = "BTreeMap::is_empty"))]
+    pub query_parameters: BTreeMap<String, QueryParameterValue>,
     pub max_runtime_ms: Option<u64>,
     pub max_result_bytes: Option<u64>,
     #[cfg_attr(feature = "query-transport", serde(default, skip_serializing_if = "CypherEngineMode::is_legacy"))]
@@ -390,6 +458,7 @@ impl QueryContext {
             result_window: QueryWindow::default(),
             parameters: BTreeMap::new(),
             list_parameters: BTreeMap::new(),
+            query_parameters: BTreeMap::new(),
             max_runtime_ms: None,
             max_result_bytes: None,
             cypher_engine: CypherEngineMode::Legacy,
@@ -709,6 +778,9 @@ pub struct QueryResultSet {
     /// query reports none. Optional on the wire both ways.
     #[cfg_attr(feature = "query-transport", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub statuses: Vec<crate::GqlStatusReport>,
+    /// Boxed so read results and their async futures do not inline write-only totals.
+    #[cfg_attr(feature = "query-transport", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub mutation_counters: Option<Box<QueryMutationCounters>>,
 }
 
 impl PartialEq for QueryResultSet {
@@ -728,6 +800,7 @@ impl QueryResultSet {
             read_epoch: None,
             storage_sequence: None,
             statuses: Vec::new(),
+            mutation_counters: None,
         }
     }
 
@@ -784,6 +857,8 @@ pub struct QueryResultPage {
     /// [`QueryResultSet::statuses`]. Optional on the wire both ways.
     #[cfg_attr(feature = "query-transport", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub statuses: Vec<crate::GqlStatusReport>,
+    #[cfg_attr(feature = "query-transport", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub mutation_counters: Option<Box<QueryMutationCounters>>,
 }
 
 impl QueryResultPage {
@@ -793,6 +868,7 @@ impl QueryResultPage {
             rows,
             next_cursor,
             statuses: Vec::new(),
+            mutation_counters: None,
         }
     }
 
@@ -801,14 +877,59 @@ impl QueryResultPage {
         self.statuses = statuses;
         self
     }
+
+    pub fn with_mutation_counters(mut self, counters: Option<Box<QueryMutationCounters>>) -> Self {
+        self.mutation_counters = counters;
+        self
+    }
+}
+
+impl From<QueryResultSet> for QueryResultPage {
+    fn from(result: QueryResultSet) -> Self {
+        Self {
+            columns: result.columns,
+            rows: result.rows,
+            next_cursor: None,
+            statuses: result.statuses,
+            mutation_counters: result.mutation_counters,
+        }
+    }
+}
+
+/// A statement's existing mutation totals, preserved independently of its rows.
+/// `None` on a result means accounting is unavailable; a zero snapshot is a known no-op.
+#[cfg_attr(feature = "query-transport", derive(serde::Deserialize, serde::Serialize))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct QueryMutationCounters {
+    pub created_vertices: u64,
+    #[cfg_attr(feature = "query-transport", serde(default))]
+    pub deleted_vertices: u64,
+    pub created_edges: u64,
+    pub created_relationships: u64,
+    pub deleted_edges: u64,
+    pub updated_vertices: u64,
+    pub updated_relationships: u64,
+}
+
+impl QueryMutationCounters {
+    pub fn contains_updates(&self) -> bool {
+        self.created_vertices != 0
+            || self.deleted_vertices != 0
+            || self.created_edges != 0
+            || self.created_relationships != 0
+            || self.deleted_edges != 0
+            || self.updated_vertices != 0
+            || self.updated_relationships != 0
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct QueryMutationResult {
     pub matched_rows: u64,
-    /// Standalone vertices a `CREATE (n {...})` wrote. Relationship endpoints
-    /// are not counted here.
+    /// Vertices the engine reports as created. Legacy relationship writes do
+    /// not count their implicit endpoints here.
     pub created_vertices: u64,
+    pub deleted_vertices: u64,
     pub created_edges: u64,
     pub created_relationships: u64,
     pub deleted_edges: u64,
@@ -829,10 +950,60 @@ impl QueryMutationResult {
     /// without keeps the historical empty result. Either way the topology
     /// sequence rides along, so a caller can still wait on its own write.
     pub fn into_result_set(self) -> QueryResultSet {
+        let counters = QueryMutationCounters {
+            created_vertices: self.created_vertices,
+            deleted_vertices: self.deleted_vertices,
+            created_edges: self.created_edges,
+            created_relationships: self.created_relationships,
+            deleted_edges: self.deleted_edges,
+            updated_vertices: self.updated_vertices,
+            updated_relationships: self.updated_relationships,
+        };
         let rows = self.returned_rows.unwrap_or_else(|| QueryResultSet::new(Vec::new(), Vec::new()));
-        match self.topology_sequence {
-            Some(sequence) => rows.with_storage_sequence(sequence),
-            None => rows,
+        QueryResultSet {
+            columns: rows.columns,
+            rows: rows.rows,
+            read_epoch: rows.read_epoch,
+            storage_sequence: self.topology_sequence.or(rows.storage_sequence),
+            statuses: rows.statuses,
+            mutation_counters: Some(Box::new(counters)),
+        }
+    }
+}
+
+impl From<crate::EdgeMutationBatchResult> for QueryMutationResult {
+    fn from(result: crate::EdgeMutationBatchResult) -> Self {
+        Self {
+            created_edges: result.inserted,
+            topology_sequence: (result.inserted != 0).then_some(result.end_epoch),
+            ..Self::default()
+        }
+    }
+}
+
+impl From<crate::RelationshipImportResult> for QueryMutationResult {
+    fn from(result: crate::RelationshipImportResult) -> Self {
+        Self {
+            created_edges: result.structural_edges_inserted,
+            created_relationships: result.relationships_inserted,
+            topology_sequence: (result.structural_edges_inserted != 0).then_some(result.end_epoch),
+            ..Self::default()
+        }
+    }
+}
+
+#[cfg(feature = "datafusion-cypher-engine")]
+impl From<hydradb_graph_provider::MutationCounters> for QueryMutationResult {
+    fn from(counters: hydradb_graph_provider::MutationCounters) -> Self {
+        Self {
+            matched_rows: counters.matched,
+            created_vertices: counters.nodes_created,
+            deleted_vertices: counters.nodes_deleted,
+            created_edges: counters.relationships_created,
+            created_relationships: counters.relationships_created,
+            deleted_edges: counters.relationships_deleted,
+            updated_vertices: counters.properties_set.saturating_add(counters.properties_removed),
+            ..Self::default()
         }
     }
 }

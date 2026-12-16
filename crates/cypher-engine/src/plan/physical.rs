@@ -387,10 +387,44 @@ pub enum GraphPhysicalPlan {
         target_labels: Vec<Symbol>,
         fallback: Box<GraphPhysicalPlan>,
     },
+    /// `ORDER BY to` (the internal id) ascending over `Filter* -> Expand` with
+    /// one type and one direction, under a window. One anchor row
+    /// lists its neighbours in that order, so the page reads from the cursor
+    /// the filters put on `to` and stops at `skip + limit` rows: with
+    /// `distinct_targets`, distinct targets. `fallback` is the plan this
+    /// replaced; it runs when the anchor binds more than one row or under a seed.
+    OrderedNeighborPage {
+        anchor: Box<GraphPhysicalPlan>,
+        from: Symbol,
+        relationship: Option<Symbol>,
+        relationship_type: Symbol,
+        direction: PatternDirection,
+        to: Symbol,
+        target_labels: Vec<Symbol>,
+        /// The Filters above the hop, innermost first.
+        residuals: Vec<(hydradb_cypher_ast::operation::Operation, PhysicalExpression)>,
+        skip: Option<BoundValue>,
+        limit: BoundValue,
+        distinct_targets: bool,
+        fallback: Box<GraphPhysicalPlan>,
+    },
     Expand {
         input: Box<GraphPhysicalPlan>,
         from: Symbol,
         relationship: Option<Symbol>,
+        relationship_types: Vec<Symbol>,
+        direction: PatternDirection,
+        to: Symbol,
+        target_labels: Vec<Symbol>,
+    },
+    /// See [`crate::GraphLogicalPlan::BoundRelationship`]: the hop over an
+    /// already-bound relationship, checked between its endpoints with no
+    /// adjacency read.
+    BoundRelationship {
+        input: Box<GraphPhysicalPlan>,
+        from: Symbol,
+        source_labels: Vec<Symbol>,
+        relationship: Symbol,
         relationship_types: Vec<Symbol>,
         direction: PatternDirection,
         to: Symbol,
@@ -545,7 +579,9 @@ impl GraphPhysicalPlan {
             | Self::RelationshipPropertyMultiSeek { .. }
             | Self::RelationshipPropertyRangeProbe { .. }
             | Self::RelationshipTypeProbe { .. }
+            | Self::OrderedNeighborPage { .. }
             | Self::Expand { .. }
+            | Self::BoundRelationship { .. }
             | Self::VariableExpand { .. }
             | Self::SelectPaths { .. }
             | Self::BindPath { .. }

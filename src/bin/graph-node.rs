@@ -11,6 +11,9 @@ mod dial9_trace;
 #[path = "graph_node/listeners.rs"]
 mod listeners;
 #[allow(dead_code)]
+#[path = "graph_node/metrics.rs"]
+mod metrics;
+#[allow(dead_code)]
 #[path = "graph_node/otel_metrics.rs"]
 mod otel_metrics;
 #[allow(dead_code)]
@@ -195,7 +198,7 @@ async fn serve() -> RuntimeResult<()> {
 /// publishing into it.
 async fn boot(telemetry: &hydradb_telemetry::TelemetryGuard, metric_export_interval: Duration) -> RuntimeResult<()> {
     let config = RuntimeConfig::from_env()?;
-    tracing::info!(scope = %config.scope, "starting graph node");
+    tracing::info!(scope = %config.scope, experimental_csc_expansion = config.experimental_csc_expansion, "starting graph node");
     run_node(config, telemetry, metric_export_interval).await
 }
 
@@ -209,6 +212,10 @@ async fn run_node(
     // name is a node that runs, serves, and never appears in anyone's live set —
     // a failure with no symptom other than a warning every heartbeat interval.
     validate_node_id(&config.node_id)?;
+    // Name the SST, cache key or object part a stuck storage read waits on: a
+    // read pending past 10 s logs a warning (slatedb `stall_watch`). Off unless
+    // enabled, so tests and the indexer are unchanged.
+    slatedb::stall_watch::enable(Arc::new(slatedb_common::clock::DefaultSystemClock::new()));
     std::fs::create_dir_all(&config.data_cache_dir)?;
     let remote_store = object_store_from_env(None)?;
     let token = config.read_auth_token()?;
@@ -343,7 +350,11 @@ async fn run_node(
         .with_mutation_atomicity_policy(config.mutation_atomicity_policy);
     #[cfg(feature = "query-telemetry")]
     let service_config = match &failure_reporter {
-        Some(reporter) => service_config.with_failure_reporter(config.node_id.clone(), reporter.clone()),
+        Some(reporter) => service_config.with_failure_reporter(
+            config.node_id.clone(),
+            hydradb_telemetry::BUILD_INFO.version_string(),
+            reporter.clone(),
+        ),
         None => service_config,
     };
     let service = ClientQueryService::new(Arc::clone(&node) as Arc<dyn hydradb::QueryCellClient>, service_config)?;
@@ -377,12 +388,14 @@ async fn run_node(
     // by an image (the cell-affine read routing design, change 2).
     let routing = ObjectStoreBoltRoutingTableProvider::new(config.bolt_node_addresses.clone(), 30, placement.clone())?
         .with_read_routing(config.read_routing)
+        .with_discovery_address(config.bolt_discovery_address.clone())
         .with_writer_lease_directory(node.writer_lease_directory());
     bolt_config = bolt_config.with_routing_table_provider(Arc::new(routing));
 
     let mut http_config = HttpQueryServerConfig::default()
         .with_graceful_shutdown_timeout(config.graceful_shutdown_timeout)
-        .with_default_page_size(config.default_page_size);
+        .with_default_page_size(config.default_page_size)
+        .with_cors_origins(config.http_cors_origins.clone());
     if config.scope.is_default() {
         http_config = http_config.allow_default_namespace();
     }

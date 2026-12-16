@@ -1,5 +1,9 @@
 set shell := ["bash", "-eu", "-c"]
 
+# Recipes for test suites that are not in the public tree. The public repo does
+# not ship tests.just, so `import?` skips it there.
+import? 'tests.just'
+
 # The build environment every recipe below needs, so that `just <recipe>` works
 # on a clean checkout without anyone rediscovering these three by bisecting a
 # link error. An already-exported value always wins.
@@ -26,33 +30,8 @@ default:
 help:
     @just --list
 
-# Build the node, indexer, and stdio MCP launcher together.
-build-mcp:
-    cargo build --locked -p hydradb -p hydradb-mcp --features server-runtime,indexer-runtime --bin graph-node --bin graph-indexer --bin hydradb-mcp
-
-# Run the local node, indexer, and MCP server. Data survives restarts.
-mcp-local data_dir="/tmp/turbolay-mcp": build-mcp
-    "{{target_directory}}/debug/hydradb-mcp" --local {{quote(data_dir)}}
-
-
-# Lint the MCP adapter and local launcher.
-clippy-mcp:
-    cargo clippy --locked --all-targets -p hydradb-mcp -- -D warnings
-
-# Build the node with optional failed-query reporting.
-build-mcp-query-telemetry:
-    cargo build --locked -p hydradb -p hydradb-mcp --features server-runtime,indexer-runtime,query-telemetry --bin graph-node --bin graph-indexer --bin hydradb-mcp
-
-mcp-local-query-telemetry data_dir="/tmp/turbolay-mcp": build-mcp-query-telemetry
-    "{{target_directory}}/debug/hydradb-mcp" --local {{quote(data_dir)}}
-
 clippy-query-telemetry-runtime:
     cargo clippy --locked --all-targets --features server-runtime,indexer-runtime,query-telemetry -- -D warnings
-
-test-query-telemetry:
-    cargo test --locked --lib --features server-runtime,query-telemetry client::failure_reporting::tests
-    cargo test --locked -p hydradb-query-telemetry
-    cargo test --locked -p hydradb-query-telemetry --features receiver --bin query-telemetry-receiver
 
 # Build the independent Axum receiver for failed-query reports.
 build-query-telemetry:
@@ -67,16 +46,6 @@ clippy-query-telemetry:
 # Lint and test the usage-report format shared by GraphNode and the receiver.
 clippy-usage-report:
     cargo clippy --locked -p hydradb-usage-report -p hydradb-pg-usage-report --all-targets -- -D warnings
-
-test-usage-report:
-    cargo test --locked -p hydradb-usage-report -p hydradb-pg-usage-report
-
-# GraphNode's side of the usage report: config, collection, privacy, and the
-# first-query stamps in the query service.
-test-usage-report-node:
-    cargo test --locked --features server-runtime --bin graph-node -- usage_report config::tests::usage
-    cargo test --locked --lib --features server-runtime -- client::service::tests::first_query_outcomes client::service::tests::a_prepare_failure_stamps_the_first_failure
-
 
 test-pg-graph *args:
     cargo test --locked -p hydradb-pg-graph-core -p hydradb-pg-graph-csr -p hydradb-pg-graph-query -p hydradb-pg-usage-report {{args}}
@@ -159,6 +128,15 @@ clippy-graph-slate:
     cargo clippy --locked --all-targets -p hydradb-graph-slate -- -D warnings
     cargo clippy --locked --all-targets -p hydradb-graph-slate --all-features -- -D warnings
 
+# Lint workspace crates whose test recipes are in tests.just, so `ci` keeps
+# linting them where those tests are absent. hydradb-scope's default features
+# are linted by test-proxy.
+clippy-crates:
+    cargo clippy --locked --all-targets -p hydradb-scope --features serde -- -D warnings
+    cargo clippy --locked --all-targets -p hydradb-telemetry --features otlp -- -D warnings
+    cargo clippy --locked --all-targets -p hydradb-graph-plan -- -D warnings
+    cargo clippy --locked --all-targets -p hydradb-object-publication -- -D warnings
+
 # Lint the production runtime with both query engines compiled together.
 clippy-datafusion-runtime:
     cargo clippy --locked --all-targets --features server-runtime,experimental-cypher-engine,datafusion-cypher-engine -- -D warnings
@@ -172,9 +150,6 @@ check-datafusion:
 # Test the root integration for the DataFusion Cypher route.
 test-datafusion-root *args:
     cargo test --locked --lib --features datafusion-cypher-engine {{args}}
-
-test-datafusion-node:
-    cargo test --locked --features server-runtime,experimental-cypher-engine,datafusion-cypher-engine --bin graph-node
 
 
 
@@ -258,10 +233,6 @@ test *args:
 test-opencypher:
     cargo test --locked --features opencypher --lib -p hydradb -p hydradb-graph-slate
 
-# `--all-targets`, not `--lib`, and it is load-bearing: `--lib` builds the client
-# stack as a plain dependency, so `src/client/service/tests.rs` never sees
-# `cfg(test)` and its tests silently do not exist. Mirrors `ci.yml`'s "Test full
-# native feature set" line exactly.
 # Run all targets with every native feature enabled.
 test-native:
     cargo test --locked --all-targets --features opencypher,query-transport,query-transport-tls,query-service-discovery,public-client-protocols
@@ -277,12 +248,6 @@ test-client-protocols:
 test-chaos:
     cargo test --locked --features chaos-harness --lib
 
-# The library under this feature set is covered by test-native; this recipe is
-# the graph-node binary's own config, publisher and heartbeat tests.
-# Test the production runtime configuration, as `ci.yml` does.
-test-server-runtime:
-    cargo test --locked --features server-runtime --bin graph-node
-
 # Build the graph-node binary with the DataFusion Cypher route enabled. This is
 # intentionally a build-only harness recipe: the default runtime and indexer
 # builds remain unchanged, while integration tests can launch this exact binary
@@ -296,53 +261,18 @@ build-datafusion-node:
 build-indexer-runtime:
     cargo build --locked --features indexer-runtime --bin graph-indexer
 
-# `indexer-runtime` was reached only by compile-only recipes until this existed —
-# clippy-runtime lints it and check-all-features builds it, so the binary's seven
-# tests were compiled by `ci` and then never run. This is the only line in `ci`
-# that *executes* indexer code: the scope-discovery test and the six that pin the
-# `/metrics` rendering, including the cell and edge-type dimensions and the
-# `MAX_DIMENSIONS` cap. `--bin graph-indexer` because the binary declares
-# `required-features = ["indexer-runtime"]`, so no `--lib` or `--all-targets` line
-# anywhere else builds its test target.
-# Test the indexer runtime configuration.
-test-indexer:
-    cargo test --locked --features indexer-runtime --bin graph-indexer
-
-# The same gap test-indexer closed, one binary over: test-server-runtime omits
-# `otlp` and check-all-features only compiles it, so the graph-node binary's OTLP
-# export tests were built by `ci` and never run. They are the only tests that
-# prove an instrument reaches a collector rather than merely registering — an
-# observable instrument whose callback the SDK never invokes is silent, and
-# silence is indistinguishable from a counter that is genuinely zero. That is
-# the failure mode M1 shipped and `aa53595` was written to close, so it is worth
-# a recipe of its own rather than a feature added to the line above: the OTLP
-# tests bind a loopback socket and wait on a real export interval, and that
-# belongs in a recipe an operator can run alone.
-# Test the graph-node binary's OTLP metric export.
-test-node-otlp:
-    cargo test --locked --features server-runtime,otlp --bin graph-node
-
-# Every other recipe here is bare, so it selects the root package only; a
-# workspace member needs its own explicit `-p` line or it is never built.
-# Lint and test the placement crate.
-# The publication protocol crate: lease-owned, forward-only publication of
-# derived objects. Pure object-store logic, tested against `InMemory`.
-test-object-publication:
-    cargo clippy --locked --all-targets -p hydradb-object-publication -- -D warnings
-    cargo test --locked -p hydradb-object-publication
-
 test-placement:
     cargo clippy --locked --all-targets -p hydradb-placement -- -D warnings
     cargo test --locked -p hydradb-placement
     cargo clippy --locked --all-targets -p hydradb-placement --no-default-features -- -D warnings
     cargo test --locked -p hydradb-placement --no-default-features
 
-proxy_crates := "-p hydradb-scope -p hydradb-protocol -p hydradb-bolt-server -p turbolay-proxy-types -p turbolay-proxy-topology -p turbolay-proxy-core -p turbolay-proxy-bolt -p turbolay-proxy-http -p turbolay-proxy"
+proxy_crates := "-p hydradb-scope -p hydradb-protocol -p hydradb-bolt-server -p hydradb-proxy-types -p hydradb-proxy-topology -p hydradb-proxy-core -p hydradb-proxy-bolt -p hydradb-proxy-http -p hydradb-proxy"
 
-# The turbolay proxy and the shared crates it links. No native libraries and
+# The HydraDB proxy and the shared crates it links. No native libraries and
 # no docker, so it runs without the native toolchain. `hydradb-protocol` is
 # linted without default features too, the way the kernel builds it.
-# Lint and test the turbolay proxy.
+# Lint and test the HydraDB proxy.
 test-proxy:
     cargo clippy --locked --all-targets {{proxy_crates}} -- -D warnings
     cargo clippy --locked --all-targets -p hydradb-protocol --no-default-features -- -D warnings
@@ -352,30 +282,13 @@ test-proxy:
 # are compiled outside it.
 # Lint and test the proxy's k8s replica source and the image feature set.
 test-proxy-image:
-    cargo clippy --locked --all-targets -p turbolay-proxy-k8s -- -D warnings
-    cargo test --locked -p turbolay-proxy-k8s
-    cargo clippy --locked -p turbolay-proxy --features k8s,boringssl -- -D warnings
+    cargo clippy --locked --all-targets -p hydradb-proxy-k8s -- -D warnings
+    cargo test --locked -p hydradb-proxy-k8s
+    cargo clippy --locked -p hydradb-proxy --features k8s,boringssl -- -D warnings
 
 
 
 
-
-# Both feature sets, since the kernel builds the scope crate with `serde` only
-# under `query-transport`.
-# Lint and test the scope crate.
-test-scope:
-    cargo clippy --locked --all-targets -p hydradb-scope -- -D warnings
-    cargo clippy --locked --all-targets -p hydradb-scope --features serde -- -D warnings
-    cargo test --locked -p hydradb-scope --features serde
-
-# The telemetry crate's OTLP-only modules — the sampler, the exporter wiring and
-# the log bridge — are behind an off-by-default feature, so neither `just check`
-# nor `just test` reaches them. Without `--features otlp` the sampler is not even
-# compiled.
-# Lint and test the telemetry crate with OTLP export enabled.
-test-telemetry:
-    cargo clippy --locked --all-targets -p hydradb-telemetry --features otlp -- -D warnings
-    cargo test --locked -p hydradb-telemetry --features otlp
 
 # Generate the Neo4j grammar, lint the frontend facade, and execute its parser
 # tests. This member is deliberately separate from the root package, so no bare
@@ -401,7 +314,7 @@ tck-local:
 
 # Execute every expanded official TCK case through one production adapter.
 tck-run engine corpus report:
-    test {{quote(engine)}} = legacy -o {{quote(engine)}} = experimental
+    test {{quote(engine)}} = legacy -o {{quote(engine)}} = experimental -o {{quote(engine)}} = datafusion
     python3 query-language/shared/scripts/run_cypher_tck.py {{quote(engine)}} {{quote(corpus)}} {{quote(report)}}
 
 # Require identical shard inventories, four verdict levels, and exact policy.
@@ -412,18 +325,17 @@ tck-aggregate shards output:
 check-cypher-parser *args:
     cargo check --locked -p hydradb-cypher-parser-antlr {{args}}
 
-# Lower the shared Cypher AST into semantic graph IR and select a KV plan.
-test-graph-plan:
-    cargo clippy --locked --all-targets -p hydradb-graph-plan -- -D warnings
-    cargo test --locked -p hydradb-graph-plan
-
 # Prepare and execute selected graph plans in the isolated Cypher engine.
-test-cypher-engine *args:
+test-cypher-numeric:
+    cargo clippy --locked --all-targets -p hydradb-cypher-numeric -- -D warnings
+    cargo test --locked -p hydradb-cypher-numeric
+
+test-cypher-engine *args: test-cypher-numeric
     cargo clippy --locked --all-targets -p hydradb-cypher-engine -- -D warnings
     cargo test --locked -p hydradb-cypher-engine {{args}}
 
 # Opt-in parser/planner/GraphShard route, including Bolt/HTTP preparation and
-# graph-node runtime switch tests. The default runtime remains legacy.
+# graph-node runtime switch tests.
 test-experimental-cypher:
     cargo clippy --locked --all-targets --features server-runtime,experimental-cypher-engine -- -D warnings
     cargo test --locked --all-targets --features server-runtime,experimental-cypher-engine
@@ -457,8 +369,10 @@ native-check:
 # are deliberately absent from this list rather than deleted: running both halves
 # would pay for the same compile twice, once through rustc and once through
 # clippy-driver, for no extra coverage.
+# Recipes for test suites that are not in the public tree are in tests.just,
+# so this list does not name them.
 # Run the local CI-equivalent check set.
-ci: clippy-usage-report test-usage-report test-usage-report-node test-neo4j-oracle native-check fmt-check clippy clippy-graph-slate clippy-chaos clippy-opencypher clippy-native clippy-client-protocols clippy-runtime clippy-mcp clippy-query-telemetry clippy-query-telemetry-runtime test-query-telemetry test-placement test-scope test-proxy test-telemetry test-cypher test-graph-plan test-cypher-engine check-all-features check-client-api check-bolt-server test test-opencypher test-native test-client-protocols test-chaos test-server-runtime test-indexer test-node-otlp
+ci: clippy-usage-report test-neo4j-oracle native-check fmt-check clippy clippy-graph-slate clippy-crates clippy-chaos clippy-opencypher clippy-native clippy-client-protocols clippy-runtime clippy-query-telemetry clippy-query-telemetry-runtime test-placement test-proxy test-cypher test-cypher-engine check-all-features check-client-api check-bolt-server test test-opencypher test-native test-client-protocols test-chaos
 
 
 
@@ -541,9 +455,6 @@ inspect-falkordb-rdb dump:
 scan-falkordb-rdb root workers="":
     cargo run --locked --release -p falkordb-rdb --bin scan -- "{{root}}" {{workers}}
 
-test-falkor-dump-import:
-    cargo test --locked -p falkor-dump-import
-
 check-falkor-dump-import:
     cargo check --locked -p falkor-dump-import
 
@@ -562,9 +473,5 @@ build-falkor-dump-import:
 import-falkor-dump snapshot *args:
     cargo run --locked --release -p falkor-dump-import --bin import -- --snapshot-root "{{snapshot}}" {{args}}
 
-test-external-graph-index-verifier:
-    cargo test --locked current_graph_verifier_reads_published_external_graph_index -- --nocapture
-
-test-offline-relationship-merge-index:
-    cargo test --locked offline_relationship_merge_index_installation_validates_and_publishes -- --nocapture
-
+check-graph-provider-boundaries:
+    python3 scripts/check_graph_provider_boundaries.py

@@ -1,7 +1,8 @@
 use super::{GuardedAccess, PreparedVertexScan, VertexAccess, VertexOutput, VertexScanRequest};
 use crate::plan::access::{
     best_vertex_count, collect_ordered_window_predicate, equality_constraint, fold_conjuncts, ordered_window_operand,
-    ordered_window_restrictions, prefer_index, property_scan_constraint, property_values_estimate, OrderedWindowPredicate,
+    ordered_window_restrictions, prefer_index, property_scan_constraint, property_values_estimate, validate_bound_floats,
+    OrderedWindowPredicate,
 };
 use crate::{
     BoundValue, PhysicalBinaryOperator, PhysicalExpression, PropertyPointSet, ScalarValue, StatisticsProvider, Symbol, UnknownStatistics,
@@ -128,10 +129,12 @@ fn plan_ranked_node_scan(
     // A range on a property an equality already restricts reads at least the
     // equality's entries, so only the equality is offered for it.
     let mut range_properties = Vec::new();
-    for conjunct in &conjuncts {
-        if let Some(property) = range_comparison_property(conjunct, binding) {
-            if !equality_properties.contains(&property) && !range_properties.contains(&property) {
-                range_properties.push(property);
+    if crate::plan::total_condition(predicate) {
+        for conjunct in &conjuncts {
+            if let Some(property) = range_comparison_property(conjunct, binding) {
+                if !equality_properties.contains(&property) && !range_properties.contains(&property) {
+                    range_properties.push(property);
+                }
             }
         }
     }
@@ -140,7 +143,9 @@ fn plan_ranked_node_scan(
         // is one candidate with both ends set.
         let mut window = OrderedWindowPredicate::default();
         let mut residual = Vec::new();
-        collect_ordered_window_predicate(predicate, binding, &property, &mut window, &mut residual);
+        if collect_ordered_window_predicate(predicate, binding, &property, &mut window, &mut residual).is_err() {
+            return None;
+        }
         if window.lower.is_none() && window.upper.is_none() {
             continue;
         }
@@ -168,6 +173,7 @@ fn plan_ranked_node_scan(
     // worse than today.
     let fallback = || {
         let request = VertexScanRequest {
+            lookup_ids: None,
             binding: binding.clone(),
             labels: labels.to_vec(),
             predicates: vec![predicate.clone()],
@@ -439,13 +445,26 @@ fn normalize_vertex_ids(values: impl IntoIterator<Item = BoundValue>) -> Vec<Bou
 }
 
 fn vertex_id(value: &BoundValue) -> Option<u64> {
-    let ScalarValue::Integer(value) = value.value else {
-        return None;
-    };
-    u64::try_from(value).ok()
+    crate::model::vertex_id_from_scalar(&value.value)
 }
 
 pub(super) fn prepare_access(request: &VertexScanRequest, statistics: &dyn StatisticsProvider) -> VertexAccess {
+    if let Some(values) = &request.lookup_ids {
+        return VertexAccess::IdPoints { values: values.clone() };
+    }
+    if request.predicates.iter().any(|predicate| validate_bound_floats(predicate).is_err()) {
+        let identity = if statistics.ranks_access_candidates() {
+            fold_conjuncts(request.predicates.clone()).and_then(|predicate| identity_constraint(&predicate))
+        } else {
+            request.predicates.first().and_then(identity_constraint)
+        };
+        if let Some((binding, value)) = identity {
+            if binding == request.binding {
+                return VertexAccess::IdPoint { value };
+            }
+        }
+        return fallback_scan(&request.binding, &request.labels, statistics);
+    }
     if let Some(ordered) = ordered_access(request) {
         return VertexAccess::OrderedProperty(Box::new(ordered));
     }
@@ -465,10 +484,83 @@ pub(super) fn prepare_access(request: &VertexScanRequest, statistics: &dyn Stati
             }
         }
     }
-    match request.predicates.first() {
+    let access = match request.predicates.first() {
         Some(predicate) => legacy_node_scan_access(&request.binding, &request.labels, predicate, statistics),
         None => fallback_scan(&request.binding, &request.labels, statistics),
+    };
+    if statistics.ranks_access_candidates() {
+        return bounded_presence_scan(request, access, statistics);
     }
+    access
+}
+
+/// Walk a bounded range before the `property-presence` plan it would
+/// otherwise run, when planning with ranking statistics.
+///
+/// Statistics measure numeric domains only, so a string range is never a
+/// ranked candidate (`a_string_bound_is_not_a_range_candidate`) and the plan
+/// falls through to here. When that plan is `property-presence` -- read every
+/// entry the property holds, then filter -- and the predicates bound the same
+/// property, the range names the slice of the index it needs: the
+/// chunk-existence probe `c.chunk_id >= $lo AND c.chunk_id < $hi LIMIT 1`
+/// read every `chunk_id` entry and failed the candidate cap on a large
+/// tenant. The walk reads at most the range read limit and declines to that
+/// exact presence plan when the range is wider, so nothing reads more than it
+/// did. Every other plan, and planning without statistics, are untouched.
+///
+/// Whether to walk depends only on the plan and the predicate, never on what
+/// statistics count: a property sampled past its exact cap has no count, and
+/// requiring one sent the probe back to reading every entry. The
+/// count only labels the plan, through [`range_walk_estimate`].
+fn bounded_presence_scan(request: &VertexScanRequest, access: VertexAccess, statistics: &dyn StatisticsProvider) -> VertexAccess {
+    // 1. Only a plan that would read every entry of the property is replaced.
+    let VertexAccess::PropertyPresence { property } = &access else {
+        return access;
+    };
+    let Some(predicate) = fold_conjuncts(request.predicates.clone()) else {
+        return access;
+    };
+    // 2. The predicate cannot raise. The presence plan hands every entry to
+    // the filter, which evaluates each conjunct eagerly; narrowing first
+    // would skip rows a fallible conjunct (`1 / 0 = 0`) raises on, turning
+    // an error into an answer. Only an all-total predicate is narrowed, as
+    // for every other rewrite that shrinks a filter's input.
+    if !crate::plan::total_condition(&predicate) {
+        return access;
+    }
+    // 3. The predicate bounds the property in one window: `p >= a AND p < b`,
+    // or either half. An `OR` or `NOT` of ranges has none.
+    let mut window = OrderedWindowPredicate::default();
+    let mut residual = Vec::new();
+    if collect_ordered_window_predicate(&predicate, &request.binding, property, &mut window, &mut residual).is_err() {
+        return access;
+    }
+    if window.lower.is_none() && window.upper.is_none() {
+        return access;
+    }
+    // Walk the window, and past the read limit decline to the presence plan.
+    VertexAccess::Range {
+        property: property.clone(),
+        lower: window.lower,
+        upper: window.upper,
+        estimated_rows: range_walk_estimate(&request.labels, property, statistics),
+        read_limit: range_read_limit(RANGE_SEEK_MAX_READ_LIMIT),
+        fallback: Box::new(PreparedVertexScan::new(request.clone(), access, statistics)),
+    }
+}
+
+/// The rows a bounded walk is expected to read, for EXPLAIN and estimate
+/// tracking only: the walk is chosen and limited without it.
+///
+/// Statistics cannot say what share of a property's entries falls inside a
+/// string window, so the estimate is every entry the property holds, held
+/// under the read limit. A property they do not count -- sampled past its
+/// exact cap, or absent from the object -- is estimated at the read limit.
+fn range_walk_estimate(labels: &[Symbol], property: &Symbol, statistics: &dyn StatisticsProvider) -> u64 {
+    statistics
+        .property_statistics(labels, property)
+        .and_then(|stats| stats.non_null_count)
+        .map_or(RANGE_SEEK_MAX_READ_LIMIT, |entries| entries.min(RANGE_SEEK_MAX_READ_LIMIT))
 }
 
 pub(super) fn ordered_property<'a>(binding: &Symbol, ordering: &'a [crate::PhysicalSort]) -> Option<&'a Symbol> {
@@ -506,6 +598,12 @@ fn ordered_access(request: &VertexScanRequest) -> Option<super::OrderedVertexSto
     let first = window_request.ordering.first()?;
     let predicate = fold_conjuncts(request.predicates.clone())?;
     let (window, residual) = ordered_window_restrictions(predicate, &request.binding, property)?;
+    if residual
+        .as_ref()
+        .is_some_and(|residual| crate::execute::row_reads(residual, &|read| read != &request.binding))
+    {
+        return None;
+    }
     Some(super::OrderedVertexStorageAccess {
         property: property.clone(),
         direction: first.direction,

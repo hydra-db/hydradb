@@ -29,12 +29,12 @@ use crate::query::coordination::{
 #[cfg(feature = "experimental-cypher-engine")]
 use crate::query::experimental_cypher::{experimental_query_columns, prepare_experimental_cypher};
 use crate::query::gds_procedure::{is_gds_call, parse_gds_procedure_with_query_parameters};
+use crate::query::native_procedure::parse_native_procedure_columns;
 use crate::query::opencypher::{
     classify_opencypher_query_access, opencypher_query_fingerprint, parse_opencypher_mutation_query_with_list_parameters,
-    parse_opencypher_row_query_with_list_parameters, parse_opencypher_unwind_batch, OpenCypherQueryAccess, ParsedUnwindBatchKind,
-    ParsedUnwindConstraintValue, ParsedUnwindVertexConstraints,
+    parse_opencypher_row_query_with_list_parameters, parse_opencypher_unwind_batch, unwind_batch_refusal_reason, OpenCypherQueryAccess,
+    ParsedUnwindBatchKind, ParsedUnwindConstraintValue, ParsedUnwindVertexConstraints,
 };
-use crate::query::path_procedure::parse_native_procedure_columns;
 use crate::{
     validate_component, AtomicDurationHistogram, CypherEngineMode, DurationHistogramSnapshot, EdgeMetadata, GraphError, GraphId,
     GraphScope, MutationAtomicityPolicy, NamespaceId, NamespacePath, QueryBatchEdge, QueryBatchIsolatedVertex, QueryBatchMergePolicy,
@@ -79,7 +79,7 @@ pub trait ClientDatabaseResolver: Send + Sync {
 
 /// Resolves the Bolt database name to a scope under one root target. The name
 /// format and its parse live in `hydradb_scope::database`, shared with the
-/// turbolay proxy so both resolve a name to the same scope.
+/// HydraDB proxy so both resolve a name to the same scope.
 #[derive(Clone)]
 pub struct HierarchicalClientDatabaseResolver {
     base_database: DatabaseName,
@@ -111,19 +111,27 @@ impl ClientDatabaseResolver for HierarchicalClientDatabaseResolver {
         let Some(database) = database else {
             return Ok(self.root_target.clone());
         };
-        let database = database_name(database)?;
-        if database == self.base_database {
-            return Ok(self.root_target.clone());
-        }
-        self.scoped_target(&database)
+        let resolved = hydradb_scope::database::requested_database_name(database)
+            .map_err(GraphError::from)
+            .and_then(|database| {
+                if database == self.base_database {
+                    Ok(self.root_target.clone())
+                } else {
+                    self.scoped_target(&database)
+                }
+            });
+        resolved.map_err(|error| with_default_database(error, Some(&self.base_database)))
     }
 }
 
-fn unknown_graph_database(database: &str) -> GraphError {
-    GraphError::UnsupportedQuery {
-        reason: QueryFailureReason::InvalidRequest,
-        dialect: "ClientProtocol",
-        feature: format!("unknown graph database {database}"),
+/// Name the server's default database in an unknown-database refusal.
+fn with_default_database(error: GraphError, default_database: Option<&DatabaseName>) -> GraphError {
+    match error {
+        GraphError::UnknownDatabase { database, .. } => GraphError::UnknownDatabase {
+            database,
+            default_database: default_database.map(DatabaseName::to_string),
+        },
+        error => error,
     }
 }
 
@@ -155,8 +163,8 @@ pub(crate) struct ScopeTenant {
 /// and from the Bolt page spans, which hold even less.
 ///
 /// A root namespace deeper than one segment would shift both positions. None is
-/// configured: `GRAPH_NAMESPACE` is a single segment in `charts/hydradb`, in
-/// `scripts/deploy_single_node_k3s.sh` and in `scripts/runtime_smoke.sh`, and
+/// configured: `GRAPH_NAMESPACE` is a single segment in the README examples and
+/// in `scripts/runtime_smoke.sh`, and
 /// the HTTP `x-graph-namespace` header carries the same three-segment path Bolt
 /// encodes into its database name. A deeper root does not misreport a tenant as
 /// some *other* tenant — it reports a namespace segment that is not one — but
@@ -255,17 +263,18 @@ impl StaticClientDatabaseResolver {
 impl ClientDatabaseResolver for StaticClientDatabaseResolver {
     fn resolve_database(&self, database: Option<&str>) -> Result<ClientQueryTarget> {
         let database = match database {
-            Some(database) => database_name(database)?,
+            Some(database) => hydradb_scope::database::requested_database_name(database)
+                .map_err(|error| with_default_database(error.into(), self.default_database.as_ref()))?,
             None => self.default_database.clone().ok_or_else(|| GraphError::UnsupportedQuery {
                 reason: QueryFailureReason::InvalidRequest,
                 dialect: "ClientProtocol",
                 feature: "no default graph database is configured".to_string(),
             })?,
         };
-        self.targets
-            .get(&database)
-            .cloned()
-            .ok_or_else(|| unknown_graph_database(database.as_str()))
+        self.targets.get(&database).cloned().ok_or_else(|| GraphError::UnknownDatabase {
+            database: database.to_string(),
+            default_database: self.default_database.as_ref().map(DatabaseName::to_string),
+        })
     }
 }
 
@@ -626,6 +635,11 @@ pub struct ClientQueryServiceConfig {
     pub failure_reporter: Option<QueryFailureReporter>,
     #[cfg(feature = "query-telemetry")]
     pub node_id: String,
+    /// Reported as `server_version` on every query-failure event. The binary
+    /// passes the commit-stamped build version; `CARGO_PKG_VERSION` alone reads
+    /// `0.1.0` for every build and cannot tell two deploys apart.
+    #[cfg(feature = "query-telemetry")]
+    pub server_version: String,
     pub auth_policy: QueryTransportAuthPolicy,
     pub scope_authorizer: Arc<dyn QueryTransportScopeAuthorizer>,
     pub namespace_quotas: QueryTransportNamespaceQuotas,
@@ -654,6 +668,8 @@ impl ClientQueryServiceConfig {
             failure_reporter: None,
             #[cfg(feature = "query-telemetry")]
             node_id: "embedded".to_string(),
+            #[cfg(feature = "query-telemetry")]
+            server_version: env!("CARGO_PKG_VERSION").to_string(),
             auth_policy: config.auth_policy.clone(),
             scope_authorizer: Arc::clone(&config.scope_authorizer),
             namespace_quotas: config.namespace_quotas.clone(),
@@ -679,8 +695,14 @@ impl ClientQueryServiceConfig {
     }
 
     #[cfg(feature = "query-telemetry")]
-    pub fn with_failure_reporter(mut self, node_id: impl Into<String>, reporter: QueryFailureReporter) -> Self {
+    pub fn with_failure_reporter(
+        mut self,
+        node_id: impl Into<String>,
+        server_version: impl Into<String>,
+        reporter: QueryFailureReporter,
+    ) -> Self {
         self.node_id = node_id.into();
+        self.server_version = server_version.into();
         self.failure_reporter = Some(reporter);
         self
     }
@@ -813,7 +835,7 @@ pub struct ClientQueryMetricsSnapshot {
     /// of them is alertable without it: "forty waits polled" is a fleet at rest
     /// or a fleet on fire depending on whether forty-one waits happened or four
     /// hundred thousand did. Change 4 of
-    /// the cell-affine read routing design asks for the pair
+    /// `docs/plans/2026-08-21-cell-affine-read-routing.md` asks for the pair
     /// for exactly this reason.
     ///
     /// It restates [`Self::bookmark_wait_latency`]'s `count()`, and does so
@@ -834,7 +856,7 @@ pub struct ClientQueryMetricsSnapshot {
     /// window where it should, and it goes and stays non-zero if reads drift
     /// back onto non-owners — which is the regression this exists to make
     /// visible without re-deriving
-    /// it from prepare-duration averages.
+    /// `docs/2026-08-21-read-path-30s-timeout-findings.md`.
     pub bookmark_waits_polled: u64,
     /// Waits that ran out of `max_bookmark_wait_ms` and returned
     /// `SnapshotAhead`.
@@ -1572,9 +1594,9 @@ impl ClientQueryService {
     ///
     /// # What is measured here, and why it is measured here
     ///
-    /// Until change 4 of the cell-affine read routing design
+    /// Until change 4 of `docs/plans/2026-08-21-cell-affine-read-routing.md`
     /// this span was the *only* record of the wait, and a span is a sample: the
-    /// 17-38s waits seen on the read path were
+    /// 17-38s waits in `docs/2026-08-21-read-path-30s-timeout-findings.md` were
     /// found by inferring them out of `graph_client_prepare_duration`, an
     /// average over every prepare. The three instruments below turn that
     /// inference into a measurement — a duration histogram, a count of the
@@ -1793,8 +1815,8 @@ impl ClientQueryService {
         // it was measured against.
         tracing::Span::current().record("runtime_limit_ms", runtime_limit_ms);
         #[cfg(feature = "datafusion-cypher-engine")]
-        let datafusion_parameters = if cypher_engine == CypherEngineMode::DataFusion {
-            let (scalar_parameters, list_parameters) = split_query_parameters(&request.parameters)?;
+        let datafusion_parameters = if cypher_engine == CypherEngineMode::DataFusion && !native_mutation_batch_query(&request.query)? {
+            let (scalar_parameters, list_parameters) = split_flat_parameters(&request.parameters, true)?;
             let prepared = self
                 .prepare_datafusion_query_admitted(
                     session,
@@ -1822,7 +1844,7 @@ impl ClientQueryService {
                 (action, None, scalar_parameters, list_parameters)
             } else {
                 let action = self.authorize_query(session, &request, cypher_engine, mutation_atomicity_policy)?;
-                let (batch_operation, (scalar_parameters, list_parameters)) = self.prepare_transport_parameters(&request)?;
+                let (batch_operation, (scalar_parameters, list_parameters)) = self.prepare_transport_parameters(&request, cypher_engine)?;
                 (action, batch_operation, scalar_parameters, list_parameters)
             };
         if batch_operation
@@ -1838,7 +1860,12 @@ impl ClientQueryService {
             enforce_limit("client_query_batch_items", operation.len(), self.inner.config.max_parameters)?;
         }
         let estimated_bytes = memory_estimates::request(&request)
-            .saturating_add(memory_estimates::bound(&scalar_parameters, &list_parameters))
+            .saturating_add(memory_estimates::context_parameters(
+                &request,
+                cypher_engine,
+                &scalar_parameters,
+                &list_parameters,
+            ))
             .saturating_add(memory_estimates::batch(&batch_operation));
         let key = client_query_key(session, &request);
         let (generation, cancellation_token) = self.begin_query(key.clone()).await?;
@@ -1853,7 +1880,15 @@ impl ClientQueryService {
                 action == QueryTransportAction::Write,
                 async {
                     #[cfg(feature = "datafusion-cypher-engine")]
-                    if cypher_engine != CypherEngineMode::DataFusion {
+                    if cypher_engine != CypherEngineMode::DataFusion
+                        || matches!(
+                            &batch_operation,
+                            Some(
+                                QueryBatchOperation::ReplaceOwnedRelationshipSet { .. }
+                                    | QueryBatchOperation::ConstrainedMergeRelationshipsBetweenLabeledVertices { .. }
+                            )
+                        )
+                    {
                         self.validate_bookmark(&request).await?;
                     }
                     #[cfg(not(feature = "datafusion-cypher-engine"))]
@@ -1861,7 +1896,7 @@ impl ClientQueryService {
                     self.refresh_strong_read(&request, action, &cancellation_token).await?;
                     let _context_memory = MemoryDiagnosticGuard::new(
                         MemoryStage::ClientContextParameters,
-                        memory_estimates::bound(&scalar_parameters, &list_parameters),
+                        memory_estimates::context_parameters(&request, cypher_engine, &scalar_parameters, &list_parameters),
                     );
                     let mut context = query_context(
                         session,
@@ -1869,8 +1904,8 @@ impl ClientQueryService {
                         scalar_parameters.clone(),
                         list_parameters.clone(),
                         cancellation_token.clone(),
+                        cypher_engine,
                     )
-                    .with_cypher_engine(cypher_engine)
                     .with_mutation_atomicity_policy(mutation_atomicity_policy);
                     if action == QueryTransportAction::Read {
                         context.read_epoch = None;
@@ -1893,6 +1928,13 @@ impl ClientQueryService {
                         if action == QueryTransportAction::Write
                             && mutation_atomicity_policy == MutationAtomicityPolicy::Statement
                             && !datafusion_supports_statement_atomicity(cypher_engine)
+                            && !matches!(
+                                &batch_operation,
+                                Some(
+                                    QueryBatchOperation::ReplaceOwnedRelationshipSet { .. }
+                                        | QueryBatchOperation::ConstrainedMergeRelationshipsBetweenLabeledVertices { .. }
+                                )
+                            )
                         {
                             return Err(statement_atomicity_not_supported());
                         }
@@ -2050,7 +2092,12 @@ impl ClientQueryService {
             .max_runtime_ms
             .expect("prepared client queries have a normalized runtime limit");
         let estimated_bytes = memory_estimates::request(&request)
-            .saturating_add(memory_estimates::bound(&scalar_parameters, &list_parameters))
+            .saturating_add(memory_estimates::context_parameters(
+                &request,
+                cypher_engine,
+                &scalar_parameters,
+                &list_parameters,
+            ))
             .saturating_add(memory_estimates::batch(&batch_operation));
         let key = client_query_key(session, &request);
         let (generation, cancellation_token) = self.begin_query(key.clone()).await?;
@@ -2069,7 +2116,7 @@ impl ClientQueryService {
                     }
                     let _context_memory = MemoryDiagnosticGuard::new(
                         MemoryStage::ClientContextParameters,
-                        memory_estimates::bound(&scalar_parameters, &list_parameters),
+                        memory_estimates::context_parameters(&request, cypher_engine, &scalar_parameters, &list_parameters),
                     );
                     let mut context = query_context(
                         session,
@@ -2077,8 +2124,8 @@ impl ClientQueryService {
                         scalar_parameters.clone(),
                         list_parameters.clone(),
                         cancellation_token.clone(),
+                        cypher_engine,
                     )
-                    .with_cypher_engine(cypher_engine)
                     .with_mutation_atomicity_policy(mutation_atomicity_policy);
                     context.max_runtime_ms = request.max_runtime_ms;
                     context.cancellation_token = Some(cancellation_token.clone());
@@ -2102,11 +2149,13 @@ impl ClientQueryService {
                             .await;
                     }
                     #[cfg(feature = "datafusion-cypher-engine")]
-                    let replayed_result = self
-                        .inner
-                        .client
-                        .resolve_datafusion_statement_receipt(context.clone(), &request.query)
-                        .await?;
+                    let replayed_result = crate::core::stage_watch::watched(
+                        "statement_receipt",
+                        self.inner
+                            .client
+                            .resolve_datafusion_statement_receipt(context.clone(), &request.query),
+                    )
+                    .await?;
                     #[cfg(not(feature = "datafusion-cypher-engine"))]
                     let replayed_result: Option<QueryResultSet> = None;
                     if let Some(result) = replayed_result {
@@ -2115,7 +2164,7 @@ impl ClientQueryService {
                         let bookmark = self.bookmark_after(&request, action, storage_sequence).await?;
                         return Ok(ClientQueryPage {
                             query_id: request.query_id.clone(),
-                            page: QueryResultPage::new(result.columns, result.rows, None),
+                            page: result.into(),
                             read_epoch,
                             bookmark,
                         });
@@ -2123,16 +2172,30 @@ impl ClientQueryService {
                     if action == QueryTransportAction::Write
                         && mutation_atomicity_policy == MutationAtomicityPolicy::Statement
                         && !datafusion_supports_statement_atomicity(cypher_engine)
+                        && !matches!(
+                            &batch_operation,
+                            Some(
+                                QueryBatchOperation::ReplaceOwnedRelationshipSet { .. }
+                                    | QueryBatchOperation::ConstrainedMergeRelationshipsBetweenLabeledVertices { .. }
+                            )
+                        )
                     {
                         return Err(statement_atomicity_not_supported());
                     }
                     let page = match batch_operation {
-                        Some(operation) => self.inner.client.execute_batch_page(context, operation, None, page_size).await?,
+                        Some(operation) => {
+                            crate::core::stage_watch::watched(
+                                "write_execute",
+                                self.inner.client.execute_batch_page(context, operation, None, page_size),
+                            )
+                            .await?
+                        }
                         None => {
-                            self.inner
-                                .client
-                                .execute_cypher_rows_page(context, &request.query, None, page_size)
-                                .await?
+                            crate::core::stage_watch::watched(
+                                "write_execute",
+                                self.inner.client.execute_cypher_rows_page(context, &request.query, None, page_size),
+                            )
+                            .await?
                         }
                     };
                     let bookmark = self.bookmark_after(&request, action, None).await?;
@@ -2202,19 +2265,19 @@ impl ClientQueryService {
         tracing::Span::current().record("runtime_limit_ms", runtime_limit_ms);
         let (batch_operation, (scalar_parameters, list_parameters)) = {
             #[cfg(feature = "datafusion-cypher-engine")]
-            if cypher_engine == CypherEngineMode::DataFusion {
-                (None, split_query_parameters(&request.parameters)?)
+            if cypher_engine == CypherEngineMode::DataFusion && !native_mutation_batch_query(&request.query)? {
+                (None, split_flat_parameters(&request.parameters, true)?)
             } else {
-                self.prepare_transport_parameters(&request)?
+                self.prepare_transport_parameters(&request, cypher_engine)?
             }
             #[cfg(not(feature = "datafusion-cypher-engine"))]
             {
-                self.prepare_transport_parameters(&request)?
+                self.prepare_transport_parameters(&request, cypher_engine)?
             }
         };
 
         #[cfg(feature = "datafusion-cypher-engine")]
-        let datafusion_prepared = if cypher_engine == CypherEngineMode::DataFusion {
+        let datafusion_prepared = if cypher_engine == CypherEngineMode::DataFusion && !native_mutation_batch_query(&request.query)? {
             let prepared = self
                 .prepare_datafusion_query_admitted(
                     session,
@@ -2247,7 +2310,7 @@ impl ClientQueryService {
         // Bookmark waits can open scoped readers too. Never perform them until
         // the statement's required grant has been checked.
         #[cfg(feature = "datafusion-cypher-engine")]
-        if cypher_engine != CypherEngineMode::DataFusion {
+        if cypher_engine != CypherEngineMode::DataFusion || native_mutation_batch_query(&request.query)? {
             self.validate_bookmark(&request).await?;
         }
         #[cfg(not(feature = "datafusion-cypher-engine"))]
@@ -2353,7 +2416,12 @@ impl ClientQueryService {
             memory_diagnostic: MemoryDiagnosticGuard::new(
                 MemoryStage::ClientPrepared,
                 memory_estimates::request(&request)
-                    .saturating_add(memory_estimates::bound(&scalar_parameters, &list_parameters))
+                    .saturating_add(memory_estimates::context_parameters(
+                        &request,
+                        cypher_engine,
+                        &scalar_parameters,
+                        &list_parameters,
+                    ))
                     .saturating_add(memory_estimates::batch(&batch_operation)),
             ),
             request,
@@ -2399,13 +2467,16 @@ impl ClientQueryService {
             read_epoch: _,
             storage_sequence: _,
             statuses,
+            mutation_counters,
         } = result;
         let mut remaining = VecDeque::from(rows);
         let page_rows = take_cursor_rows(&mut remaining, page_size);
         if remaining.is_empty() {
             return Ok(ClientQueryPage {
                 query_id: request.query_id.clone(),
-                page: QueryResultPage::new(columns, page_rows, None).with_statuses(statuses),
+                page: QueryResultPage::new(columns, page_rows, None)
+                    .with_statuses(statuses)
+                    .with_mutation_counters(mutation_counters),
                 read_epoch,
                 bookmark,
             });
@@ -2442,7 +2513,9 @@ impl ClientQueryService {
         self.inner.cursor_buffer_bytes.store(next_bytes, Ordering::Relaxed);
         Ok(ClientQueryPage {
             query_id: request.query_id.clone(),
-            page: QueryResultPage::new(columns, page_rows, Some(QueryCursorToken::new(cursor_id))).with_statuses(statuses),
+            page: QueryResultPage::new(columns, page_rows, Some(QueryCursorToken::new(cursor_id)))
+                .with_statuses(statuses)
+                .with_mutation_counters(mutation_counters),
             read_epoch,
             bookmark,
         })
@@ -2611,30 +2684,10 @@ impl ClientQueryService {
             {
                 match classify_opencypher_query_access(&request.query)? {
                     OpenCypherQueryAccess::Read => {
-                        // A read UNWIND batch is not this engine's to plan:
-                        // `prepare_transport_parameters` hands it to the batch
-                        // path a step later, as it does on the legacy engine.
-                        // It is refused here in two ways -- rows the sidecar
-                        // split will not take, and an empty list that splits
-                        // cleanly but leaves the planner an UNWIND it cannot
-                        // parse -- so both refusals ask the same question.
-                        // Asking only on a refusal keeps the batch parse off
-                        // every other read, which pays for it in prepare.
-                        let refusal_stands = |error: GraphError| -> Result<()> {
-                            match parse_opencypher_unwind_batch(&request.query)? {
-                                Some(_) => Ok(()),
-                                None => Err(error),
+                        if let Some((parameters, lists)) = experimental_read_parameters(request)? {
+                            if parse_native_procedure_columns(&request.query)?.is_none() {
+                                prepare_experimental_cypher(&request.query, &parameters, &lists)?;
                             }
-                        };
-                        match split_query_parameters(&request.parameters) {
-                            Ok((parameters, lists)) => {
-                                if parse_native_procedure_columns(&request.query)?.is_none() {
-                                    if let Err(error) = prepare_experimental_cypher(&request.query, &parameters, &lists) {
-                                        refusal_stands(error)?;
-                                    }
-                                }
-                            }
-                            Err(error) => refusal_stands(error)?,
                         }
                         QueryTransportAction::Read
                     }
@@ -2655,7 +2708,29 @@ impl ClientQueryService {
         Ok(action)
     }
 
-    fn prepare_transport_parameters(&self, request: &ClientQueryRequest) -> Result<(Option<QueryBatchOperation>, BoundQueryParameters)> {
+    fn prepare_transport_parameters(
+        &self,
+        request: &ClientQueryRequest,
+        cypher_engine: CypherEngineMode,
+    ) -> Result<(Option<QueryBatchOperation>, BoundQueryParameters)> {
+        if crate::query::owned_relationships::is_owned_relationship_set_call(&request.query)? {
+            return Ok((
+                Some(QueryBatchOperation::ReplaceOwnedRelationshipSet {
+                    request: crate::query::owned_relationships::resolve(&request.parameters)?,
+                }),
+                (BTreeMap::new(), BTreeMap::new()),
+            ));
+        }
+        #[cfg(feature = "experimental-cypher-engine")]
+        if cypher_engine == CypherEngineMode::Experimental
+            && classify_opencypher_query_access(&request.query)? == OpenCypherQueryAccess::Read
+        {
+            if let Some(parameters) = experimental_read_parameters(request)? {
+                return Ok((None, parameters));
+            }
+        }
+        #[cfg(not(feature = "experimental-cypher-engine"))]
+        let _ = cypher_engine;
         match parse_opencypher_unwind_batch(&request.query)? {
             // An UNWIND batch consumes its list itself, so nothing reaches the
             // sidecar on that path.
@@ -2664,7 +2739,7 @@ impl ClientQueryService {
                 (BTreeMap::new(), BTreeMap::new()),
             )),
             None => {
-                let (scalars, lists) = split_query_parameters(&request.parameters)?;
+                let (scalars, lists) = split_unwind_query_parameters(&request.query, &request.parameters)?;
                 Ok((None, (scalars, lists)))
             }
         }
@@ -2698,16 +2773,20 @@ impl ClientQueryService {
 
         let key = client_query_key(session, request);
         let (generation, cancellation_token) = self.begin_query(key.clone()).await?;
-        let estimated_bytes =
-            memory_estimates::request(request).saturating_add(memory_estimates::bound(scalar_parameters, list_parameters));
+        let estimated_bytes = memory_estimates::request(request).saturating_add(memory_estimates::context_parameters(
+            request,
+            CypherEngineMode::DataFusion,
+            scalar_parameters,
+            list_parameters,
+        ));
         let context = query_context(
             session,
             request,
             scalar_parameters.clone(),
             list_parameters.clone(),
             cancellation_token.clone(),
+            CypherEngineMode::DataFusion,
         )
-        .with_cypher_engine(CypherEngineMode::DataFusion)
         .with_mutation_atomicity_policy(mutation_atomicity_policy);
 
         self.run_query_with_timeout(
@@ -3062,9 +3141,11 @@ impl ClientQueryService {
     ) {
         #[cfg(feature = "query-telemetry")]
         if let (Some(reporter), Some(observation)) = (&self.inner.config.failure_reporter, observation) {
-            reporter.report(FailureObservation::retained_bytes(request, &self.inner.config.node_id), || {
-                observation.failed(request, &self.inner.config.node_id, stage, error)
-            });
+            let config = &self.inner.config;
+            reporter.report(
+                FailureObservation::retained_bytes(request, &config.node_id, &config.server_version),
+                || observation.failed(request, &config.node_id, &config.server_version, stage, error),
+            );
         }
         #[cfg(not(feature = "query-telemetry"))]
         let _ = (request, stage, error, observation);
@@ -3299,6 +3380,7 @@ fn query_context(
     parameters: BTreeMap<String, VertexPropertyValue>,
     list_parameters: BTreeMap<String, Vec<VertexPropertyValue>>,
     cancellation_token: QueryCancellationToken,
+    cypher_engine: CypherEngineMode,
 ) -> QueryContext {
     let mutation_idempotency_key = match request.mutation_idempotency_key.as_ref() {
         Some(ClientMutationIdempotencyKey::ServerGenerated(value)) => value.clone(),
@@ -3311,7 +3393,17 @@ fn query_context(
         .with_parameters(parameters)
         .with_list_parameters(list_parameters)
         .with_cancellation_token(cancellation_token)
-        .as_session_user(session.principal().as_str());
+        .as_session_user(session.principal().as_str())
+        .with_cypher_engine(cypher_engine);
+    #[cfg(feature = "datafusion-cypher-engine")]
+    if cypher_engine == CypherEngineMode::DataFusion {
+        context.query_parameters = request
+            .parameters
+            .iter()
+            .filter(|(key, _)| !context.parameters.contains_key(*key) && !context.list_parameters.contains_key(*key))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+    }
     if let Some(read_epoch) = request.read_epoch {
         context = context.at_epoch(read_epoch);
     }
@@ -3356,7 +3448,25 @@ fn bind_gds_call_parameters(request: &mut ClientQueryRequest) -> Result<()> {
     Ok(())
 }
 
+/// Scalar inputs stay experimental. Only a recognized legacy read batch may
+/// consume composite parameters; `None` selects that existing batch route.
+#[cfg(feature = "experimental-cypher-engine")]
+fn experimental_read_parameters(request: &ClientQueryRequest) -> Result<Option<BoundQueryParameters>> {
+    match split_unwind_query_parameters(&request.query, &request.parameters) {
+        Ok(parameters) => Ok(Some(parameters)),
+        Err(error) => match parse_opencypher_unwind_batch(&request.query) {
+            Ok(Some(parsed)) if matches!(parsed.kind, ParsedUnwindBatchKind::OutNeighbors { .. }) => Ok(None),
+            _ => Err(error),
+        },
+    }
+}
+
 fn split_query_parameters(parameters: &BTreeMap<String, QueryParameterValue>) -> Result<BoundQueryParameters> {
+    split_flat_parameters(parameters, false)
+}
+
+// DataFusion carries composite values separately in QueryContext.
+fn split_flat_parameters(parameters: &BTreeMap<String, QueryParameterValue>, allow_composites: bool) -> Result<BoundQueryParameters> {
     let composite = |name: &str| GraphError::UnsupportedQuery {
         reason: QueryFailureReason::Parameter,
         dialect: "ClientProtocol",
@@ -3364,7 +3474,7 @@ fn split_query_parameters(parameters: &BTreeMap<String, QueryParameterValue>) ->
     };
     let mut scalars = BTreeMap::new();
     let mut lists = BTreeMap::new();
-    for (name, value) in parameters {
+    'parameters: for (name, value) in parameters {
         match value {
             QueryParameterValue::Scalar(value) => {
                 scalars.insert(name.clone(), value.clone());
@@ -3373,20 +3483,51 @@ fn split_query_parameters(parameters: &BTreeMap<String, QueryParameterValue>) ->
                 let mut scalar_values = Vec::with_capacity(values.len());
                 for value in values {
                     let QueryParameterValue::Scalar(value) = value else {
-                        // A list of rows is an UNWIND input, not an `IN` list.
+                        if allow_composites {
+                            continue 'parameters;
+                        }
                         return Err(composite(name));
                     };
                     scalar_values.push(value.clone());
                 }
                 lists.insert(name.clone(), scalar_values);
             }
+            QueryParameterValue::Map(_) if allow_composites => {}
             QueryParameterValue::Map(_) => return Err(composite(name)),
         }
     }
     Ok((scalars, lists))
 }
 
-fn resolve_unwind_batch(
+/// [`split_query_parameters`] for a query that missed the UNWIND batch path.
+///
+/// A list of rows has no consumer outside a batch, so it is still refused. But
+/// when the query is an `UNWIND`, the batch lowering's own refusal says why it
+/// is not a batch (a `WHERE`, an extra column, the id on the wrong node), which
+/// is what the caller can act on. Without it the refusal reads as if `$rows`
+/// were not an UNWIND input at all.
+///
+/// Only the message changes: the refusal keeps `QueryFailureReason::Parameter`,
+/// so it stays in the `unsupported_parameter` metric bucket it always had.
+fn split_unwind_query_parameters(query: &str, parameters: &BTreeMap<String, QueryParameterValue>) -> Result<BoundQueryParameters> {
+    split_query_parameters(parameters).map_err(|error| match error {
+        GraphError::UnsupportedQuery {
+            reason: QueryFailureReason::Parameter,
+            dialect,
+            feature,
+        } if feature.starts_with("composite parameter ") => GraphError::UnsupportedQuery {
+            reason: QueryFailureReason::Parameter,
+            dialect,
+            feature: match unwind_batch_refusal_reason(query) {
+                Some(batch) => format!("{feature}, and this UNWIND is not a supported batch shape: {batch}"),
+                None => feature,
+            },
+        },
+        error => error,
+    })
+}
+
+pub(crate) fn resolve_unwind_batch(
     query: &str,
     parsed: crate::query::opencypher::ParsedUnwindBatch,
     parameters: &BTreeMap<String, QueryParameterValue>,
@@ -3429,18 +3570,36 @@ fn resolve_unwind_batch(
         ParsedUnwindBatchKind::OutNeighbors {
             edge_type,
             source_field,
+            source_labels,
+            destination_labels,
             source_column,
             destination_column,
-        } => Ok(QueryBatchOperation::OutNeighbors {
-            edge_type,
-            sources: rows
+        } => {
+            let sources = rows
                 .iter()
                 .enumerate()
                 .map(|(index, row)| unwind_row_vertex_id(row, index, &source_field))
-                .collect::<Result<Vec<_>>>()?,
-            source_column,
-            destination_column,
-        }),
+                .collect::<Result<Vec<_>>>()?;
+            // An unlabelled pattern keeps the operation it always had, so a
+            // mixed-version cluster serves it as before.
+            Ok(if source_labels.is_empty() && destination_labels.is_empty() {
+                QueryBatchOperation::OutNeighbors {
+                    edge_type,
+                    sources,
+                    source_column,
+                    destination_column,
+                }
+            } else {
+                QueryBatchOperation::LabeledOutNeighbors {
+                    edge_type,
+                    sources,
+                    source_labels,
+                    destination_labels,
+                    source_column,
+                    destination_column,
+                }
+            })
+        }
         ParsedUnwindBatchKind::CreateEdges {
             edge_type,
             source_field,
@@ -3614,7 +3773,17 @@ fn resolve_unwind_batch(
             source_label,
             destination_label,
             merge_policy,
+            source_property_fields,
+            destination_property_fields,
         } => {
+            let constrained = !source_property_fields.is_empty() || !destination_property_fields.is_empty();
+            if constrained && (rows.len() > 1 || source_property_fields.len() > 16 || destination_property_fields.len() > 16) {
+                return Err(GraphError::UnsupportedQuery {
+                    reason: QueryFailureReason::Unwind,
+                    dialect: "OpenCypher",
+                    feature: "constrained relationship MERGE supports one row and at most 16 properties per endpoint".into(),
+                });
+            }
             let relationships = rows
                 .iter()
                 .enumerate()
@@ -3631,6 +3800,37 @@ fn resolve_unwind_batch(
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
+            if constrained {
+                let relationships = relationships
+                    .into_iter()
+                    .zip(rows)
+                    .enumerate()
+                    .map(|(index, (relationship, row))| {
+                        let mut source_constraints = VertexMetadata::default().with_label(source_label.clone());
+                        let mut destination_constraints = VertexMetadata::default().with_label(destination_label.clone());
+                        for (fields, constraints) in [
+                            (&source_property_fields, &mut source_constraints),
+                            (&destination_property_fields, &mut destination_constraints),
+                        ] {
+                            for (property, field) in fields {
+                                constraints
+                                    .properties
+                                    .insert(property.clone(), unwind_row_scalar(row, index, field)?);
+                            }
+                        }
+                        Ok(crate::QueryBatchConstrainedRelationshipMerge {
+                            relationship,
+                            source_constraints,
+                            destination_constraints,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                return Ok(QueryBatchOperation::ConstrainedMergeRelationshipsBetweenLabeledVertices {
+                    edge_type,
+                    relationships,
+                    merge_policy,
+                });
+            }
             Ok(match merge_policy {
                 Some(merge_policy) => QueryBatchOperation::GuardedMergeRelationshipsBetweenLabeledVertices {
                     edge_type,
@@ -3787,10 +3987,39 @@ fn unwind_isolated_candidates(
         .collect())
 }
 
+#[cfg(feature = "datafusion-cypher-engine")]
+fn native_mutation_batch_query(query: &str) -> Result<bool> {
+    if crate::query::owned_relationships::is_owned_relationship_set_call(query)? {
+        return Ok(true);
+    }
+    if !query
+        .trim_start()
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNWIND"))
+    {
+        return Ok(false);
+    }
+    Ok(match parse_opencypher_unwind_batch(query) {
+        Ok(Some(parsed)) => {
+            matches!(parsed.kind, ParsedUnwindBatchKind::MergeRelationshipsBetweenLabeledVertices { source_property_fields, destination_property_fields, .. } if !source_property_fields.is_empty() || !destination_property_fields.is_empty())
+        }
+        _ => false,
+    })
+}
+
 fn batch_operation_columns(operation: &QueryBatchOperation) -> Vec<QueryColumn> {
     match operation {
+        QueryBatchOperation::ReplaceOwnedRelationshipSet { .. } => ["applied", "version", "created", "deleted"]
+            .into_iter()
+            .map(QueryColumn::new)
+            .collect(),
         QueryBatchOperation::MatchMutation { .. } => Vec::new(),
         QueryBatchOperation::OutNeighbors {
+            source_column,
+            destination_column,
+            ..
+        }
+        | QueryBatchOperation::LabeledOutNeighbors {
             source_column,
             destination_column,
             ..
@@ -3804,7 +4033,8 @@ fn batch_operation_columns(operation: &QueryBatchOperation) -> Vec<QueryColumn> 
         | QueryBatchOperation::GuardedUpsertVertices { .. }
         | QueryBatchOperation::CreateRelationshipsBetweenLabeledVertices { .. }
         | QueryBatchOperation::MergeRelationshipsBetweenLabeledVertices { .. }
-        | QueryBatchOperation::GuardedMergeRelationshipsBetweenLabeledVertices { .. } => Vec::new(),
+        | QueryBatchOperation::GuardedMergeRelationshipsBetweenLabeledVertices { .. }
+        | QueryBatchOperation::ConstrainedMergeRelationshipsBetweenLabeledVertices { .. } => Vec::new(),
         QueryBatchOperation::DeleteIsolatedVertices { deleted_column, .. } => {
             vec![deleted_column.clone()]
         }

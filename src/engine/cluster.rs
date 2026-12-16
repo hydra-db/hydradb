@@ -9,7 +9,7 @@ use tracing::Instrument as _;
 
 /// Stamp a failure onto the span that raised it.
 ///
-/// §6 of the telemetry crate design: a `fencing` error seen
+/// §6 of `docs/plans/2026-07-26-otel-telemetry-crate.md`: a `fencing` error seen
 /// at `client.mutate` says a write failed, and the same error on
 /// `placement.resolve` says why. So each site records its own class rather than
 /// letting an outer span report one it did not produce.
@@ -116,36 +116,41 @@ impl GraphCluster {
         self.shards.get(cell_id).cloned()
     }
 
+    #[cfg(any(feature = "opencypher", feature = "datafusion-cypher-engine"))]
+    fn query_shard(&self, context: &crate::QueryContext) -> Result<Arc<GraphShard>> {
+        if context.scope != self.scope {
+            return Err(GraphError::GraphScopeMismatch {
+                expected: self.scope.to_string(),
+                actual: context.scope.to_string(),
+            });
+        }
+        self.shard_arc(&context.cell_id).ok_or_else(|| GraphError::UnknownShard {
+            cell_id: context.cell_id.clone(),
+        })
+    }
+
     pub fn shard_count(&self) -> usize {
         self.shards.len()
     }
 
     #[cfg(feature = "opencypher")]
     pub async fn execute_cypher(&self, context: crate::QueryContext, query: &str) -> Result<crate::QueryOutput> {
-        if context.scope != self.scope {
-            return Err(GraphError::GraphScopeMismatch {
-                expected: self.scope.to_string(),
-                actual: context.scope.to_string(),
-            });
-        }
-        let shard = self.shard_arc(&context.cell_id).ok_or_else(|| GraphError::UnknownShard {
-            cell_id: context.cell_id.clone(),
-        })?;
+        let shard = self.query_shard(&context)?;
         shard.execute_cypher(context, query).await
     }
 
     #[cfg(feature = "opencypher")]
     pub async fn execute_cypher_rows(&self, context: crate::QueryContext, query: &str) -> Result<crate::QueryResultSet> {
-        if context.scope != self.scope {
-            return Err(GraphError::GraphScopeMismatch {
-                expected: self.scope.to_string(),
-                actual: context.scope.to_string(),
-            });
-        }
-        let shard = self.shard_arc(&context.cell_id).ok_or_else(|| GraphError::UnknownShard {
-            cell_id: context.cell_id.clone(),
-        })?;
+        let shard = self.query_shard(&context)?;
         shard.execute_cypher_rows(context, query).await
+    }
+
+    /// Bind and lower a statement through the DataFusion route without
+    /// executing it, the same preparation `execute_cypher_rows` performs.
+    #[cfg(feature = "datafusion-cypher-engine")]
+    pub async fn prepare_datafusion_cypher(&self, context: crate::QueryContext, query: &str) -> Result<crate::PreparedCypherQuery> {
+        let shard = self.query_shard(&context)?;
+        shard.prepare_datafusion_cypher(&context, query).await
     }
 
     pub async fn close(&self) -> Result<()> {
@@ -214,6 +219,18 @@ impl ObjectStoreNodeDirectory {
     pub fn contains_node(&self, node_id: &str) -> Result<bool> {
         validate_component("node_id", node_id)?;
         Ok(self.nodes.contains(node_id))
+    }
+}
+
+impl PlacementView {
+    /// A view over the fleet an [`ObjectStoreNodeDirectory`] configures.
+    ///
+    /// The directory is the *membership* operand of `membership ∩ liveness`; it
+    /// performs no object-store I/O despite the name. This constructor exists so
+    /// the runtime cannot accidentally build a live set over a different node
+    /// list than the cluster was opened with.
+    pub fn from_directory(local_node_id: impl Into<String>, directory: &ObjectStoreNodeDirectory, config: PlacementConfig) -> Result<Self> {
+        Self::new(local_node_id, directory.node_ids(), config)
     }
 }
 
@@ -505,11 +522,12 @@ impl RoutedGraphCluster {
     pub async fn local_shard_runtime_metrics(&self) -> Vec<GraphShardRuntimeMetrics> {
         let mut metrics = Vec::with_capacity(self.shards.len());
         for (cell_id, shard) in &self.shards {
-            let write_permit_capacity = shard.graph_write_permit_capacity;
+            let write_pipeline_capacity = hydradb_graph_slate::write_pipeline::write_pipeline_depth();
+            let pipeline = &shard.storage.mutation_state().write_pipeline_gate;
             metrics.push(GraphShardRuntimeMetrics {
                 cell_id: cell_id.clone(),
-                write_permits_in_use: write_permit_capacity.saturating_sub(shard.graph_write_gate.available_permits()),
-                write_permit_capacity,
+                writes_in_flight: write_pipeline_capacity.saturating_sub(pipeline.available_permits()),
+                write_pipeline_capacity,
                 operational: shard.graph_operational_metrics(),
                 cache: shard.graph_cache_metrics(),
                 cache_entries: shard.graph_cache_entry_counts().await,
@@ -558,7 +576,7 @@ impl RoutedGraphCluster {
     /// > A node must not promote itself for a cell it does not own, unless the
     /// > computed owner is not live.
     ///
-    /// Touch point (b) of the rendezvous placement design.
+    /// Touch point (b) of `docs/plans/2026-07-25-rendezvous-placement.md`.
     /// Before this existed, any node opened the SlateDB writer on demand, which
     /// fenced whoever held it; the fenced node's next write took it straight
     /// back, and three nodes traded one cell's epoch forever. Rendezvous decides
@@ -757,7 +775,7 @@ impl RoutedGraphCluster {
     /// the next incident's logs.
     ///
     /// Option 3a of decision 3 in
-    /// the rendezvous placement design, and the only place the
+    /// `docs/plans/2026-07-25-rendezvous-placement.md`, and the only place the
     /// record is written. Three properties are load-bearing, and each is
     /// deliberate rather than incidental:
     ///
@@ -1420,6 +1438,12 @@ impl ScopedRoutedGraphCluster {
             .map(|cell| (cell.to_owned(), Arc::new(crate::GraphCacheMetrics::default())))
             .collect();
         let operational_totals = Arc::new(crate::CumulativeOperationalCounters::default());
+        let scope_directory = ObjectStoreGraphScopeDirectory::new(
+            base_path.clone(),
+            root_namespace.clone(),
+            graph_id.clone(),
+            Arc::clone(&object_store),
+        );
         Ok(Self {
             base_path: base_path.clone(),
             root_namespace: root_namespace.clone(),
@@ -1427,8 +1451,9 @@ impl ScopedRoutedGraphCluster {
             local_node_id,
             directory,
             placement,
-            scope_directory: ObjectStoreGraphScopeDirectory::new(base_path, root_namespace, graph_id, Arc::clone(&object_store)),
+            scope_directory: scope_directory.clone(),
             indexer_change_wake: None,
+            index_change_hints: super::index_change_hints::IndexChangeHints::new(scope_directory, None),
             shared_disk_cache: None,
             object_store,
             slatedb_cache,
@@ -1484,6 +1509,7 @@ impl ScopedRoutedGraphCluster {
     }
 
     pub fn with_indexer_change_wake(mut self, wake: Arc<tokio::sync::Notify>) -> Self {
+        self.index_change_hints = super::index_change_hints::IndexChangeHints::new(self.scope_directory.clone(), Some(Arc::clone(&wake)));
         self.indexer_change_wake = Some(wake);
         self
     }
@@ -1509,6 +1535,14 @@ impl ScopedRoutedGraphCluster {
 
     pub fn slatedb_cache_metrics(&self) -> SlateDbCacheMetricsSnapshot {
         self.slatedb_cache.snapshot()
+    }
+
+    pub fn slatedb_cache_aggregate_metrics(&self) -> SlateDbCacheMetricsSnapshot {
+        self.slatedb_cache.aggregate_snapshot()
+    }
+
+    pub fn slatedb_cache_profile(&self) -> SlateDbCacheMetricsSnapshot<Option<crate::core::cache_observe::CacheObserveProfile>> {
+        self.slatedb_cache.profile()
     }
 
     /// Renew every writer lease held by this process and withdraw any writer
@@ -1627,6 +1661,7 @@ impl ScopedRoutedGraphCluster {
             drop(capacity_guard);
             let reservation = if let Some((candidate, entry, close)) = evicted {
                 let last_used = entry.last_used;
+
                 let cluster = match Arc::try_unwrap(entry.cluster) {
                     Ok(cluster) => cluster,
                     Err(cluster) => {
@@ -1809,12 +1844,14 @@ impl ScopedRoutedGraphCluster {
     }
 
     pub(crate) async fn cluster_for_scope_write_wait(&self, scope: &GraphScope, cell_id: &str) -> Result<Arc<RoutedGraphCluster>> {
-        let cluster = self.cluster_for_scope_wait(scope).await?;
-        cluster.ensure_local_writer(cell_id).await?;
-        cluster
-            .scope_registration
-            .get_or_try_init(|| self.scope_directory.register(scope))
-            .await?;
+        use crate::core::stage_watch::watched;
+        let cluster = watched("scope_open", self.cluster_for_scope_wait(scope)).await?;
+        watched("local_writer", cluster.ensure_local_writer(cell_id)).await?;
+        watched(
+            "scope_registration",
+            cluster.scope_registration.get_or_try_init(|| self.scope_directory.register(scope)),
+        )
+        .await?;
         Ok(cluster)
     }
 
@@ -1864,28 +1901,10 @@ impl ScopedRoutedGraphCluster {
     ///
     /// The notification is deliberately outside the client latency path. The
     /// durable graph write remains authoritative and the indexer's fair sweep
-    /// repairs a notification lost during process shutdown.
+    /// repairs a notification lost during process shutdown. Hints are
+    /// coalesced per (scope, cell): see [`super::index_change_hints`].
     pub(crate) fn notify_graph_index_change(&self, scope: GraphScope, cell_id: String, sequence: crate::StorageSequence) {
-        let directory = self.scope_directory.clone();
-        let wake = self.indexer_change_wake.clone();
-        tokio::spawn(async move {
-            match directory.notify_changed(&scope, &cell_id, sequence).await {
-                Ok(()) => {
-                    if let Some(wake) = wake {
-                        wake.notify_one();
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        hydradb.scope = %scope,
-                        hydradb.cell_id = %cell_id,
-                        hydradb.base_sequence = sequence,
-                        error = %error,
-                        "failed to persist graph index change hint"
-                    );
-                }
-            }
-        });
+        self.index_change_hints.record(scope, cell_id, sequence);
     }
 
     /// Close idle writers that the current placement view assigns to another node.

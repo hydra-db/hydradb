@@ -243,6 +243,7 @@ pub enum ScalarFunction {
     ListElement,
     /// `coalesce(a, b, ...)`: the first argument that is not null, else null.
     Coalesce,
+    Head,
     /// `toUpper(s)`: the string in upper case, by Unicode case mapping.
     ToUpper,
     /// `toLower(s)`: the string in lower case, by Unicode case mapping.
@@ -332,6 +333,23 @@ pub enum ScalarFunction {
     Id,
     /// Internal lowering helper for a stored `id` on a computed element/record.
     IdProperty,
+    /// `labels(n)`: a node's labels, as a list of strings.
+    Labels,
+    /// `type(r)`: a relationship's type.
+    Type,
+    /// `keys(x)`: the names of an element's properties, or of a map's
+    /// fields. A node's `id` is one of its properties: it is the node's
+    /// identity, which every node has.
+    Keys,
+    /// `properties(x)`: an element's properties as a map, or a map itself.
+    /// A node's map carries its `id`, as [`Self::Keys`] names it.
+    Properties,
+    /// [`Self::Keys`] on a graph whose `id` is a stored property like any
+    /// other (BYOG identity): only the properties stored. Not callable by
+    /// name; lowering chooses it.
+    StoredKeys,
+    /// [`Self::Properties`] on a BYOG-identity graph; see [`Self::StoredKeys`].
+    StoredProperties,
     /// `ALL_DIFFERENT(a, b, ...)` (§19.11, G113).
     AllDifferent,
     /// `BYTE_LENGTH(b)` and `OCTET_LENGTH(b)` (§20.22, GV35).
@@ -395,7 +413,9 @@ impl ScalarFunction {
             Self::Coalesce => ScalarFunctionFamily::Coalesce,
             Self::RelationshipsUnique => ScalarFunctionFamily::RelationshipTrail,
             Self::ListElement => ScalarFunctionFamily::ListElement,
-            Self::ToUpper | Self::ToLower | Self::ToString | Self::ToInteger | Self::Size => ScalarFunctionFamily::CypherConversion,
+            Self::Head | Self::ToUpper | Self::ToLower | Self::ToString | Self::ToInteger | Self::Size => {
+                ScalarFunctionFamily::CypherConversion
+            }
             Self::Id
             | Self::IdProperty
             | Self::ElementId
@@ -403,7 +423,13 @@ impl ScalarFunction {
             | Self::Same
             | Self::Cardinality
             | Self::PathLength
-            | Self::Elements => ScalarFunctionFamily::Element,
+            | Self::Elements
+            | Self::Labels
+            | Self::Type
+            | Self::Keys
+            | Self::Properties
+            | Self::StoredKeys
+            | Self::StoredProperties => ScalarFunctionFamily::Element,
             Self::NullIf
             | Self::CharLength
             | Self::ByteLength
@@ -468,6 +494,7 @@ impl ScalarFunction {
             "duration" => Some(Self::Duration),
             "duration_between" => Some(Self::DurationBetween),
             "coalesce" => Some(Self::Coalesce),
+            "head" => Some(Self::Head),
             "toupper" => Some(Self::ToUpper),
             "tolower" => Some(Self::ToLower),
             "tostring" => Some(Self::ToString),
@@ -506,7 +533,11 @@ impl ScalarFunction {
             "tanh" => Some(Self::Tanh),
             "degrees" => Some(Self::Degrees),
             "radians" => Some(Self::Radians),
-            "element_id" => Some(Self::ElementId),
+            "element_id" | "elementid" => Some(Self::ElementId),
+            "labels" => Some(Self::Labels),
+            "type" => Some(Self::Type),
+            "keys" => Some(Self::Keys),
+            "properties" => Some(Self::Properties),
             "id" => Some(Self::Id),
             "all_different" => Some(Self::AllDifferent),
             "same" => Some(Self::Same),
@@ -531,6 +562,7 @@ impl ScalarFunction {
             Self::Duration => "duration",
             Self::DurationBetween => "duration_between",
             Self::Coalesce => "coalesce",
+            Self::Head => "head",
             Self::ToUpper => "toUpper",
             Self::ToLower => "toLower",
             Self::ToString => "toString",
@@ -578,12 +610,33 @@ impl ScalarFunction {
             Self::ElementId => "element_id",
             Self::Id => "id",
             Self::IdProperty => "stored_id_property",
+            Self::Labels => "labels",
+            Self::Type => "type",
+            Self::Keys | Self::StoredKeys => "keys",
+            Self::Properties | Self::StoredProperties => "properties",
             Self::AllDifferent => "all_different",
             Self::Same => "same",
             Self::Cardinality => "cardinality",
             Self::PathLength => "path_length",
             Self::Elements => "elements",
         }
+    }
+
+    /// The functions that read an element's stored record (its labels, type
+    /// or properties) rather than its identity alone, and so are evaluated
+    /// where the row's records are in reach.
+    pub fn reads_element_record(self) -> bool {
+        matches!(
+            self,
+            Self::Labels
+                | Self::Type
+                | Self::Keys
+                | Self::Properties
+                | Self::StoredKeys
+                | Self::StoredProperties
+                | Self::ElementId
+                | Self::Id
+        )
     }
 
     /// The temporal functions, which read the request timestamp (§20.27
@@ -610,7 +663,8 @@ impl ScalarFunction {
             Self::Duration => count == 1,
             Self::DurationBetween => count == 2 || count == 3,
             Self::Coalesce => count >= 1,
-            Self::ToUpper
+            Self::Head
+            | Self::ToUpper
             | Self::ToLower
             | Self::ToString
             | Self::ToInteger
@@ -646,7 +700,13 @@ impl ScalarFunction {
             | Self::ElementId
             | Self::Cardinality
             | Self::PathLength
-            | Self::Elements => count == 1,
+            | Self::Elements
+            | Self::Labels
+            | Self::Type
+            | Self::Keys
+            | Self::Properties
+            | Self::StoredKeys
+            | Self::StoredProperties => count == 1,
             Self::AllDifferent | Self::Same => count >= 2,
             Self::IsNormalized => count == 2,
             Self::NullIf | Self::Left | Self::Right | Self::Mod | Self::Power => count == 2,
@@ -1031,6 +1091,8 @@ pub enum GraphLogicalPlan {
         conjunction: QueryConjunction,
     },
     NodeScan {
+        /// An ordered stream of lookup occurrences, supplied by the ID-only UNWIND rewrite.
+        lookup_ids: Option<Vec<crate::BoundValue>>,
         binding: Symbol,
         labels: Vec<Symbol>,
     },
@@ -1038,6 +1100,28 @@ pub enum GraphLogicalPlan {
         input: Box<GraphLogicalPlan>,
         from: Symbol,
         relationship: Option<Symbol>,
+        relationship_types: Vec<Symbol>,
+        direction: PatternDirection,
+        to: Symbol,
+        target_labels: Vec<Symbol>,
+    },
+    /// A fixed-length hop over a relationship an earlier pattern or clause
+    /// already bound: `MATCH (a)-[r]->(b) MATCH (a)-[r]->(c)`. The
+    /// relationship names its own endpoints, so the hop reads no adjacency:
+    /// each input row's `relationship` is checked against the hop's types and
+    /// direction, and `from` and `to` are held to its endpoints, bound to
+    /// them where the row has not bound them yet. A hub's degree never
+    /// enters into it.
+    ///
+    /// `source_labels` holds `from` to the labels its node pattern wrote when
+    /// this hop, not a scan, binds it: the path then starts here, from the
+    /// seed row, instead of scanning `from`'s label for a node the
+    /// relationship already names.
+    BoundRelationship {
+        input: Box<GraphLogicalPlan>,
+        from: Symbol,
+        source_labels: Vec<Symbol>,
+        relationship: Symbol,
         relationship_types: Vec<Symbol>,
         direction: PatternDirection,
         to: Symbol,
@@ -1190,6 +1274,7 @@ impl GraphLogicalPlan {
             Self::CallProcedure { .. } => operation::CALL_PROCEDURE,
             Self::NodeScan { .. }
             | Self::Expand { .. }
+            | Self::BoundRelationship { .. }
             | Self::VariableExpand { .. }
             | Self::NaturalJoin { .. }
             | Self::BindPath { .. }

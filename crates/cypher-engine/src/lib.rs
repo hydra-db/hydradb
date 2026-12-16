@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+mod bindings;
 mod capability;
 mod decimal;
 mod error;
@@ -22,14 +23,15 @@ mod temporal;
 mod vertex_scan;
 pub use vertex_scan::{PreparedVertexScan, SlateDbDataSource, VertexOutput, VertexScanProperties, VertexScanRequest, VertexWindow};
 
+pub use bindings::{REQUEST_TIMESTAMP_PARAMETER, SESSION_USER_PARAMETER};
 pub use capability::{
     logical_capability, physical_capability, EngineCapability, UnsupportedShape, EXPAND_FROM_UNBOUND, NESTED_PROJECT_AGGREGATE,
     NESTED_PROJECT_UNNAMED, RESULT_PLAN_ROOT, UNDIRECTED_VARIABLE_LENGTH, UNION_BINDING_MISMATCH, UNION_COLUMN_MISMATCH, UNION_EMPTY,
 };
 pub use decimal::Decimal;
 pub use error::{EngineError, EngineResult, StorageError, StorageResult};
-pub use execute::CypherEngine;
 pub use execute::ExecutionOutcome;
+pub use execute::{CypherEngine, GENERATED_RELATIONSHIP_ID_FLOOR};
 pub use hydradb_cypher_ast::{DiagnosticRecord, GqlStatus, GqlStatusObject, StatusCategory};
 pub use model::{
     compare_property_values, scalar_values_equal, AccessPathKind, BoundedVertexIds, ExpandNeighbor, ExpandRequest, ListParameterMap,
@@ -49,9 +51,6 @@ pub use plan::{
     ScalarArgumentRole, ScalarFunction, ScalarFunctionFamily, ScalarValue, SortDirection, StatisticsProvider, Symbol, UnknownStatistics,
     ValueOrigin, WalkNodes, WordLetter,
 };
-pub use prepare::{
-    plan_shape_hash, LogicalQuery, LowerTimings, LoweredTemplate, PreparedQuery, DEFAULT_SESSION_USER, REQUEST_TIMESTAMP_PARAMETER,
-    SESSION_USER_PARAMETER,
-};
+pub use prepare::{plan_shape_hash, LogicalQuery, LowerTimings, LoweredTemplate, PreparedQuery, DEFAULT_SESSION_USER};
 pub use storage::{GraphRead, GraphStorage};
 pub use temporal::{epoch_seconds, nanos_of_day, DurationValue, TemporalKind, TemporalValue};

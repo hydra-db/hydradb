@@ -91,7 +91,7 @@ async fn identity_in_filters_invalid_points_and_preserves_membership_semantics()
     assert_eq!(
         result.rows,
         vec![QueryRow {
-            values: vec![QueryValue::VertexId(2)]
+            values: vec![QueryValue::Identity(2)]
         }]
     );
     assert_eq!(hydration_requests.lock().unwrap().as_slice(), &[vec![2, 4, 99]]);
@@ -128,10 +128,10 @@ async fn identity_points_cover_the_full_u64_domain_only() {
             .rows,
         vec![
             QueryRow {
-                values: vec![QueryValue::VertexId(0)]
+                values: vec![QueryValue::Identity(0)]
             },
             QueryRow {
-                values: vec![QueryValue::VertexId(u64::MAX)]
+                values: vec![QueryValue::Identity(u64::MAX)]
             },
         ]
     );
@@ -139,7 +139,7 @@ async fn identity_points_cover_the_full_u64_domain_only() {
 }
 
 #[tokio::test]
-async fn single_identity_equality_preserves_invalid_value_errors() {
+async fn single_identity_equality_discards_nonmatching_values() {
     let engine = CypherEngine::new(MemoryStorage::with_vertices([entity(1, "Entity", "one")]));
     for value in [
         ScalarValue::String("1".into()),
@@ -153,16 +153,17 @@ async fn single_identity_equality_preserves_invalid_value_errors() {
             )
             .expect("prepare invalid single identity equality");
         assert!(prepared.explain().contains("VertexScan(provider=slatedb, access=id-point"));
-        let error = engine
+        assert!(engine
             .execute_prepared(&prepared)
             .await
-            .expect_err("invalid single identity equality must fail");
-        assert!(error.to_string().contains("vertex id"), "{error}");
+            .expect("execute nonmatching single identity equality")
+            .rows
+            .is_empty());
     }
 }
 
 #[tokio::test]
-async fn conjunctive_and_stacked_identity_equalities_preserve_invalid_value_errors() {
+async fn conjunctive_and_stacked_identity_equalities_discard_nonmatching_values() {
     let engine = CypherEngine::new(MemoryStorage::with_vertices([entity(1, "Entity", "one")]));
     let parameters = ParameterMap::from([
         ("bad".to_string(), ScalarValue::String("invalid".into())),
@@ -177,10 +178,15 @@ async fn conjunctive_and_stacked_identity_equalities_preserve_invalid_value_erro
             prepared.explain().contains("VertexScan(provider=slatedb, access=id-point"),
             "{query}"
         );
-        let result = engine.execute_prepared(&prepared).await;
-        assert!(result.is_err(), "{query}: {result:?}");
-        let error = result.unwrap_err();
-        assert!(error.to_string().contains("vertex id"), "{query}: {error}");
+        assert!(
+            engine
+                .execute_prepared(&prepared)
+                .await
+                .expect("execute nonmatching equality intersection")
+                .rows
+                .is_empty(),
+            "{query}"
+        );
     }
     let prepared = engine
         .prepare("MATCH (e:Entity) WHERE e.id = $good AND e.id = $bad RETURN e", &parameters)
@@ -223,11 +229,12 @@ async fn single_identity_equality_keeps_priority_over_a_collected_batch() {
         )
         .expect("prepare equality and identity batch");
     assert!(prepared.explain().contains("VertexScan(provider=slatedb, access=id-point"));
-    let error = engine
+    assert!(engine
         .execute_prepared(&prepared)
         .await
-        .expect_err("single equality retains legacy validation priority");
-    assert!(error.to_string().contains("vertex id"), "{error}");
+        .expect("execute nonmatching equality and identity batch")
+        .rows
+        .is_empty());
 }
 
 #[tokio::test]
@@ -246,16 +253,16 @@ async fn request_independent_identity_points_preserve_seeded_match_rows() {
         engine.execute_prepared(&prepared).await.expect("execute seeded identity IN").rows,
         vec![
             QueryRow {
-                values: vec![QueryValue::Scalar(ScalarValue::Integer(10)), QueryValue::VertexId(1)]
+                values: vec![QueryValue::Scalar(ScalarValue::Integer(10)), QueryValue::Identity(1)]
             },
             QueryRow {
-                values: vec![QueryValue::Scalar(ScalarValue::Integer(10)), QueryValue::VertexId(2)]
+                values: vec![QueryValue::Scalar(ScalarValue::Integer(10)), QueryValue::Identity(2)]
             },
             QueryRow {
-                values: vec![QueryValue::Scalar(ScalarValue::Integer(20)), QueryValue::VertexId(1)]
+                values: vec![QueryValue::Scalar(ScalarValue::Integer(20)), QueryValue::Identity(1)]
             },
             QueryRow {
-                values: vec![QueryValue::Scalar(ScalarValue::Integer(20)), QueryValue::VertexId(2)]
+                values: vec![QueryValue::Scalar(ScalarValue::Integer(20)), QueryValue::Identity(2)]
             },
         ]
     );
@@ -362,7 +369,7 @@ async fn empty_and_conjunctive_identity_collections_keep_stable_point_access() {
             .expect("execute intersecting identity collections")
             .rows,
         vec![QueryRow {
-            values: vec![QueryValue::VertexId(2)]
+            values: vec![QueryValue::Identity(2)]
         }]
     );
 }
@@ -372,6 +379,7 @@ fn public_planning_boundary_normalizes_manual_identity_or_plans() {
     let logical = GraphLogicalPlan::Filter {
         operation: hydradb_cypher_ast::operation::MATCH,
         input: Box::new(GraphLogicalPlan::NodeScan {
+            lookup_ids: None,
             binding: Symbol::from("e"),
             labels: vec![Symbol::from("Entity")],
         }),
@@ -415,14 +423,14 @@ async fn identity_in_truth_and_plan_shape_stay_semantic_and_low_cardinality() {
         vec![
             QueryRow {
                 values: vec![
-                    QueryValue::VertexId(1),
+                    QueryValue::Identity(1),
                     QueryValue::Scalar(ScalarValue::Boolean(true)),
                     QueryValue::Scalar(ScalarValue::Boolean(false)),
                 ],
             },
             QueryRow {
                 values: vec![
-                    QueryValue::VertexId(2),
+                    QueryValue::Identity(2),
                     QueryValue::Scalar(ScalarValue::Boolean(false)),
                     QueryValue::Scalar(ScalarValue::Boolean(true)),
                 ],

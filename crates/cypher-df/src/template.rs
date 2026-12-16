@@ -3,7 +3,7 @@ use std::sync::Arc;
 use hydradb_cypher_ast::{CypherDialect, CypherVersion, Document};
 use hydradb_graph_plan::{explain_graph_ir, GraphIr, MutationPolicy};
 
-use crate::bind::bind_document;
+use crate::bind::bind_document_with_id_properties;
 use crate::cache::{ParameterType, TemplateKey};
 use crate::classification::{classify_document, QueryEffect};
 use crate::error::{DfError, DfResult};
@@ -37,7 +37,28 @@ impl PreparedTemplate {
         capability_fingerprint: [u8; 32],
         mutation_policy: MutationPolicy,
     ) -> DfResult<Self> {
-        let document = hydradb_cypher_parser_antlr::parse_cypher25(query).map_err(|error| DfError::Invalid(error.to_string()))?;
+        Self::compile_with_id_properties(
+            query,
+            parameter_types,
+            schema_revision,
+            semantic_codec_version,
+            capability_fingerprint,
+            mutation_policy,
+            false,
+        )
+    }
+
+    pub(crate) fn compile_with_id_properties(
+        query: &str,
+        parameter_types: impl IntoIterator<Item = (String, ParameterType)>,
+        schema_revision: u64,
+        semantic_codec_version: u32,
+        capability_fingerprint: [u8; 32],
+        mutation_policy: MutationPolicy,
+        id_properties: bool,
+    ) -> DfResult<Self> {
+        let document =
+            hydradb_cypher_parser_antlr::parse_cypher25_with_exponentiation(query).map_err(|error| DfError::Invalid(error.to_string()))?;
         let effect = classify_document(&document);
         let key = TemplateKey::new(
             dialect_key(&document.dialect),
@@ -47,8 +68,10 @@ impl PreparedTemplate {
             semantic_codec_version,
             capability_fingerprint,
             mutation_policy,
-        );
-        let graph_ir = bind_document(&document, mutation_policy)?;
+        )
+        .with_id_properties(id_properties);
+        let graph_ir =
+            bind_document_with_id_properties(&document, mutation_policy, id_properties).map_err(|error| error.with_rewrite(&document))?;
         Ok(Self {
             key,
             document: Arc::new(document),

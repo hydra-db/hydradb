@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
+use hydradb_proxy_types::{Access, NodeId, Protocol, RouteSnapshot};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use turbolay_proxy_types::{Access, NodeId, Protocol, RouteSnapshot};
 
 use crate::metrics::{NodeCounters, NodeMetrics, RouteOutcome};
 

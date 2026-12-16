@@ -209,6 +209,37 @@ fn render_plan(plan: &GraphPhysicalPlan, depth: usize, output: &mut String) {
             );
             render_plan(fallback, depth + 1, output);
         }
+        GraphPhysicalPlan::OrderedNeighborPage {
+            anchor,
+            from,
+            relationship,
+            relationship_type,
+            direction,
+            to,
+            target_labels,
+            residuals,
+            skip,
+            limit,
+            distinct_targets,
+            fallback,
+        } => {
+            let relationship = relationship.as_ref().map(ToString::to_string).unwrap_or_else(|| "_".to_string());
+            let skip = skip.as_ref().map(render_value).unwrap_or_else(|| "none".to_string());
+            let residuals = residuals
+                .iter()
+                .map(|(_, predicate)| render_expression(predicate))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(
+                output,
+                "{indent}OrderedNeighborPage(from={from}, relationship={relationship}, type={relationship_type}, direction={direction}, to={to}, target_labels={}, skip={skip}, limit={}, distinct_targets={distinct_targets}, residuals=[{residuals}])",
+                render_symbols(target_labels),
+                render_value(limit)
+            );
+            render_plan(anchor, depth + 1, output);
+            let _ = writeln!(output, "{indent}  fallback:");
+            render_plan(fallback, depth + 2, output);
+        }
         GraphPhysicalPlan::Expand {
             input,
             from,
@@ -222,6 +253,25 @@ fn render_plan(plan: &GraphPhysicalPlan, depth: usize, output: &mut String) {
             let _ = writeln!(
                 output,
                 "{indent}ExpandExec(from={from}, relationship={relationship}, types={}, direction={direction}, to={to}, target_labels={})",
+                render_symbols(relationship_types),
+                render_symbols(target_labels)
+            );
+            render_plan(input, depth + 1, output);
+        }
+        GraphPhysicalPlan::BoundRelationship {
+            input,
+            from,
+            source_labels,
+            relationship,
+            relationship_types,
+            direction,
+            to,
+            target_labels,
+        } => {
+            let _ = writeln!(
+                output,
+                "{indent}BoundRelationshipExec(relationship={relationship}, from={from}, source_labels={}, types={}, direction={direction}, to={to}, target_labels={})",
+                render_symbols(source_labels),
                 render_symbols(relationship_types),
                 render_symbols(target_labels)
             );

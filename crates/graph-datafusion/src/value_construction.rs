@@ -8,6 +8,49 @@ use hydradb_graph_types::{canonical_value_data_type, value_array, CypherValue, D
 
 use crate::semantic_comparison::ComparisonOperand;
 
+pub fn map_field_value(value: Expr, field: &str) -> Expr {
+    ScalarUDF::from(MapFieldAccess { field: field.to_owned() }).call(vec![value])
+}
+
+#[derive(Debug, Eq, Hash, PartialEq)]
+struct MapFieldAccess {
+    field: String,
+}
+
+impl ScalarUDFImpl for MapFieldAccess {
+    fn name(&self) -> &str {
+        "cypher_map_field"
+    }
+
+    fn signature(&self) -> &Signature {
+        static SIGNATURE: OnceLock<Signature> = OnceLock::new();
+        SIGNATURE.get_or_init(|| Signature::any(1, Volatility::Immutable))
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(canonical_value_data_type())
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [argument] = args.args.as_slice() else {
+            return Err(DataFusionError::Internal("map field access expects one argument".into()));
+        };
+        let input = ComparisonOperand::try_new(argument.clone())?;
+        let scalar = input.is_scalar();
+        let rows = if scalar { 1 } else { args.number_rows };
+        let output = (0..rows)
+            .map(|row| {
+                Ok(match input.value_at(row)?.as_deref() {
+                    None | Some(CypherValue::Null | CypherValue::Missing) => CypherValue::Null,
+                    Some(CypherValue::Map(fields)) => fields.get(&self.field).cloned().unwrap_or(CypherValue::Null),
+                    _ => return Err(DataFusionError::Execution("map field access requires a map".into())),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        canonical_output(output, scalar)
+    }
+}
+
 pub fn date_value(argument: Expr) -> Expr {
     ScalarUDF::from(DateValueConstructor).call(vec![argument])
 }

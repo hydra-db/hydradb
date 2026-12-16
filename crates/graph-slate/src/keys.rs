@@ -1,5 +1,9 @@
 use super::{RelationshipId, StorageSequence, VertexId};
 
+/// Immutable collection layout written by the offline BYOG importer.
+pub const CYPHER_ID_SEMANTICS: &str = "meta/cypher_id_semantics";
+pub const CYPHER_ID_PROPERTIES_V1: &[u8] = b"properties-v1";
+
 pub fn cell_prefix(cell_id: &str) -> String {
     format!("cell/{cell_id}/")
 }
@@ -43,6 +47,23 @@ pub fn vertex_label_version(cell_id: &str) -> String {
 
 pub fn last_relationship_id(cell_id: &str) -> String {
     format!("cell/{cell_id}/meta/last_relationship_id")
+}
+
+/// Keys that hold a high-water mark, folded by maximum rather than summed:
+/// the relationship-id mark, the label membership version, and each edge
+/// type's dirty mark and adjacency generation.
+pub fn is_high_water_mark(key: &[u8]) -> bool {
+    let Some(rest) = key.strip_prefix(b"cell/") else {
+        return false;
+    };
+    let Some(cell_end) = rest.iter().position(|byte| *byte == b'/') else {
+        return false;
+    };
+    let meta = &rest[cell_end..];
+    meta == b"/meta/last_relationship_id"
+        || meta == b"/meta/vertex_label_version"
+        || meta.starts_with(b"/meta/matrix_dirty/")
+        || meta.starts_with(b"/meta/adjacency_generation/")
 }
 
 pub fn matrix_dirty_prefix(cell_id: &str) -> String {
@@ -482,6 +503,27 @@ pub fn relationship_merge_index(
 #[cfg(feature = "opencypher")]
 pub fn relationship_property_index_prefix(cell_id: &str, edge_type: &str, property: &str, encoded_value: &str) -> String {
     format!("cell/{cell_id}/rprop_idx/{edge_type}/{property}/{encoded_value}/")
+}
+
+/// The entries of one source's `edge_type` relationships whose `property`
+/// is `encoded_value`. The key orders the source right after the value, so
+/// this prefix answers "which of this vertex's relationships have the value"
+/// without reading its other relationships.
+#[cfg(feature = "opencypher")]
+pub fn relationship_property_index_source_prefix(
+    cell_id: &str,
+    edge_type: &str,
+    property: &str,
+    encoded_value: &str,
+    src: VertexId,
+) -> String {
+    format!("cell/{cell_id}/rprop_idx/{edge_type}/{property}/{encoded_value}/{src:020}/")
+}
+
+/// The structural-edge counterpart of [`relationship_property_index_source_prefix`].
+#[cfg(feature = "opencypher")]
+pub fn edge_property_index_source_prefix(cell_id: &str, edge_type: &str, property: &str, encoded_value: &str, src: VertexId) -> String {
+    format!("cell/{cell_id}/eprop_idx/{edge_type}/{property}/{encoded_value}/{src:020}/")
 }
 
 #[cfg(feature = "opencypher")]

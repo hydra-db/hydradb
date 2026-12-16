@@ -28,6 +28,7 @@ pub const GRAPH_SST_COMPRESSION_CODEC: Option<CompressionCodec> = Some(Compressi
 /// index a cache miss has to fetch and decode. 64 MiB keeps that reload
 /// smaller than it was before compression.
 pub const GRAPH_SST_TARGET_BYTES: usize = 64 * 1024 * 1024;
+
 const GRAPH_READER_MANIFEST_POLL_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -153,7 +154,6 @@ impl Default for GraphLimits {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GraphBackpressurePolicy {
-    pub max_concurrent_graph_writes: usize,
     pub max_concurrent_artifact_builds: usize,
     pub max_concurrent_gc_jobs: usize,
 }
@@ -161,7 +161,6 @@ pub struct GraphBackpressurePolicy {
 impl Default for GraphBackpressurePolicy {
     fn default() -> Self {
         Self {
-            max_concurrent_graph_writes: 1,
             max_concurrent_artifact_builds: 1,
             max_concurrent_gc_jobs: 1,
         }
@@ -185,7 +184,7 @@ pub struct GraphCacheConfig {
     pub object_store_cache_max_open_file_handles: usize,
     pub object_store_cache_puts: bool,
     pub preload_sst_on_startup: bool,
-    /// Opt-in bounded cache measurement (ENG-3466). Off by default; when
+    /// Opt-in bounded cache measurement. Off by default; when
     /// off, no observer exists and the per-op cost is one `Option` check.
     pub slatedb_cache_observe: bool,
     pub slatedb_cache_observe_max_resident_records: usize,
@@ -318,6 +317,8 @@ pub struct GraphOpenOptions {
     /// Whether the experimental planner loads the indexer-published planner
     /// statistics, and how long a loaded copy is reused.
     pub planner_statistics: PlannerStatisticsConfig,
+    /// Use published CSC generations for experimental expansion. Default on.
+    pub experimental_csc_expansion: bool,
     /// Peers' writer frontiers (`GRAPH_BUDDY_WAL`). With a feed, each reader
     /// follows its writer's frontier instead of polling object storage for
     /// news; without one, readers behave as before.
@@ -340,6 +341,7 @@ impl Default for GraphOpenOptions {
             reader_manifest_poll_interval: GRAPH_READER_MANIFEST_POLL_INTERVAL,
             fence_backoff_interval: DEFAULT_FENCE_BACKOFF_INTERVAL,
             planner_statistics: PlannerStatisticsConfig::default(),
+            experimental_csc_expansion: true,
             wal_feed: None,
         }
     }
@@ -621,6 +623,7 @@ fn graph_writer_settings(
     cache.apply_to_settings(&mut settings);
     storage_memory.apply_to_settings(&mut settings)?;
     durability.apply_to_settings(&mut settings);
+
     Ok(settings)
 }
 
@@ -630,7 +633,7 @@ pub(crate) async fn open_graph_db(
     cache: &GraphCacheConfig,
     storage_memory: &GraphStorageMemoryConfig,
     durability: &GraphDurabilityConfig,
-    db_cache: Arc<dyn slatedb::db_cache::DbCache>,
+    db_cache: Arc<crate::SharedSlateDbCache>,
 ) -> Result<(Db, Arc<DefaultMetricsRecorder>)> {
     let settings = graph_writer_settings(cache, storage_memory, durability)?;
     // SlateDB registers its internal counters/gauges (L0 SST count, bloom
@@ -641,8 +644,10 @@ pub(crate) async fn open_graph_db(
     let recorder = Arc::new(DefaultMetricsRecorder::new());
     let db = Db::builder(path, object_store)
         .with_settings(settings)
+        .with_merge_operator(crate::counter::merge_operator())
         .with_deferred_compactor_startup(true)
         .with_filter_policies(crate::prefix_filter::graph_filter_policies())
+        .with_resident_filter_budget(db_cache.resident_filter_budget())
         .with_db_cache(db_cache, crate::core::db_cache::next_db_cache_id())
         .with_metrics_recorder(Arc::clone(&recorder) as Arc<dyn MetricsRecorder>)
         .build()
@@ -656,7 +661,7 @@ pub(crate) async fn open_graph_reader(
     cache: &GraphCacheConfig,
     mode: GraphReaderMode,
     manifest_poll_interval: Duration,
-    db_cache: Arc<dyn slatedb::db_cache::DbCache>,
+    db_cache: Arc<crate::SharedSlateDbCache>,
 ) -> Result<(DbReader, Arc<DefaultMetricsRecorder>)> {
     let (builder, recorder) = graph_reader_builder(path, object_store, cache, mode, manifest_poll_interval, db_cache);
     Ok((builder.build().await?, recorder))
@@ -669,7 +674,7 @@ pub(crate) fn graph_reader_builder(
     cache: &GraphCacheConfig,
     mode: GraphReaderMode,
     manifest_poll_interval: Duration,
-    db_cache: Arc<dyn slatedb::db_cache::DbCache>,
+    db_cache: Arc<crate::SharedSlateDbCache>,
 ) -> (slatedb::DbReaderBuilder<Path>, Arc<DefaultMetricsRecorder>) {
     let mut options = DbReaderOptions {
         manifest_poll_interval,
@@ -679,139 +684,11 @@ pub(crate) fn graph_reader_builder(
     let recorder = Arc::new(DefaultMetricsRecorder::new());
     let builder = DbReader::builder(path.into(), object_store)
         .with_options(options)
+        .with_merge_operator(crate::counter::merge_operator())
         .with_filter_policies(crate::prefix_filter::graph_filter_policies())
+        .with_resident_filter_budget(db_cache.resident_filter_budget())
         .with_db_cache(db_cache, crate::core::db_cache::next_db_cache_id())
         .with_reader_mode(mode.into())
         .with_metrics_recorder(Arc::clone(&recorder) as Arc<dyn MetricsRecorder>);
     (builder, recorder)
-}
-
-/// Snapshot the SlateDB storage metrics for one scope's open handles.
-///
-/// A writer node also holds a reader for the same cell; both point at the same
-/// object-store path and the same manifest. Gauges (`l0_sst_count`, mem size)
-/// therefore describe the same underlying state on both, so we take the writer's
-/// value when a writer is present and fall back to the reader's — summing would
-/// double-count. Counters (`request_count`, flushes) record each handle's own
-/// distinct activity, so those are summed.
-pub(crate) fn collect_storage_metrics(
-    writer: Option<&DefaultMetricsRecorder>,
-    reader: Option<&DefaultMetricsRecorder>,
-) -> crate::core::state::GraphStorageMetricsSnapshot {
-    use slatedb::cached_object_store_stats::{
-        CACHE_BYTES as DISK_CACHE_BYTES, EVICTED_BYTES as DISK_CACHE_EVICTED_BYTES, PART_ACCESS_COUNT as DISK_CACHE_PART_ACCESSES,
-        PART_HIT_COUNT as DISK_CACHE_PART_HITS,
-    };
-    use slatedb::compactor::stats::{BYTES_COMPACTED, LAST_COMPACTION_TS_SEC, RUNNING_COMPACTIONS};
-    use slatedb::db_cache_stats::ACCESS_COUNT;
-    use slatedb::db_stats::{
-        BACKPRESSURE_COUNT, FILTER_KIND_LABEL, FILTER_KIND_POINT, FILTER_KIND_PREFIX, IMMUTABLE_MEMTABLE_FLUSHES, L0_FLUSH_BYTES,
-        L0_SST_COUNT, L0_STALL_COUNT, MEMTABLE_WRITE_BYTES, REQUEST_COUNT, SEGMENT_MAX_L0_SST_COUNT, SORTED_RUN_COUNT, SST_COUNT,
-        SST_FILTER_FALSE_POSITIVE_COUNT, SST_FILTER_NEGATIVE_COUNT, SST_FILTER_POSITIVE_COUNT, TOTAL_MEM_SIZE_BYTES,
-    };
-    use slatedb::instrumented_object_store_stats::REQUEST_COUNT as OBJECT_STORE_REQUEST_COUNT;
-    use slatedb::wal_buffer_stats::{WAL_BUFFER_FLUSHES, WAL_BUFFER_FLUSH_REQUESTS, WAL_FLUSH_BYTES};
-    use slatedb_common::metrics::MetricValue;
-
-    let writer_snap = writer.map(DefaultMetricsRecorder::snapshot);
-    let reader_snap = reader.map(DefaultMetricsRecorder::snapshot);
-
-    let as_u64 = |value: &MetricValue| -> u64 {
-        match value {
-            MetricValue::Counter(v) => *v,
-            MetricValue::Gauge(v) | MetricValue::UpDownCounter(v) => (*v).max(0) as u64,
-            MetricValue::Histogram { .. } => 0,
-        }
-    };
-    let read = |snap: &Option<slatedb_common::metrics::Metrics>, name: &str, labels: &[(&str, &str)]| -> Option<u64> {
-        let snap = snap.as_ref()?;
-        let metric = if labels.is_empty() {
-            snap.by_name(name).into_iter().next()
-        } else {
-            snap.by_name_and_labels(name, labels)
-        }?;
-        Some(as_u64(&metric.value))
-    };
-    // Gauge: writer preferred, reader fallback (same manifest, do not sum).
-    let gauge = |name: &str| -> u64 { read(&writer_snap, name, &[]).or_else(|| read(&reader_snap, name, &[])).unwrap_or(0) };
-    // Counter: distinct per handle, sum both.
-    let counter = |name: &str, labels: &[(&str, &str)]| -> u64 {
-        read(&writer_snap, name, labels).unwrap_or(0) + read(&reader_snap, name, labels).unwrap_or(0)
-    };
-    // Some families fan out over labels we do not want to preserve —
-    // `worker_id` on compactor counters, `(component, store_type, api)` on
-    // object-store counters, the two `type`s of L0 stall. Sum every series of
-    // the name whose labels include `required`, on both handles.
-    let counter_sum = |name: &str, required: &[(&str, &str)]| -> u64 {
-        let sum_one = |snap: &Option<slatedb_common::metrics::Metrics>| -> u64 {
-            snap.as_ref().map_or(0, |snap| {
-                snap.by_name(name)
-                    .into_iter()
-                    .filter(|metric| {
-                        required
-                            .iter()
-                            .all(|(key, value)| metric.labels.iter().any(|(k, v)| k == key && v == value))
-                    })
-                    .map(|metric| as_u64(&metric.value))
-                    .sum()
-            })
-        };
-        sum_one(&writer_snap) + sum_one(&reader_snap)
-    };
-    let filter_kind = |name: &str, kind: &str| -> u64 { counter(name, &[(FILTER_KIND_LABEL, kind)]) };
-    let requests_by_component = |op: &str| {
-        let requests = |component: &str| counter_sum(OBJECT_STORE_REQUEST_COUNT, &[("op", op), ("component", component)]);
-        let [db, reader, compactor, gc] = crate::core::state::ObjectStoreRequestsByComponent::COMPONENTS;
-        crate::core::state::ObjectStoreRequestsByComponent {
-            db: requests(db),
-            reader: requests(reader),
-            compactor: requests(compactor),
-            gc: requests(gc),
-        }
-    };
-
-    crate::core::state::GraphStorageMetricsSnapshot {
-        l0_sst_count: gauge(L0_SST_COUNT),
-        sorted_run_count: gauge(SORTED_RUN_COUNT),
-        sst_count: gauge(SST_COUNT),
-        segment_max_l0_sst_count: gauge(SEGMENT_MAX_L0_SST_COUNT),
-        immutable_memtable_flushes: counter(IMMUTABLE_MEMTABLE_FLUSHES, &[]),
-        get_requests: counter(REQUEST_COUNT, &[("op", "get")]),
-        scan_requests: counter(REQUEST_COUNT, &[("op", "scan")]),
-        total_mem_size_bytes: gauge(TOTAL_MEM_SIZE_BYTES),
-        sst_filter_point_positives: filter_kind(SST_FILTER_POSITIVE_COUNT, FILTER_KIND_POINT),
-        sst_filter_point_negatives: filter_kind(SST_FILTER_NEGATIVE_COUNT, FILTER_KIND_POINT),
-        sst_filter_point_false_positives: filter_kind(SST_FILTER_FALSE_POSITIVE_COUNT, FILTER_KIND_POINT),
-        sst_filter_prefix_positives: filter_kind(SST_FILTER_POSITIVE_COUNT, FILTER_KIND_PREFIX),
-        sst_filter_prefix_negatives: filter_kind(SST_FILTER_NEGATIVE_COUNT, FILTER_KIND_PREFIX),
-        sst_filter_prefix_false_positives: filter_kind(SST_FILTER_FALSE_POSITIVE_COUNT, FILTER_KIND_PREFIX),
-        backpressure_writes: counter(BACKPRESSURE_COUNT, &[]),
-        l0_write_stalls: counter_sum(L0_STALL_COUNT, &[]),
-        compaction_bytes: counter_sum(BYTES_COMPACTED, &[]),
-        // The compactor only runs inside the writer `Db`; summing the reader in
-        // is harmless (its series do not exist) and keeps the closure uniform.
-        running_compactions: counter_sum(RUNNING_COMPACTIONS, &[]),
-        last_compaction_timestamp_sec: gauge(LAST_COMPACTION_TS_SEC),
-        memtable_write_bytes: counter(MEMTABLE_WRITE_BYTES, &[]),
-        wal_flush_bytes: counter(WAL_FLUSH_BYTES, &[]),
-        wal_buffer_flushes: counter(WAL_BUFFER_FLUSHES, &[]),
-        wal_buffer_flush_requests: counter(WAL_BUFFER_FLUSH_REQUESTS, &[]),
-        l0_flush_bytes: counter(L0_FLUSH_BYTES, &[]),
-        block_cache_data_hits: counter(ACCESS_COUNT, &[("entry_kind", "data_block"), ("result", "hit")]),
-        block_cache_data_misses: counter(ACCESS_COUNT, &[("entry_kind", "data_block"), ("result", "miss")]),
-        block_cache_filter_hits: counter(ACCESS_COUNT, &[("entry_kind", "filter"), ("result", "hit")]),
-        block_cache_filter_misses: counter(ACCESS_COUNT, &[("entry_kind", "filter"), ("result", "miss")]),
-        object_store_get_requests: counter_sum(OBJECT_STORE_REQUEST_COUNT, &[("op", "get")]),
-        object_store_put_requests: counter_sum(OBJECT_STORE_REQUEST_COUNT, &[("op", "put")]),
-        object_store_get_requests_by_component: requests_by_component("get"),
-        object_store_put_requests_by_component: requests_by_component("put"),
-        // The writer and the reader each build their own disk cache over the
-        // scope's one cache directory. Their hit, access and eviction counts
-        // are each handle's own reads, so they sum; the byte gauge is each
-        // handle's view of the same directory, so it takes one of them.
-        disk_cache_part_hits: counter(DISK_CACHE_PART_HITS, &[]),
-        disk_cache_part_accesses: counter(DISK_CACHE_PART_ACCESSES, &[]),
-        disk_cache_bytes: gauge(DISK_CACHE_BYTES),
-        disk_cache_evicted_bytes: counter(DISK_CACHE_EVICTED_BYTES, &[]),
-    }
 }

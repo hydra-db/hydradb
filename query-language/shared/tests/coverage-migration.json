@@ -2,13 +2,43 @@
   "schema_version": 1,
   "source_revision": "f0bd88219cb9dd8457f257fc63c45504b189b093",
   "target_count": 43,
-  "record_count": 455,
+  "record_count": 515,
   "allowed_dispositions": [
     "retained",
     "dual-covered",
     "migrated"
   ],
   "records": [
+    {
+      "key": "scalar_functions::movies_head_preserves_the_first_value_and_null_semantics",
+      "package": "hydradb-cypher-engine",
+      "target": "scalar_functions",
+      "source_path": "query-language/shared/tests/engine/scalar_functions.rs",
+      "function": "movies_head_preserves_the_first_value_and_null_semantics",
+      "fixture": "common::compat::graph with fresh MemoryStorage",
+      "dialect": "Cypher",
+      "adapters": ["direct hydradb-cypher-engine with MemoryStorage"],
+      "required_layers": ["Parser", "Semantics", "Execution"],
+      "assertion_contracts": ["HEAD preserves the first item, including null and nested lists; empty and null lists yield null. Non-lists and incorrect arities are refused."],
+      "retained_bespoke": ["All source assertions remain authoritative."],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "scalar_functions::movies_case_insensitive_search_predicates",
+      "package": "hydradb-cypher-engine",
+      "target": "scalar_functions",
+      "source_path": "query-language/shared/tests/engine/scalar_functions.rs",
+      "function": "movies_case_insensitive_search_predicates",
+      "fixture": "common::compat::graph with fresh MemoryStorage",
+      "dialect": "Cypher",
+      "adapters": ["direct hydradb-cypher-engine with MemoryStorage"],
+      "required_layers": ["Parser", "Semantics", "Execution"],
+      "assertion_contracts": ["Case-folded CONTAINS and STARTS WITH preserve both matching apple rows. coalesce skips a failing later branch, and case conversion propagates null."],
+      "retained_bespoke": ["All source assertions remain authoritative."],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
     {
       "key": "aggregates::a_group_whose_inputs_are_all_null_has_a_null_minimum",
       "package": "hydradb-cypher-engine",
@@ -806,7 +836,7 @@
       "assertion_contracts": [
         {
           "description": "a relationship an earlier pattern bound does not block anchoring",
-          "test_source": "fn a_relationship_an_earlier_pattern_bound_does_not_block_anchoring() {\n    let engine = CypherEngine::new(fixture());\n    // `r` is bound by the first pattern, so the second one's map reads it from\n    // the seed row whichever side of the expansion it runs on. Only a name\n    // *this* hop produces can read differently after the move, so a name\n    // already bound must not be mistaken for one.\n    let prepared = engine\n        .prepare(\n            \"MATCH (s:Source {source_id: $source_id})<-[r:HAS_CHUNK]-(x:Chunk) \\\n             MATCH (c:Chunk {chunk_id: r.kind})-[r:HAS_CHUNK]->(s) \\\n             RETURN c.chunk_id AS chunk_id\",\n            &parameters(\"src-1\"),\n        )\n        .expect(\"prepare\");\n\n    let explain = prepared.explain();\n    assert!(\n        explain.contains(\"ExpandExec(from=s, relationship=r, types=[HAS_CHUNK], direction=incoming, to=c,\"),\n        \"an already-bound relationship must not block the rewrite: {explain}\"\n    );\n    assert!(\n        !explain.contains(\"VertexPropertyScan(binding=c\"),\n        \"the Chunk scan is exactly what anchoring removes: {explain}\"\n    );\n}",
+          "test_source": "fn a_relationship_an_earlier_pattern_bound_does_not_block_anchoring() {\n    let engine = CypherEngine::new(fixture());\n    // `r` is bound by the first pattern, so the second one's map reads it from\n    // the seed row whichever side of the expansion it runs on. Only a name\n    // *this* hop produces can read differently after the move, so a name\n    // already bound must not be mistaken for one.\n    let prepared = engine\n        .prepare(\n            \"MATCH (s:Source {source_id: $source_id})<-[r:HAS_CHUNK]-(x:Chunk) \\\n             MATCH (c:Chunk {chunk_id: r.kind})-[r:HAS_CHUNK]->(s) \\\n             RETURN c.chunk_id AS chunk_id\",\n            &parameters(\"src-1\"),\n        )\n        .expect(\"prepare\");\n\n    // Anchored on `s`, the reused `r` is then checked between its endpoints\n    // rather than expanded again (see `repeated_binding`).\n    let explain = prepared.explain();\n    assert!(\n        explain.contains(\"BoundRelationshipExec(relationship=r, from=s, source_labels=[], types=[HAS_CHUNK], direction=incoming, to=c,\"),\n        \"an already-bound relationship must not block the rewrite: {explain}\"\n    );\n    assert!(\n        !explain.contains(\"VertexScan(provider=slatedb, access=property-presence, binding=c\"),\n        \"the Chunk scan is exactly what anchoring removes: {explain}\"\n    );\n}",
           "local_helper_sources": [
             {
               "name": "chunk",
@@ -7458,11 +7488,11 @@
       "disposition": "retained"
     },
     {
-      "key": "operator_profile::a_correlated_input_is_counted_once_per_outer_row",
+      "key": "operator_profile::an_independent_join_counts_the_right_input_once_per_outer_row",
       "package": "hydradb-cypher-engine",
       "target": "operator_profile",
       "source_path": "query-language/shared/tests/engine/operator_profile.rs",
-      "function": "a_correlated_input_is_counted_once_per_outer_row",
+      "function": "an_independent_join_counts_the_right_input_once_per_outer_row",
       "fixture": "Six Person vertices, four KNOWS edges; ProfilingStorage/Read hooks and optional overestimated statistics.",
       "dialect": "Cypher engine default dialect; see exact query text",
       "adapters": [
@@ -7474,9 +7504,16 @@
         "Execution"
       ],
       "assertion_contracts": [
-        "Exact original test contract, including all query text, loop cases, expected rows/errors and physical/storage assertions:\n#[tokio::test]\nasync fn a_correlated_input_is_counted_once_per_outer_row() {\n    let (profile, rows, _) = profile(\"MATCH (a:Person) MATCH (a)-[:KNOWS]->(b) RETURN a.entity_id AS a, b.entity_id AS b\").await;\n    assert_eq!(rows, 4);\n    assert_consistent(&profile, rows);\n    let join = by_name(&profile, \"NaturalJoinExec\");\n    let left = profile\n        .operators\n        .iter()\n        .find(|operator| operator.parent == Some(join.id))\n        .expect(\"join has a left input\");\n    let right = profile\n        .operators\n        .iter()\n        .rfind(|operator| operator.parent == Some(join.id))\n        .expect(\"join has a right input\");\n    assert_eq!(left.invocations, 1);\n    assert_eq!(left.rows_out, 6);\n    assert_eq!(right.invocations, 6, \"one correlated run per outer row\");\n}",
-        "Called helper contract:\nfn assert_consistent(profile: &ExecutionProfile, result_rows: usize) {\n    let root = &profile.operators[0];\n    assert_eq!(root.parent, None);\n    assert_eq!(root.invocations, 1);\n    assert_eq!(root.rows_out, result_rows as u64);\n    for operator in &profile.operators {\n        let children_out: u64 = profile\n            .operators\n            .iter()\n            .filter(|child| child.parent == Some(operator.id))\n            .map(|child| child.rows_out)\n            .sum();\n        assert_eq!(operator.rows_in, children_out, \"{operator:#?}\");\n        assert!(operator.self_elapsed <= operator.elapsed);\n        assert!(operator.storage_elapsed <= operator.self_elapsed);\n        assert!(operator.peak_retained_rows >= operator.rows_out / operator.invocations.max(1));\n    }\n}",
-        "Called helper contract:\nfn by_name<'a>(profile: &'a ExecutionProfile, operator: &str) -> &'a OperatorProfile {\n    profile\n        .operators\n        .iter()\n        .find(|profile| profile.operator == operator)\n        .unwrap_or_else(|| panic!(\"no {operator} in {profile:#?}\"))\n}"
+        {
+          "description": "An independent two-scan join remains a NaturalJoin: six Person inputs produce 36 rows, with one left invocation and six right invocations and consistent profiling counters.",
+          "test_source": "query-language/shared/tests/engine/operator_profile.rs::an_independent_join_counts_the_right_input_once_per_outer_row",
+          "local_helper_sources": [
+            "profile",
+            "assert_consistent",
+            "by_name"
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
       ],
       "retained_bespoke": [
         "Operator profile attribution, metrics and scan routing."
@@ -7580,8 +7617,16 @@
         "Execution"
       ],
       "assertion_contracts": [
-        "Exact original test contract, including all query text, loop cases, expected rows/errors and physical/storage assertions:\n#[tokio::test]\nasync fn correlated_seed_reuse_is_not_reported_as_a_full_scan() {\n    let (profile, rows, _) = profile(\"MATCH (a:Person {entity_id: 'p1'}) MATCH (a)-[:KNOWS]->(b:Person) RETURN b.entity_id AS id\").await;\n    assert_eq!(rows, 2);\n    assert!(by_name(&profile, \"AllVertexScan\").invocations > 0);\n    assert!(!profile.ran_full_scan());\n}",
-        "Called helper contract:\nfn by_name<'a>(profile: &'a ExecutionProfile, operator: &str) -> &'a OperatorProfile {\n    profile\n        .operators\n        .iter()\n        .find(|profile| profile.operator == operator)\n        .unwrap_or_else(|| panic!(\"no {operator} in {profile:#?}\"))\n}"
+        {
+          "description": "A retained OPTIONAL MATCH executes the bound inventory access and returns two neighbors without reporting a full inventory scan.",
+          "test_source": "query-language/shared/tests/engine/operator_profile.rs::correlated_seed_reuse_is_not_reported_as_a_full_scan",
+          "local_helper_sources": [
+            "profile",
+            "assert_consistent",
+            "by_name"
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
       ],
       "retained_bespoke": [
         "Operator profile attribution, metrics and scan routing."
@@ -9370,6 +9415,156 @@
       ],
       "assertion_contracts": [
         "Exact original test contract, including all query text, loop cases, expected rows/errors and physical/storage assertions:\n#[tokio::test]\nasync fn the_path_continues_from_the_repeated_node() {\n    // a's only incoming R is from d, which has no self-loop.\n    let result = run(\"MATCH (n:Node {name: 'a'})<-[:R]-(m)-[:R]->(m) RETURN m.name AS name\").await;\n    assert!(table(&result).is_empty());\n}"
+      ],
+      "retained_bespoke": [
+        "Existing direct-engine test remains until exact query, fixture, result/error, phase and adapter equivalence is demonstrated."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "repeated_binding::a_reused_relationship_is_checked_between_its_endpoints",
+      "package": "hydradb-cypher-engine",
+      "target": "repeated_binding",
+      "source_path": "query-language/shared/tests/engine/repeated_binding.rs",
+      "function": "a_reused_relationship_is_checked_between_its_endpoints",
+      "fixture": "common::compat::graph() with the Hub's weighted HAS edges, the Node diamond/cycle and R self-loop.",
+      "dialect": "Cypher 25 (relationship variable reused across MATCH clauses)",
+      "adapters": [
+        "direct hydradb_cypher_engine::CypherEngine / MemoryStorage"
+      ],
+      "required_layers": [
+        "Parser",
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        "Exact original test contract, including all query text, loop cases, expected rows/errors and physical/storage assertions:\n#[tokio::test]\nasync fn a_reused_relationship_is_checked_between_its_endpoints() {\n    let query = format!(\"{BANANA}MATCH (h)-[r:HAS]->(x) RETURN x.name AS x\");\n    let plan = explain(&query);\n    assert!(\n        plan.contains(\"BoundRelationshipExec(relationship=r, from=h, source_labels=[], types=[HAS], direction=outgoing, to=x,\"),\n        \"{plan}\"\n    );\n    assert_eq!(\n        plan.matches(\"ExpandExec(\").count(),\n        1,\n        \"only the anchor expands; r is not expanded again: {plan}\"\n    );\n    let storage = graph();\n    let (rows, expansions, scans) = rows_and_extra_reads(&storage, BANANA, &query).await;\n    assert_eq!(rows, rows![[\"\\\"banana\\\"\"]]);\n    assert_eq!((expansions, scans), (0, 0), \"the reuse reads no adjacency and scans nothing\");\n}"
+      ],
+      "retained_bespoke": [
+        "Existing direct-engine test remains until exact query, fixture, result/error, phase and adapter equivalence is demonstrated."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "repeated_binding::a_fallible_first_node_filter_keeps_its_scan_and_its_error",
+      "package": "hydradb-cypher-engine",
+      "target": "repeated_binding",
+      "source_path": "query-language/shared/tests/engine/repeated_binding.rs",
+      "function": "a_fallible_first_node_filter_keeps_its_scan_and_its_error",
+      "fixture": "common::compat::graph() with the Hub's weighted HAS edges, the Node diamond/cycle and R self-loop.",
+      "dialect": "Cypher 25 (relationship variable reused across MATCH clauses)",
+      "adapters": [
+        "direct hydradb_cypher_engine::CypherEngine / MemoryStorage"
+      ],
+      "required_layers": [
+        "Parser",
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        "Exact original test contract, including all query text, loop cases, expected rows/errors and physical/storage assertions:\n#[tokio::test]\nasync fn a_fallible_first_node_filter_keeps_its_scan_and_its_error() {\n    for tail in [\n        \"MATCH (x:Hub {score: 1 / (size(x.name) - 3)})-[r:R]->(y) RETURN x.name AS x\",\n        \"MATCH (x:Hub WHERE 1 / (size(x.name) - 3) = 1)-[r:R]->(y) RETURN x.name AS x\",\n    ] {\n        let query = format!(\"{BANANA}{tail}\");\n        let plan = explain(&query);\n        assert!(plan.contains(\"binding=x, labels=[Hub]\"), \"the Hub scan stays: {plan}\");\n        assert!(plan.contains(\"BoundRelationshipExec(relationship=r, from=x, source_labels=[]\"), \"{plan}\");\n        let engine = CypherEngine::new(graph());\n        let prepared = engine.prepare(&query, &ParameterMap::new()).expect(\"prepare\");\n        let error = engine\n            .execute_prepared(&prepared)\n            .await\n            .expect_err(\"the written order divides by zero before the hop rejects r\");\n        assert!(error.to_string().to_lowercase().contains(\"zero\"), \"{tail}: {error}\");\n    }\n}"
+      ],
+      "retained_bespoke": [
+        "Existing direct-engine test remains until exact query, fixture, result/error, phase and adapter equivalence is demonstrated."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "repeated_binding::a_reused_relationship_keeps_its_type_and_direction",
+      "package": "hydradb-cypher-engine",
+      "target": "repeated_binding",
+      "source_path": "query-language/shared/tests/engine/repeated_binding.rs",
+      "function": "a_reused_relationship_keeps_its_type_and_direction",
+      "fixture": "common::compat::graph() with the Hub's weighted HAS edges, the Node diamond/cycle and R self-loop.",
+      "dialect": "Cypher 25 (relationship variable reused across MATCH clauses)",
+      "adapters": [
+        "direct hydradb_cypher_engine::CypherEngine / MemoryStorage"
+      ],
+      "required_layers": [
+        "Parser",
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        "Exact original test contract, including all query text, loop cases, expected rows/errors and physical/storage assertions:\n#[tokio::test]\nasync fn a_reused_relationship_keeps_its_type_and_direction() {\n    for (tail, expected) in [\n        // Reversed endpoints, another type, and an incoming spelling of the\n        // same edge.\n        (\"MATCH (i)-[r:HAS]->(h) RETURN i.name AS x\", vec![]),\n        (\"MATCH (h)-[r:R]->(i) RETURN i.name AS x\", vec![]),\n        (\"MATCH ()-[r:R]->() RETURN i.name AS x\", vec![]),\n        (\"MATCH (i)<-[r:HAS]-(h) RETURN i.name AS x\", vec![vec![\"\\\"banana\\\"\".to_string()]]),\n        (\"MATCH (x)<-[r]-(y:Hub) RETURN x.name AS x\", vec![vec![\"\\\"banana\\\"\".to_string()]]),\n        // An OPTIONAL reuse that does not fit keeps the row, its names\n        // still bound.\n        (\n            \"OPTIONAL MATCH (i)-[r:HAS]->(h) RETURN i.name AS x\",\n            vec![vec![\"\\\"banana\\\"\".to_string()]],\n        ),\n        (\"OPTIONAL MATCH (x)-[r:R]->(y) RETURN x.name AS x\", vec![vec![\"null\".to_string()]]),\n    ] {\n        let query = format!(\"{BANANA}{tail}\");\n        assert!(explain(&query).contains(\"BoundRelationshipExec(relationship=r\"), \"{query}\");\n        let storage = graph();\n        let (rows, expansions, scans) = rows_and_extra_reads(&storage, BANANA, &query).await;\n        assert_eq!(rows, expected, \"{tail}\");\n        assert_eq!((expansions, scans), (0, 0), \"{tail}\");\n    }\n}"
+      ],
+      "retained_bespoke": [
+        "Existing direct-engine test remains until exact query, fixture, result/error, phase and adapter equivalence is demonstrated."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "repeated_binding::a_reused_relationship_binds_the_endpoints_its_pattern_left_free",
+      "package": "hydradb-cypher-engine",
+      "target": "repeated_binding",
+      "source_path": "query-language/shared/tests/engine/repeated_binding.rs",
+      "function": "a_reused_relationship_binds_the_endpoints_its_pattern_left_free",
+      "fixture": "common::compat::graph() with the Hub's weighted HAS edges, the Node diamond/cycle and R self-loop.",
+      "dialect": "Cypher 25 (relationship variable reused across MATCH clauses)",
+      "adapters": [
+        "direct hydradb_cypher_engine::CypherEngine / MemoryStorage"
+      ],
+      "required_layers": [
+        "Parser",
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        "Exact original test contract, including all query text, loop cases, expected rows/errors and physical/storage assertions:\n#[tokio::test]\nasync fn a_reused_relationship_binds_the_endpoints_its_pattern_left_free() {\n    for (tail, expected) in [\n        // Neither end bound: the relationship binds both, with no scan of the\n        // first node's label or of the inventory.\n        (\n            \"WITH r MATCH (x)-[r]->(y) RETURN x.name AS x, y.name AS y\",\n            rows![[\"\\\"hub\\\"\", \"\\\"banana\\\"\"]],\n        ),\n        (\n            \"WITH r MATCH (x:Hub)-[r]->(y:Item) RETURN x.name AS x, y.name AS y\",\n            rows![[\"\\\"hub\\\"\", \"\\\"banana\\\"\"]],\n        ),\n        (\"WITH r MATCH (x:Item)-[r]->(y) RETURN x.name AS x, y.name AS y\", vec![]),\n        (\"WITH r MATCH (x)-[r]->(y:Hub) RETURN x.name AS x, y.name AS y\", vec![]),\n        // Undirected: either way round, so both rows when neither end is\n        // bound, and only the one that fits a bound end.\n        (\n            \"WITH r MATCH (x)-[r]-(y) RETURN x.name AS x, y.name AS y ORDER BY x\",\n            rows![[\"\\\"banana\\\"\", \"\\\"hub\\\"\"], [\"\\\"hub\\\"\", \"\\\"banana\\\"\"]],\n        ),\n        (\n            \"MATCH (i)-[r]-(y) RETURN i.name AS x, y.name AS y\",\n            rows![[\"\\\"banana\\\"\", \"\\\"hub\\\"\"]],\n        ),\n        // The path continues from the end the relationship bound.\n        (\n            \"WITH r MATCH (x)-[r]->(y) MATCH (y)<-[s:HAS]-(z) RETURN z.name AS x, y.name AS y\",\n            rows![[\"\\\"hub\\\"\", \"\\\"banana\\\"\"]],\n        ),\n    ] {\n        let query = format!(\"{BANANA}{tail}\");\n        let plan = explain(&query);\n        assert!(plan.contains(\"BoundRelationshipExec(relationship=r\"), \"{query}: {plan}\");\n        let storage = graph();\n        let (rows, _, scans) = rows_and_extra_reads(&storage, BANANA, &query).await;\n        assert_eq!(rows, expected, \"{tail}\");\n        assert_eq!(scans, 0, \"{tail}: the relationship, not a scan, binds the first node\");\n    }\n}"
+      ],
+      "retained_bespoke": [
+        "Existing direct-engine test remains until exact query, fixture, result/error, phase and adapter equivalence is demonstrated."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "repeated_binding::an_undirected_reuse_of_a_self_loop_yields_one_row",
+      "package": "hydradb-cypher-engine",
+      "target": "repeated_binding",
+      "source_path": "query-language/shared/tests/engine/repeated_binding.rs",
+      "function": "an_undirected_reuse_of_a_self_loop_yields_one_row",
+      "fixture": "common::compat::graph() with the Hub's weighted HAS edges, the Node diamond/cycle and R self-loop.",
+      "dialect": "Cypher 25 (relationship variable reused across MATCH clauses)",
+      "adapters": [
+        "direct hydradb_cypher_engine::CypherEngine / MemoryStorage"
+      ],
+      "required_layers": [
+        "Parser",
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        "Exact original test contract, including all query text, loop cases, expected rows/errors and physical/storage assertions:\n#[tokio::test]\nasync fn an_undirected_reuse_of_a_self_loop_yields_one_row() {\n    let anchor = \"MATCH (n:Node {name: 'loop'})-[r:R]->() \";\n    let storage = graph();\n    let (rows, expansions, _) = rows_and_extra_reads(\n        &storage,\n        anchor,\n        &format!(\"{anchor}WITH r MATCH (x)-[r]-(y) RETURN x.name AS x, y.name AS y\"),\n    )\n    .await;\n    assert_eq!(rows, rows![[\"\\\"loop\\\"\", \"\\\"loop\\\"\"]]);\n    assert_eq!(expansions, 0);\n    let (rows, _, _) = rows_and_extra_reads(&storage, anchor, &format!(\"{anchor}MATCH (n)-[r]->(n) RETURN n.name AS x\")).await;\n    assert_eq!(rows, rows![[\"\\\"loop\\\"\"]]);\n}"
+      ],
+      "retained_bespoke": [
+        "Existing direct-engine test remains until exact query, fixture, result/error, phase and adapter equivalence is demonstrated."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "repeated_binding::reusing_a_hub_relationship_reads_none_of_the_hubs_edges",
+      "package": "hydradb-cypher-engine",
+      "target": "repeated_binding",
+      "source_path": "query-language/shared/tests/engine/repeated_binding.rs",
+      "function": "reusing_a_hub_relationship_reads_none_of_the_hubs_edges",
+      "fixture": "Bespoke MemoryStorage: one Entity hub with 60 outgoing RELATES edges.",
+      "dialect": "Cypher 25 (relationship variable reused across MATCH clauses)",
+      "adapters": [
+        "direct hydradb_cypher_engine::CypherEngine / MemoryStorage"
+      ],
+      "required_layers": [
+        "Parser",
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        "Exact original test contract, including all query text, loop cases, expected rows/errors and physical/storage assertions:\n#[tokio::test]\nasync fn reusing_a_hub_relationship_reads_none_of_the_hubs_edges() {\n    let mut vertices = vec![VertexRecord::new(1).with_label(\"Entity\")];\n    vertices.extend((100..160).map(|id| VertexRecord::new(id).with_label(\"Entity\")));\n    let storage = MemoryStorage::with_graph(vertices, (0..60).map(|k| RelationshipRecord::new(1000 + k, 1, 100 + k, \"RELATES\")));\n    let anchor = \"MATCH (a:Entity)-[r:RELATES]->(b) WHERE id(b) = 105 \";\n    let engine = CypherEngine::new(storage.clone());\n    let records = || *storage.expanded_relationship_records.lock().unwrap();\n    let query = |tail: &str| format!(\"{anchor}{tail}\");\n    let run = |query: String| {\n        let engine = &engine;\n        async move {\n            let prepared = engine\n                .prepare(&query, &ParameterMap::new())\n                .unwrap_or_else(|error| panic!(\"{query}: {error}\"));\n            table(\n                &engine\n                    .execute_prepared(&prepared)\n                    .await\n                    .unwrap_or_else(|error| panic!(\"{query}: {error}\")),\n            )\n        }\n    };\n    let before = records();\n    run(query(\"RETURN id(b) AS c\")).await;\n    let anchor_records = records() - before;\n    for (tail, expected) in [\n        (\"MATCH (a)-[r:RELATES]->(c) RETURN id(c) AS c\", rows![[\"105\"]]),\n        (\"MATCH (a)-[r:RELATES]-(c) RETURN id(c) AS c\", rows![[\"105\"]]),\n        (\"MATCH (c)-[r:RELATES]->(a) RETURN id(c) AS c\", vec![]),\n    ] {\n        let before = records();\n        assert_eq!(run(query(tail)).await, expected, \"{tail}\");\n        assert_eq!(\n            records() - before,\n            anchor_records,\n            \"{tail}: the reuse reads no relationship of the hub\"\n        );\n    }\n}"
       ],
       "retained_bespoke": [
         "Existing direct-engine test remains until exact query, fixture, result/error, phase and adapter equivalence is demonstrated."
@@ -11233,6 +11428,81 @@
       ],
       "assertion_contracts": [
         "Exact source assertion contract (including all query variants, loops, expected values and multiplicity):\n#[test]\nfn two_bounds_on_one_property_are_one_candidate() {\n    let plan = corpus_access(CORPUS[6], &example_scope());\n    let GraphPhysicalPlan::VertexPropertyRangeSeek {\n        lower,\n        upper,\n        estimated_rows,\n        ..\n    } = &plan\n    else {\n        panic!(\"expected a range seek, got {plan:?}\");\n    };\n    assert!(matches!(lower, Some((value, true)) if value.value == ScalarValue::Integer(10)));\n    assert!(matches!(upper, Some((value, false)) if value.value == ScalarValue::Integer(20)));\n    // 10/500 of 50,000, and no other type is walked between two numbers.\n    assert_eq!(*estimated_rows, 1_000);\n}"
+      ],
+      "retained_bespoke": [
+        "Retain original engine-specific test and every planner, statistics, profiling, storage-probe, resource-limit, identity, or regression assertion shown in source contract; declarative rows cannot establish those properties."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "statistics_access::an_unestimated_range_alone_walks_its_own_slice",
+      "package": "hydradb-cypher-engine",
+      "target": "statistics_access",
+      "source_path": "query-language/shared/tests/engine/statistics_access.rs",
+      "function": "an_unestimated_range_alone_walks_its_own_slice",
+      "fixture": "statistics_access.rs helpers: corpus_parameters/CORPUS and RankingStatistics or UnknownStatistics; execution tests use mixed_fixture, wide_fixture, tenant_sources or locally constructed MemoryStorage as specified in contract; same_rows_as_filter_only additionally asserts ranked range-seek versus unranked plan and row equality.",
+      "dialect": "Cypher (engine default; Neo4j CYPHER 25 reference where noted in source)",
+      "adapters": [
+        "direct hydradb-cypher-engine with MemoryStorage (current test; not production legacy/experimental adapters)"
+      ],
+      "required_layers": [
+        "Parser",
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        "Exact source assertion contract (including all query variants, loops, expected values and multiplicity):\n#[test]\nfn an_unestimated_range_alone_walks_its_own_slice() {\n    let statistics = RankingStatistics::default()\n        .label(\"Source\", 50_000)\n        .property(\"created_at\", 1_000, 900);\n    let query = \"MATCH (s:Source) WHERE s.created_at >= 'a' AND s.created_at < 'b' RETURN s\";\n    let plan = corpus_access(query, &statistics);\n    assert_eq!(vertex_scan(&plan).access_kind(), \"property-range\", \"{plan:?}\");\n    let explain = explain_physical_plan(&plan);\n    assert!(explain.contains(\"lower=inclusive 'a', upper=exclusive 'b'\"), \"{explain}\");\n    let unranked = corpus_access(query, &UnknownStatistics);\n    assert_ne!(vertex_scan(&unranked).access_kind(), \"property-range\", \"{unranked:?}\");\n    let unknown_property = RankingStatistics::default().label(\"Source\", 50_000);\n    assert_eq!(\n        explain_corpus(query, &unknown_property),\n        explain_corpus(query, &UnknownStatistics),\n        \"a property statistics do not know plans as without them\"\n    );\n    // A label smaller than the property is scanned, as it was: only a\n    // presence plan gains the bounded walk, and its fallback is that plan.\n    let small_label = RankingStatistics::default().label(\"Source\", 2).property(\"created_at\", 102, 102);\n    let plan = corpus_access(query, &small_label);\n    assert_eq!(vertex_scan(&plan).access_kind(), \"label-prefix\", \"{plan:?}\");\n}"
+      ],
+      "retained_bespoke": [
+        "Retain original engine-specific test and every planner, statistics, profiling, storage-probe, resource-limit, identity, or regression assertion shown in source contract; declarative rows cannot establish those properties."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "statistics_access::an_unestimated_string_range_keeps_the_filter_only_rows",
+      "package": "hydradb-cypher-engine",
+      "target": "statistics_access",
+      "source_path": "query-language/shared/tests/engine/statistics_access.rs",
+      "function": "an_unestimated_string_range_keeps_the_filter_only_rows",
+      "fixture": "statistics_access.rs helpers: corpus_parameters/CORPUS and RankingStatistics or UnknownStatistics; execution tests use mixed_fixture, wide_fixture, tenant_sources or locally constructed MemoryStorage as specified in contract; same_rows_as_filter_only additionally asserts ranked range-seek versus unranked plan and row equality.",
+      "dialect": "Cypher (engine default; Neo4j CYPHER 25 reference where noted in source)",
+      "adapters": [
+        "direct hydradb-cypher-engine with MemoryStorage (current test; not production legacy/experimental adapters)"
+      ],
+      "required_layers": [
+        "Parser",
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        "Exact source assertion contract (including all query variants, loops, expected values and multiplicity):\n#[tokio::test]\nasync fn an_unestimated_string_range_keeps_the_filter_only_rows() {\n    let storage = mixed_fixture();\n    let statistics = RankingStatistics::default()\n        .label(\"Source\", 50_000)\n        .property(\"created_at\", 1_000, 900);\n    let rows = same_rows_as_filter_only(\n        &storage,\n        \"MATCH (s:Source) WHERE s.created_at >= '0' AND s.created_at < '9' RETURN s\",\n        &statistics,\n    )\n    .await;\n    assert_eq!(rows, vec![11]);\n}"
+      ],
+      "retained_bespoke": [
+        "Retain original engine-specific test and every planner, statistics, profiling, storage-probe, resource-limit, identity, or regression assertion shown in source contract; declarative rows cannot establish those properties."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "statistics_access::a_fallible_residual_keeps_the_presence_plan_and_its_error",
+      "package": "hydradb-cypher-engine",
+      "target": "statistics_access",
+      "source_path": "query-language/shared/tests/engine/statistics_access.rs",
+      "function": "a_fallible_residual_keeps_the_presence_plan_and_its_error",
+      "fixture": "statistics_access.rs helpers: corpus_parameters/CORPUS and RankingStatistics or UnknownStatistics; execution tests use mixed_fixture, wide_fixture, tenant_sources or locally constructed MemoryStorage as specified in contract; same_rows_as_filter_only additionally asserts ranked range-seek versus unranked plan and row equality.",
+      "dialect": "Cypher (engine default; Neo4j CYPHER 25 reference where noted in source)",
+      "adapters": [
+        "direct hydradb-cypher-engine with MemoryStorage (current test; not production legacy/experimental adapters)"
+      ],
+      "required_layers": [
+        "Parser",
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        "Exact source assertion contract (including all query variants, loops, expected values and multiplicity):\n#[tokio::test]\nasync fn a_fallible_residual_keeps_the_presence_plan_and_its_error() {\n    let storage = MemoryStorage::with_vertices([source(1, Some(string(\"a\")))]);\n    let statistics = RankingStatistics::default().label(\"Source\", 50_000).property(\"created_at\", 1, 1);\n    let (parameters, lists) = corpus_parameters();\n    let query = \"MATCH (s:Source) WHERE s.created_at >= 'b' AND 1 / 0 = 0 RETURN s\";\n    for (name, provider) in [(\"ranked\", &statistics as &dyn StatisticsProvider), (\"unranked\", &UnknownStatistics)] {\n        let prepared = prepare(query, &parameters, &lists, provider);\n        assert!(\n            !prepared.explain().contains(\"access=property-range\"),\n            \"{name}: {}\",\n            prepared.explain()\n        );\n        let error = CypherEngine::new(storage.clone())\n            .execute_prepared(&prepared)\n            .await\n            .expect_err(\"the division raises on the row outside the range\");\n        assert!(error.to_string().to_lowercase().contains(\"zero\"), \"{name}: {error}\");\n    }\n    // A total residual beside the range is still narrowed.\n    let total = \"MATCH (s:Source) WHERE s.created_at >= 'b' AND s.created_at IS NOT NULL RETURN s\";\n    let prepared = prepare(total, &parameters, &lists, &statistics);\n    assert!(prepared.explain().contains(\"access=property-range\"), \"{}\", prepared.explain());\n}"
       ],
       "retained_bespoke": [
         "Retain original engine-specific test and every planner, statistics, profiling, storage-probe, resource-limit, identity, or regression assertion shown in source contract; declarative rows cannot establish those properties."
@@ -13327,11 +13597,11 @@
       "disposition": "retained"
     },
     {
-      "key": "identity_pushdown::conjunctive_and_stacked_identity_equalities_preserve_invalid_value_errors",
+      "key": "identity_pushdown::conjunctive_and_stacked_identity_equalities_discard_nonmatching_values",
       "package": "hydradb-cypher-engine",
       "target": "identity_pushdown",
       "source_path": "query-language/shared/tests/engine/identity_pushdown.rs",
-      "function": "conjunctive_and_stacked_identity_equalities_preserve_invalid_value_errors",
+      "function": "conjunctive_and_stacked_identity_equalities_discard_nonmatching_values",
       "fixture": "Inline deterministic MemoryStorage fixture and locally referenced helpers; see exact source contract.",
       "dialect": "Cypher engine syntax; hand-built plan tests do not parse a dialect",
       "adapters": [
@@ -13344,8 +13614,8 @@
       ],
       "assertion_contracts": [
         {
-          "description": "conjunctive and stacked identity equalities preserve invalid value errors",
-          "test_source": "query-language/shared/tests/engine/identity_pushdown.rs::conjunctive_and_stacked_identity_equalities_preserve_invalid_value_errors",
+          "description": "conjunctive and stacked identity equalities discard nonmatching values",
+          "test_source": "query-language/shared/tests/engine/identity_pushdown.rs::conjunctive_and_stacked_identity_equalities_discard_nonmatching_values",
           "local_helper_sources": [],
           "shared_helper_reference": "query-language/shared/tests/engine/common/"
         }
@@ -13747,11 +14017,11 @@
       "disposition": "retained"
     },
     {
-      "key": "identity_pushdown::single_identity_equality_preserves_invalid_value_errors",
+      "key": "identity_pushdown::single_identity_equality_discards_nonmatching_values",
       "package": "hydradb-cypher-engine",
       "target": "identity_pushdown",
       "source_path": "query-language/shared/tests/engine/identity_pushdown.rs",
-      "function": "single_identity_equality_preserves_invalid_value_errors",
+      "function": "single_identity_equality_discards_nonmatching_values",
       "fixture": "Inline deterministic MemoryStorage fixture and locally referenced helpers; see exact source contract.",
       "dialect": "Cypher engine syntax; hand-built plan tests do not parse a dialect",
       "adapters": [
@@ -13764,8 +14034,8 @@
       ],
       "assertion_contracts": [
         {
-          "description": "single identity equality preserves invalid value errors",
-          "test_source": "query-language/shared/tests/engine/identity_pushdown.rs::single_identity_equality_preserves_invalid_value_errors",
+          "description": "single identity equality discards nonmatching values",
+          "test_source": "query-language/shared/tests/engine/identity_pushdown.rs::single_identity_equality_discards_nonmatching_values",
           "local_helper_sources": [],
           "shared_helper_reference": "query-language/shared/tests/engine/common/"
         }
@@ -13824,13 +14094,14 @@
       ],
       "assertion_contracts": [
         {
-          "description": "Preserve the exact seven-row multiset and encounter order, parent associations, parallel relationships and tenant/collection scope; expand each distinct source/direction once and reduce matching relationship work without combining source buffers.",
+          "description": "Preserve the seven-row multiset, parent associations, parallel relationships and tenant/collection scope against an explicitly unrewritten reference; issue one source batch and two batched orientations for the second hop.",
           "test_source": "query-language/shared/tests/engine/connected_match_batching.rs::connected_matches_preserve_raw_bags_shared_parents_and_scope",
           "local_helper_sources": [
             "fixture",
             "parameters",
-            "work",
-            "benchmark_fixture where applicable"
+            "prepare_unrewritten",
+            "run_unrewritten",
+            "work"
           ],
           "shared_helper_reference": "query-language/shared/tests/engine/common/"
         }
@@ -13859,13 +14130,14 @@
       ],
       "assertion_contracts": [
         {
-          "description": "Preserve global DISTINCT, deterministic ordering and caps including zero; duplicate list values do not multiply results.",
+          "description": "Preserve global DISTINCT, ordering and caps including zero against the unrewritten WITH reference; batching reduces relationship work without changing membership semantics.",
           "test_source": "query-language/shared/tests/engine/connected_match_batching.rs::distinct_order_and_cap_apply_globally_after_batching",
           "local_helper_sources": [
             "fixture",
             "parameters",
-            "work",
-            "benchmark_fixture where applicable"
+            "prepare_unrewritten",
+            "run_unrewritten",
+            "work"
           ],
           "shared_helper_reference": "query-language/shared/tests/engine/common/"
         }
@@ -13929,13 +14201,14 @@
       ],
       "assertion_contracts": [
         {
-          "description": "Preserve explicit direction, reciprocal and parallel relationship identities and self-loop deduplication.",
+          "description": "Preserve direction, reciprocal and parallel relationship identities and self-loop deduplication against an explicitly unrewritten reference, batching both source IDs into each orientation.",
           "test_source": "query-language/shared/tests/engine/connected_match_batching.rs::incoming_outgoing_undirected_and_self_loops_keep_relationship_identity",
           "local_helper_sources": [
             "fixture",
             "parameters",
-            "work",
-            "benchmark_fixture where applicable"
+            "prepare_unrewritten",
+            "run_unrewritten",
+            "work"
           ],
           "shared_helper_reference": "query-language/shared/tests/engine/common/"
         }
@@ -13947,11 +14220,11 @@
       "disposition": "retained"
     },
     {
-      "key": "connected_match_batching::unsupported_boundaries_keep_scalar_expansions_and_answers",
+      "key": "connected_match_batching::required_match_pipelines_decorrelate_through_filters_paths_and_input_operators",
       "package": "hydradb-cypher-engine",
       "target": "connected_match_batching",
       "source_path": "query-language/shared/tests/engine/connected_match_batching.rs",
-      "function": "unsupported_boundaries_keep_scalar_expansions_and_answers",
+      "function": "required_match_pipelines_decorrelate_through_filters_paths_and_input_operators",
       "fixture": "Inline deterministic MemoryStorage fixture and benchmark_fixture; see source for shared chunks, sources, parallel edges and scope variants.",
       "dialect": "Cypher engine syntax; VALUE scalar-subquery case also covers the shared GQL expression",
       "adapters": [
@@ -13964,13 +14237,14 @@
       ],
       "assertion_contracts": [
         {
-          "description": "Retain scalar frontier requests and exact answers for unrestricted scans, OPTIONAL, WITH, variable hops, windows, bound targets and unsafe filters.",
-          "test_source": "query-language/shared/tests/engine/connected_match_batching.rs::unsupported_boundaries_keep_scalar_expansions_and_answers",
+          "description": "Remove required NaturalJoin operators and match unrewritten result multisets across filters, arithmetic, CASE, relationship properties, WITH/DISTINCT aliases, left-side UNWIND/windows, named paths, and variable hops; expansion must consume multiple sources.",
+          "test_source": "query-language/shared/tests/engine/connected_match_batching.rs::required_match_pipelines_decorrelate_through_filters_paths_and_input_operators",
           "local_helper_sources": [
             "fixture",
             "parameters",
-            "work",
-            "benchmark_fixture where applicable"
+            "prepare_unrewritten",
+            "run_unrewritten",
+            "work"
           ],
           "shared_helper_reference": "query-language/shared/tests/engine/common/"
         }
@@ -14069,13 +14343,14 @@
       ],
       "assertion_contracts": [
         {
-          "description": "Propagate typed cancellation at batch/input/anchor/retain/replay checkpoints and enforce the intermediate-row allowance.",
+          "description": "Propagate typed cancellation at the executing expansion input/relationship/output checkpoints and enforce the intermediate-row allowance.",
           "test_source": "query-language/shared/tests/engine/connected_match_batching.rs::connected_expansion_propagates_cancellation_and_row_budget",
           "local_helper_sources": [
             "fixture",
             "parameters",
-            "work",
-            "benchmark_fixture where applicable"
+            "prepare_unrewritten",
+            "run_unrewritten",
+            "work"
           ],
           "shared_helper_reference": "query-language/shared/tests/engine/common/"
         }
@@ -14139,13 +14414,14 @@
       ],
       "assertion_contracts": [
         {
-          "description": "Explicit ignored benchmark: all ten executions return identical 1,000 ordered rows; batching strictly reduces calls, frontier IDs and matching relationship work, with timing reported rather than asserted.",
+          "description": "Explicit ignored benchmark: compare rewritten execution against an explicitly unrewritten WITH reference over ten executions; preserve 1,000 ordered results and reduce storage work, reporting timings without a latency threshold.",
           "test_source": "query-language/shared/tests/engine/connected_match_batching.rs::benchmark_connected_match_batching",
           "local_helper_sources": [
             "fixture",
             "parameters",
-            "work",
-            "benchmark_fixture where applicable"
+            "prepare_unrewritten",
+            "run_unrewritten",
+            "work"
           ],
           "shared_helper_reference": "query-language/shared/tests/engine/common/"
         }
@@ -14509,6 +14785,1551 @@
       ],
       "retained_bespoke": [
         "Retain the exact assertions for source-layout semantics, internal identities versus user properties, and transport column-name parity; generic TCK fixtures do not select a collection layout."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "byog_identity::identity_equality_with_negative_stored_integer_is_numeric",
+      "package": "hydradb-cypher-engine",
+      "target": "byog_identity",
+      "source_path": "query-language/shared/tests/engine/byog_identity.rs",
+      "function": "identity_equality_with_negative_stored_integer_is_numeric",
+      "fixture": "BYOG MemoryStorage fixture in byog_identity.rs: three nodes and three relationships with distinct stored and internal IDs.",
+      "dialect": "Cypher with explicit BYOG versus managed id-property semantics",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and execution with per-collection id-property semantics"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "identity equality with negative stored integer is numeric",
+          "test_source": "#[tokio::test]\nasync fn identity_equality_with_negative_stored_integer_is_numeric() {\n    for byog in [false, true] {\n        let query = \"MATCH (n:Reviewer586) RETURN n.id = n.delta, n.delta = n.id, n.id <> n.delta, n.delta <> n.id\";\n        let actual = run(query, byog).await;\n        assert_eq!(actual, rows![[\"false\", \"false\", \"true\", \"true\"]]);\n        let identity = if byog { \"7\" } else { \"#7\" };\n        for (predicate, expected) in [\n            (\"n.id = n.delta\", vec![]),\n            (\"n.delta = n.id\", vec![]),\n            (\"n.id <> n.delta\", rows![[identity]]),\n            (\"n.delta <> n.id\", rows![[identity]]),\n        ] {\n            let query = format!(\"MATCH (n:Reviewer586) WHERE {predicate} RETURN n.id\");\n            let actual = run(&query, byog).await;\n            assert_eq!(actual, expected, \"{query}, byog={byog}\");\n        }\n    }\n}",
+          "local_helper_sources": [
+            "//! User properties and internal identities must stay distinct across every access form.\nmod common;\nuse common::{compat::table, MemoryStorage};\nuse hydradb_cypher_engine::{\n    CypherEngine, ListParameterMap, LoweredTemplate, ParameterMap, RelationshipRecord, ScalarValue, UnknownStatistics, VertexRecord,\n};\n\nfn graph() -> MemoryStorage {\n    MemoryStorage::with_graph(\n        [\n            VertexRecord::new(0)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::String(\"user-a\".into())),\n            VertexRecord::new(1)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::Integer(900)),\n            VertexRecord::new(2).with_label(\"Item\"),\n            VertexRecord::new(7)\n                .with_label(\"Reviewer586\")\n                .with_property(\"id\", ScalarValue::Integer(7))\n                .with_property(\"delta\", ScalarValue::Integer(-1)),\n        ],\n        [\n            RelationshipRecord::new(0, 0, 1, \"LINK\").with_property(\"id\", ScalarValue::String(\"edge-user\".into())),\n            RelationshipRecord::new(1, 0, 1, \"LINK\"),\n            RelationshipRecord::new(2, 2, 2, \"LINK\").with_property(\"id\", ScalarValue::Integer(700)),\n        ],\n    )\n}\nasync fn run(query: &str, byog: bool) -> Vec<Vec<String>> {\n    run_with_parameters(query, byog, &ParameterMap::new()).await\n}\nasync fn run_with_parameters(query: &str, byog: bool, parameters: &ParameterMap) -> Vec<Vec<String>> {\n    let (template, _) = LoweredTemplate::lower_timed_with_id_properties(query, byog).unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    let prepared = template\n        .bind(parameters, &ListParameterMap::new())\n        .plan_with_statistics(&UnknownStatistics)\n        .unwrap();\n    let result = CypherEngine::new(graph())\n        .execute_prepared(&prepared)\n        .await\n        .unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    table(&result)\n}\n"
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "Retain the exact assertions for source-layout semantics, internal identities versus user properties, and transport column-name parity; generic TCK fixtures do not select a collection layout."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "byog_identity::identity_float_candidates_preserve_exactness_at_u64_boundaries",
+      "package": "hydradb-cypher-engine",
+      "target": "byog_identity",
+      "source_path": "query-language/shared/tests/engine/byog_identity.rs",
+      "function": "identity_float_candidates_preserve_exactness_at_u64_boundaries",
+      "fixture": "BYOG MemoryStorage fixture in byog_identity.rs: three nodes and three relationships with distinct stored and internal IDs.",
+      "dialect": "Cypher with explicit BYOG versus managed id-property semantics",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and execution with per-collection id-property semantics"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "identity float candidates preserve exactness at u64 boundaries",
+          "test_source": "#[tokio::test]\nasync fn identity_float_candidates_preserve_exactness_at_u64_boundaries() {\n    for (id, candidate, matches) in [\n        (0, \"-0.0\", true),\n        (9_007_199_254_740_992, \"9007199254740992.0\", true),\n        (9_007_199_254_740_993, \"9007199254740992.0\", false),\n        (u64::MAX, \"18446744073709551616.0\", false),\n    ] {\n        for byog in [false, true] {\n            let engine = CypherEngine::new(MemoryStorage::with_vertices([VertexRecord::new(id)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::Integer(i128::from(id)))]));\n            let parameters = ParameterMap::from([(\"candidate\".into(), ScalarValue::Float(candidate.into()))]);\n            for predicate in [\n                format!(\"n.id={candidate}\"),\n                format!(\"{candidate}=n.id\"),\n                if candidate.starts_with('-') {\n                    \"n.id IN [$candidate]\".to_string()\n                } else {\n                    format!(\"n.id IN [{candidate}]\")\n                },\n            ] {\n                for filter in [false, true] {\n                    let query = if filter {\n                        format!(\"MATCH (n:Item) WHERE {predicate} RETURN true\")\n                    } else {\n                        format!(\"MATCH (n:Item) RETURN {predicate}\")\n                    };\n                    let (template, _) = LoweredTemplate::lower_timed_with_id_properties(&query, byog).unwrap();\n                    let prepared = template\n                        .bind(&parameters, &ListParameterMap::new())\n                        .plan_with_statistics(&UnknownStatistics)\n                        .unwrap();\n                    let actual = table(&engine.execute_prepared(&prepared).await.unwrap());\n                    let expected = if filter && !matches {\n                        vec![]\n                    } else {\n                        vec![vec![matches.to_string()]]\n                    };\n                    assert_eq!(actual, expected, \"{query}, id={id}, byog={byog}\");\n                }\n            }\n        }\n    }\n}",
+          "local_helper_sources": [
+            "//! User properties and internal identities must stay distinct across every access form.\nmod common;\nuse common::{compat::table, MemoryStorage};\nuse hydradb_cypher_engine::{\n    CypherEngine, ListParameterMap, LoweredTemplate, ParameterMap, RelationshipRecord, ScalarValue, UnknownStatistics, VertexRecord,\n};\n\nfn graph() -> MemoryStorage {\n    MemoryStorage::with_graph(\n        [\n            VertexRecord::new(0)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::String(\"user-a\".into())),\n            VertexRecord::new(1)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::Integer(900)),\n            VertexRecord::new(2).with_label(\"Item\"),\n            VertexRecord::new(7)\n                .with_label(\"Reviewer586\")\n                .with_property(\"id\", ScalarValue::Integer(7))\n                .with_property(\"delta\", ScalarValue::Integer(-1)),\n        ],\n        [\n            RelationshipRecord::new(0, 0, 1, \"LINK\").with_property(\"id\", ScalarValue::String(\"edge-user\".into())),\n            RelationshipRecord::new(1, 0, 1, \"LINK\"),\n            RelationshipRecord::new(2, 2, 2, \"LINK\").with_property(\"id\", ScalarValue::Integer(700)),\n        ],\n    )\n}\nasync fn run(query: &str, byog: bool) -> Vec<Vec<String>> {\n    run_with_parameters(query, byog, &ParameterMap::new()).await\n}\nasync fn run_with_parameters(query: &str, byog: bool, parameters: &ParameterMap) -> Vec<Vec<String>> {\n    let (template, _) = LoweredTemplate::lower_timed_with_id_properties(query, byog).unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    let prepared = template\n        .bind(parameters, &ListParameterMap::new())\n        .plan_with_statistics(&UnknownStatistics)\n        .unwrap();\n    let result = CypherEngine::new(graph())\n        .execute_prepared(&prepared)\n        .await\n        .unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    table(&result)\n}\n"
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "Retain the exact assertions for source-layout semantics, internal identities versus user properties, and transport column-name parity; generic TCK fixtures do not select a collection layout."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "byog_identity::identity_float_ranges_compare_numerically_in_both_orders",
+      "package": "hydradb-cypher-engine",
+      "target": "byog_identity",
+      "source_path": "query-language/shared/tests/engine/byog_identity.rs",
+      "function": "identity_float_ranges_compare_numerically_in_both_orders",
+      "fixture": "BYOG MemoryStorage fixture in byog_identity.rs: three nodes and three relationships with distinct stored and internal IDs.",
+      "dialect": "Cypher with explicit BYOG versus managed id-property semantics",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and execution with per-collection id-property semantics"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "identity float ranges compare numerically in both orders",
+          "test_source": "#[tokio::test]\nasync fn identity_float_ranges_compare_numerically_in_both_orders() {\n    for byog in [false, true] {\n        for (predicate, matches) in [(\"n.id<7.5\", true), (\"7.5>n.id\", true), (\"n.id>7.5\", false), (\"7.5<n.id\", false)] {\n            let query = format!(\"MATCH (n:Reviewer586) RETURN {predicate}\");\n            assert_eq!(run(&query, byog).await, vec![vec![matches.to_string()]], \"{query}, byog={byog}\");\n            let query = format!(\"MATCH (n:Reviewer586) WHERE {predicate} RETURN true\");\n            let expected = if matches { rows![[\"true\"]] } else { vec![] };\n            assert_eq!(run(&query, byog).await, expected, \"{query}, byog={byog}\");\n        }\n    }\n}",
+          "local_helper_sources": [
+            "//! User properties and internal identities must stay distinct across every access form.\nmod common;\nuse common::{compat::table, MemoryStorage};\nuse hydradb_cypher_engine::{\n    CypherEngine, ListParameterMap, LoweredTemplate, ParameterMap, RelationshipRecord, ScalarValue, UnknownStatistics, VertexRecord,\n};\n\nfn graph() -> MemoryStorage {\n    MemoryStorage::with_graph(\n        [\n            VertexRecord::new(0)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::String(\"user-a\".into())),\n            VertexRecord::new(1)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::Integer(900)),\n            VertexRecord::new(2).with_label(\"Item\"),\n            VertexRecord::new(7)\n                .with_label(\"Reviewer586\")\n                .with_property(\"id\", ScalarValue::Integer(7))\n                .with_property(\"delta\", ScalarValue::Integer(-1)),\n        ],\n        [\n            RelationshipRecord::new(0, 0, 1, \"LINK\").with_property(\"id\", ScalarValue::String(\"edge-user\".into())),\n            RelationshipRecord::new(1, 0, 1, \"LINK\"),\n            RelationshipRecord::new(2, 2, 2, \"LINK\").with_property(\"id\", ScalarValue::Integer(700)),\n        ],\n    )\n}\nasync fn run(query: &str, byog: bool) -> Vec<Vec<String>> {\n    run_with_parameters(query, byog, &ParameterMap::new()).await\n}\nasync fn run_with_parameters(query: &str, byog: bool, parameters: &ParameterMap) -> Vec<Vec<String>> {\n    let (template, _) = LoweredTemplate::lower_timed_with_id_properties(query, byog).unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    let prepared = template\n        .bind(parameters, &ListParameterMap::new())\n        .plan_with_statistics(&UnknownStatistics)\n        .unwrap();\n    let result = CypherEngine::new(graph())\n        .execute_prepared(&prepared)\n        .await\n        .unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    table(&result)\n}\n"
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "Retain the exact assertions for source-layout semantics, internal identities versus user properties, and transport column-name parity; generic TCK fixtures do not select a collection layout."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "byog_identity::identity_numeric_candidates_match_projection_point_lookup_and_membership",
+      "package": "hydradb-cypher-engine",
+      "target": "byog_identity",
+      "source_path": "query-language/shared/tests/engine/byog_identity.rs",
+      "function": "identity_numeric_candidates_match_projection_point_lookup_and_membership",
+      "fixture": "BYOG MemoryStorage fixture in byog_identity.rs: three nodes and three relationships with distinct stored and internal IDs.",
+      "dialect": "Cypher with explicit BYOG versus managed id-property semantics",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and execution with per-collection id-property semantics"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "identity numeric candidates match projection point lookup and membership",
+          "test_source": "#[tokio::test]\nasync fn identity_numeric_candidates_match_projection_point_lookup_and_membership() {\n    for byog in [false, true] {\n        for (value, matches) in [\n            (\"7.0\", true),\n            (\"7\", true),\n            (\"-1\", false),\n            (\"-1.0\", false),\n            (\"7.5\", false),\n            (\"1e30\", false),\n            (\"8\", false),\n        ] {\n            let parameters = ParameterMap::from([(\"candidate\".into(), ScalarValue::Float(value.into()))]);\n            for predicate in [\n                format!(\"n.id={value}\"),\n                format!(\"{value}=n.id\"),\n                if value.starts_with('-') {\n                    \"n.id IN [$candidate]\".to_string()\n                } else {\n                    format!(\"n.id IN [{value}]\")\n                },\n            ] {\n                let query = format!(\"MATCH (n:Reviewer586) RETURN {predicate}\");\n                assert_eq!(\n                    run_with_parameters(&query, byog, &parameters).await,\n                    vec![vec![matches.to_string()]],\n                    \"{query}, byog={byog}\"\n                );\n                let query = format!(\"MATCH (n:Reviewer586) WHERE {predicate} RETURN true\");\n                let expected = if matches { rows![[\"true\"]] } else { vec![] };\n                assert_eq!(\n                    run_with_parameters(&query, byog, &parameters).await,\n                    expected,\n                    \"{query}, byog={byog}\"\n                );\n            }\n        }\n    }\n}",
+          "local_helper_sources": [
+            "//! User properties and internal identities must stay distinct across every access form.\nmod common;\nuse common::{compat::table, MemoryStorage};\nuse hydradb_cypher_engine::{\n    CypherEngine, ListParameterMap, LoweredTemplate, ParameterMap, RelationshipRecord, ScalarValue, UnknownStatistics, VertexRecord,\n};\n\nfn graph() -> MemoryStorage {\n    MemoryStorage::with_graph(\n        [\n            VertexRecord::new(0)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::String(\"user-a\".into())),\n            VertexRecord::new(1)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::Integer(900)),\n            VertexRecord::new(2).with_label(\"Item\"),\n            VertexRecord::new(7)\n                .with_label(\"Reviewer586\")\n                .with_property(\"id\", ScalarValue::Integer(7))\n                .with_property(\"delta\", ScalarValue::Integer(-1)),\n        ],\n        [\n            RelationshipRecord::new(0, 0, 1, \"LINK\").with_property(\"id\", ScalarValue::String(\"edge-user\".into())),\n            RelationshipRecord::new(1, 0, 1, \"LINK\"),\n            RelationshipRecord::new(2, 2, 2, \"LINK\").with_property(\"id\", ScalarValue::Integer(700)),\n        ],\n    )\n}\nasync fn run(query: &str, byog: bool) -> Vec<Vec<String>> {\n    run_with_parameters(query, byog, &ParameterMap::new()).await\n}\nasync fn run_with_parameters(query: &str, byog: bool, parameters: &ParameterMap) -> Vec<Vec<String>> {\n    let (template, _) = LoweredTemplate::lower_timed_with_id_properties(query, byog).unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    let prepared = template\n        .bind(parameters, &ListParameterMap::new())\n        .plan_with_statistics(&UnknownStatistics)\n        .unwrap();\n    let result = CypherEngine::new(graph())\n        .execute_prepared(&prepared)\n        .await\n        .unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    table(&result)\n}\n"
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "Retain the exact assertions for source-layout semantics, internal identities versus user properties, and transport column-name parity; generic TCK fixtures do not select a collection layout."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "byog_identity::identity_property_nan_equality_predicates_named_examples",
+      "package": "hydradb-cypher-engine",
+      "target": "byog_identity",
+      "source_path": "query-language/shared/tests/engine/byog_identity.rs",
+      "function": "identity_property_nan_equality_predicates_named_examples",
+      "fixture": "BYOG MemoryStorage fixture in byog_identity.rs: three nodes and three relationships with distinct stored and internal IDs.",
+      "dialect": "Cypher with explicit BYOG versus managed id-property semantics",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and execution with per-collection id-property semantics"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "identity property nan equality predicates named examples",
+          "test_source": "#[tokio::test]\nasync fn identity_property_nan_equality_predicates_named_examples() {\n    let parameters = ParameterMap::from([(\"nan\".into(), ScalarValue::Float(\"NaN\".into()))]);\n    for (predicate, expected) in [\n        (\"n.id = $nan\", false),\n        (\"$nan = n.id\", false),\n        (\"n.id <> $nan\", true),\n        (\"$nan <> n.id\", true),\n        (\"7 = $nan\", false),\n        (\"$nan = 7\", false),\n        (\"7 <> $nan\", true),\n        (\"$nan <> 7\", true),\n        (\"7.0 = $nan\", false),\n        (\"$nan = 7.0\", false),\n        (\"7.0 <> $nan\", true),\n        (\"$nan <> 7.0\", true),\n    ] {\n        let query = format!(\"MATCH (n:Reviewer586) RETURN {predicate}\");\n        assert_eq!(\n            run_with_parameters(&query, false, &parameters).await,\n            vec![vec![expected.to_string()]],\n            \"{predicate}\"\n        );\n        let query = format!(\"MATCH (n:Reviewer586) WHERE {predicate} RETURN n.id\");\n        let rows = if expected { rows![[\"#7\"]] } else { vec![] };\n        assert_eq!(run_with_parameters(&query, false, &parameters).await, rows, \"{predicate}\");\n    }\n}",
+          "local_helper_sources": [
+            "//! User properties and internal identities must stay distinct across every access form.\nmod common;\nuse common::{compat::table, MemoryStorage};\nuse hydradb_cypher_engine::{\n    CypherEngine, ListParameterMap, LoweredTemplate, ParameterMap, RelationshipRecord, ScalarValue, UnknownStatistics, VertexRecord,\n};\n\nfn graph() -> MemoryStorage {\n    MemoryStorage::with_graph(\n        [\n            VertexRecord::new(0)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::String(\"user-a\".into())),\n            VertexRecord::new(1)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::Integer(900)),\n            VertexRecord::new(2).with_label(\"Item\"),\n            VertexRecord::new(7)\n                .with_label(\"Reviewer586\")\n                .with_property(\"id\", ScalarValue::Integer(7))\n                .with_property(\"delta\", ScalarValue::Integer(-1)),\n        ],\n        [\n            RelationshipRecord::new(0, 0, 1, \"LINK\").with_property(\"id\", ScalarValue::String(\"edge-user\".into())),\n            RelationshipRecord::new(1, 0, 1, \"LINK\"),\n            RelationshipRecord::new(2, 2, 2, \"LINK\").with_property(\"id\", ScalarValue::Integer(700)),\n        ],\n    )\n}\nasync fn run(query: &str, byog: bool) -> Vec<Vec<String>> {\n    run_with_parameters(query, byog, &ParameterMap::new()).await\n}\nasync fn run_with_parameters(query: &str, byog: bool, parameters: &ParameterMap) -> Vec<Vec<String>> {\n    let (template, _) = LoweredTemplate::lower_timed_with_id_properties(query, byog).unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    let prepared = template\n        .bind(parameters, &ListParameterMap::new())\n        .plan_with_statistics(&UnknownStatistics)\n        .unwrap();\n    let result = CypherEngine::new(graph())\n        .execute_prepared(&prepared)\n        .await\n        .unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    table(&result)\n}\n"
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "Retain the exact assertions for source-layout semantics, internal identities versus user properties, and transport column-name parity; generic TCK fixtures do not select a collection layout."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "byog_identity::identity_property_nan_non_numeric_range_predicates_named_examples",
+      "package": "hydradb-cypher-engine",
+      "target": "byog_identity",
+      "source_path": "query-language/shared/tests/engine/byog_identity.rs",
+      "function": "identity_property_nan_non_numeric_range_predicates_named_examples",
+      "fixture": "BYOG MemoryStorage fixture in byog_identity.rs: three nodes and three relationships with distinct stored and internal IDs.",
+      "dialect": "Cypher with explicit BYOG versus managed id-property semantics",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and execution with per-collection id-property semantics"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "identity property nan non numeric range predicates named examples",
+          "test_source": "#[tokio::test]\nasync fn identity_property_nan_non_numeric_range_predicates_named_examples() {\n    let parameters = ParameterMap::from([(\"nan\".into(), ScalarValue::Float(\"NaN\".into()))]);\n    for operand in [\"'x'\", \"[1]\", \"true\", \"{x: 1}\", \"n\"] {\n        for operator in [\"<\", \"<=\", \">\", \">=\"] {\n            for predicate in [format!(\"{operand} {operator} $nan\"), format!(\"$nan {operator} {operand}\")] {\n                for byog in [false, true] {\n                    let query = format!(\"MATCH (n:Reviewer586) RETURN {predicate}, ({predicate}) IS NULL, NOT ({predicate})\");\n                    assert_eq!(\n                        run_with_parameters(&query, byog, &parameters).await,\n                        rows![[\"null\", \"true\", \"null\"]],\n                        \"{query}, byog={byog}\"\n                    );\n                }\n            }\n        }\n    }\n}",
+          "local_helper_sources": [
+            "//! User properties and internal identities must stay distinct across every access form.\nmod common;\nuse common::{compat::table, MemoryStorage};\nuse hydradb_cypher_engine::{\n    CypherEngine, ListParameterMap, LoweredTemplate, ParameterMap, RelationshipRecord, ScalarValue, UnknownStatistics, VertexRecord,\n};\n\nfn graph() -> MemoryStorage {\n    MemoryStorage::with_graph(\n        [\n            VertexRecord::new(0)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::String(\"user-a\".into())),\n            VertexRecord::new(1)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::Integer(900)),\n            VertexRecord::new(2).with_label(\"Item\"),\n            VertexRecord::new(7)\n                .with_label(\"Reviewer586\")\n                .with_property(\"id\", ScalarValue::Integer(7))\n                .with_property(\"delta\", ScalarValue::Integer(-1)),\n        ],\n        [\n            RelationshipRecord::new(0, 0, 1, \"LINK\").with_property(\"id\", ScalarValue::String(\"edge-user\".into())),\n            RelationshipRecord::new(1, 0, 1, \"LINK\"),\n            RelationshipRecord::new(2, 2, 2, \"LINK\").with_property(\"id\", ScalarValue::Integer(700)),\n        ],\n    )\n}\nasync fn run(query: &str, byog: bool) -> Vec<Vec<String>> {\n    run_with_parameters(query, byog, &ParameterMap::new()).await\n}\nasync fn run_with_parameters(query: &str, byog: bool, parameters: &ParameterMap) -> Vec<Vec<String>> {\n    let (template, _) = LoweredTemplate::lower_timed_with_id_properties(query, byog).unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    let prepared = template\n        .bind(parameters, &ListParameterMap::new())\n        .plan_with_statistics(&UnknownStatistics)\n        .unwrap();\n    let result = CypherEngine::new(graph())\n        .execute_prepared(&prepared)\n        .await\n        .unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    table(&result)\n}\n"
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "Retain the exact assertions for source-layout semantics, internal identities versus user properties, and transport column-name parity; generic TCK fixtures do not select a collection layout."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "byog_identity::identity_property_nan_range_predicates_named_examples",
+      "package": "hydradb-cypher-engine",
+      "target": "byog_identity",
+      "source_path": "query-language/shared/tests/engine/byog_identity.rs",
+      "function": "identity_property_nan_range_predicates_named_examples",
+      "fixture": "BYOG MemoryStorage fixture in byog_identity.rs: three nodes and three relationships with distinct stored and internal IDs.",
+      "dialect": "Cypher with explicit BYOG versus managed id-property semantics",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and execution with per-collection id-property semantics"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "identity property nan range predicates named examples",
+          "test_source": "#[tokio::test]\nasync fn identity_property_nan_range_predicates_named_examples() {\n    let parameters = ParameterMap::from([(\"nan\".into(), ScalarValue::Float(\"NaN\".into()))]);\n    for operand in [\"n.id\", \"7\", \"7.0\", \"$nan\"] {\n        for operator in [\"<\", \"<=\", \">\", \">=\"] {\n            for predicate in [format!(\"{operand} {operator} $nan\"), format!(\"$nan {operator} {operand}\")] {\n                for byog in [false, true] {\n                    let query = format!(\"MATCH (n:Reviewer586) RETURN {predicate}, ({predicate}) IS NULL\");\n                    assert_eq!(\n                        run_with_parameters(&query, byog, &parameters).await,\n                        rows![[\"false\", \"false\"]],\n                        \"{query}, byog={byog}\"\n                    );\n                    let query = format!(\"MATCH (n:Reviewer586) WHERE {predicate} RETURN n.id\");\n                    assert!(\n                        run_with_parameters(&query, byog, &parameters).await.is_empty(),\n                        \"{query}, byog={byog}\"\n                    );\n                    let query = format!(\"MATCH (n:Reviewer586) WHERE NOT ({predicate}) RETURN n.id\");\n                    let expected = if byog { rows![[\"7\"]] } else { rows![[\"#7\"]] };\n                    assert_eq!(\n                        run_with_parameters(&query, byog, &parameters).await,\n                        expected,\n                        \"{query}, byog={byog}\"\n                    );\n                }\n            }\n        }\n    }\n    for operator in [\"<\", \"<=\", \">\", \">=\"] {\n        for predicate in [format!(\"null {operator} $nan\"), format!(\"$nan {operator} null\")] {\n            let query = format!(\"RETURN {predicate}\");\n            assert_eq!(run_with_parameters(&query, false, &parameters).await, rows![[\"null\"]], \"{query}\");\n        }\n    }\n}",
+          "local_helper_sources": [
+            "//! User properties and internal identities must stay distinct across every access form.\nmod common;\nuse common::{compat::table, MemoryStorage};\nuse hydradb_cypher_engine::{\n    CypherEngine, ListParameterMap, LoweredTemplate, ParameterMap, RelationshipRecord, ScalarValue, UnknownStatistics, VertexRecord,\n};\n\nfn graph() -> MemoryStorage {\n    MemoryStorage::with_graph(\n        [\n            VertexRecord::new(0)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::String(\"user-a\".into())),\n            VertexRecord::new(1)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::Integer(900)),\n            VertexRecord::new(2).with_label(\"Item\"),\n            VertexRecord::new(7)\n                .with_label(\"Reviewer586\")\n                .with_property(\"id\", ScalarValue::Integer(7))\n                .with_property(\"delta\", ScalarValue::Integer(-1)),\n        ],\n        [\n            RelationshipRecord::new(0, 0, 1, \"LINK\").with_property(\"id\", ScalarValue::String(\"edge-user\".into())),\n            RelationshipRecord::new(1, 0, 1, \"LINK\"),\n            RelationshipRecord::new(2, 2, 2, \"LINK\").with_property(\"id\", ScalarValue::Integer(700)),\n        ],\n    )\n}\nasync fn run(query: &str, byog: bool) -> Vec<Vec<String>> {\n    run_with_parameters(query, byog, &ParameterMap::new()).await\n}\nasync fn run_with_parameters(query: &str, byog: bool, parameters: &ParameterMap) -> Vec<Vec<String>> {\n    let (template, _) = LoweredTemplate::lower_timed_with_id_properties(query, byog).unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    let prepared = template\n        .bind(parameters, &ListParameterMap::new())\n        .plan_with_statistics(&UnknownStatistics)\n        .unwrap();\n    let result = CypherEngine::new(graph())\n        .execute_prepared(&prepared)\n        .await\n        .unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    table(&result)\n}\n"
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "Retain the exact assertions for source-layout semantics, internal identities versus user properties, and transport column-name parity; generic TCK fixtures do not select a collection layout."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "byog_identity::identity_property_nan_sort_and_finite_ranges_named_examples",
+      "package": "hydradb-cypher-engine",
+      "target": "byog_identity",
+      "source_path": "query-language/shared/tests/engine/byog_identity.rs",
+      "function": "identity_property_nan_sort_and_finite_ranges_named_examples",
+      "fixture": "BYOG MemoryStorage fixture in byog_identity.rs: three nodes and three relationships with distinct stored and internal IDs.",
+      "dialect": "Cypher with explicit BYOG versus managed id-property semantics",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and execution with per-collection id-property semantics"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "identity property nan sort and finite ranges named examples",
+          "test_source": "#[tokio::test]\nasync fn identity_property_nan_sort_and_finite_ranges_named_examples() {\n    let parameters = ParameterMap::from([(\"nan\".into(), ScalarValue::Float(\"NaN\".into()))]);\n    for (direction, expected) in [(\"ASC\", rows![[\"#7\"], [\"NaNf\"]]), (\"DESC\", rows![[\"NaNf\"], [\"#7\"]])] {\n        for projection in [\"x\", \"x, count(*)\"] {\n            let query = format!(\"MATCH (n:Reviewer586) UNWIND [n.id, $nan] AS x RETURN {projection} ORDER BY x {direction}\");\n            let actual = run_with_parameters(&query, false, &parameters).await;\n            let expected = expected\n                .iter()\n                .map(|row| {\n                    let mut row = row.clone();\n                    if projection != \"x\" {\n                        row.push(\"1\".into());\n                    }\n                    row\n                })\n                .collect::<Vec<_>>();\n            assert_eq!(actual, expected, \"{query}\");\n        }\n    }\n    for (predicate, expected) in [\n        (\"n.id < 7.5\", true),\n        (\"n.id < 6.5\", false),\n        (\"7.5 > n.id\", true),\n        (\"6.5 > n.id\", false),\n        (\"7 < 7.5\", true),\n        (\"7 < 6.5\", false),\n        (\"7.0 < 7.5\", true),\n        (\"7.0 < 6.5\", false),\n    ] {\n        let query = format!(\"MATCH (n:Reviewer586) RETURN {predicate}\");\n        assert_eq!(run(&query, false).await, vec![vec![expected.to_string()]], \"{predicate}\");\n    }\n}",
+          "local_helper_sources": [
+            "//! User properties and internal identities must stay distinct across every access form.\nmod common;\nuse common::{compat::table, MemoryStorage};\nuse hydradb_cypher_engine::{\n    CypherEngine, ListParameterMap, LoweredTemplate, ParameterMap, RelationshipRecord, ScalarValue, UnknownStatistics, VertexRecord,\n};\n\nfn graph() -> MemoryStorage {\n    MemoryStorage::with_graph(\n        [\n            VertexRecord::new(0)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::String(\"user-a\".into())),\n            VertexRecord::new(1)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::Integer(900)),\n            VertexRecord::new(2).with_label(\"Item\"),\n            VertexRecord::new(7)\n                .with_label(\"Reviewer586\")\n                .with_property(\"id\", ScalarValue::Integer(7))\n                .with_property(\"delta\", ScalarValue::Integer(-1)),\n        ],\n        [\n            RelationshipRecord::new(0, 0, 1, \"LINK\").with_property(\"id\", ScalarValue::String(\"edge-user\".into())),\n            RelationshipRecord::new(1, 0, 1, \"LINK\"),\n            RelationshipRecord::new(2, 2, 2, \"LINK\").with_property(\"id\", ScalarValue::Integer(700)),\n        ],\n    )\n}\nasync fn run(query: &str, byog: bool) -> Vec<Vec<String>> {\n    run_with_parameters(query, byog, &ParameterMap::new()).await\n}\nasync fn run_with_parameters(query: &str, byog: bool, parameters: &ParameterMap) -> Vec<Vec<String>> {\n    let (template, _) = LoweredTemplate::lower_timed_with_id_properties(query, byog).unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    let prepared = template\n        .bind(parameters, &ListParameterMap::new())\n        .plan_with_statistics(&UnknownStatistics)\n        .unwrap();\n    let result = CypherEngine::new(graph())\n        .execute_prepared(&prepared)\n        .await\n        .unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    table(&result)\n}\n"
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "Retain the exact assertions for source-layout semantics, internal identities versus user properties, and transport column-name parity; generic TCK fixtures do not select a collection layout."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "byog_identity::identity_property_order_by_named_example",
+      "package": "hydradb-cypher-engine",
+      "target": "byog_identity",
+      "source_path": "query-language/shared/tests/engine/byog_identity.rs",
+      "function": "identity_property_order_by_named_example",
+      "fixture": "BYOG MemoryStorage fixture in byog_identity.rs: three nodes and three relationships with distinct stored and internal IDs.",
+      "dialect": "Cypher with explicit BYOG versus managed id-property semantics",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and execution with per-collection id-property semantics"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "identity property order by named example",
+          "test_source": "#[tokio::test]\nasync fn identity_property_order_by_named_example() {\n    for byog in [true, false] {\n        let query = \"MATCH (n:Reviewer586) UNWIND [n.id, 2] AS x RETURN x ORDER BY x LIMIT 1\";\n        let actual = run(query, byog).await;\n        assert_eq!(actual, rows![[\"2\"]]);\n    }\n}",
+          "local_helper_sources": [
+            "//! User properties and internal identities must stay distinct across every access form.\nmod common;\nuse common::{compat::table, MemoryStorage};\nuse hydradb_cypher_engine::{\n    CypherEngine, ListParameterMap, LoweredTemplate, ParameterMap, RelationshipRecord, ScalarValue, UnknownStatistics, VertexRecord,\n};\n\nfn graph() -> MemoryStorage {\n    MemoryStorage::with_graph(\n        [\n            VertexRecord::new(0)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::String(\"user-a\".into())),\n            VertexRecord::new(1)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::Integer(900)),\n            VertexRecord::new(2).with_label(\"Item\"),\n            VertexRecord::new(7)\n                .with_label(\"Reviewer586\")\n                .with_property(\"id\", ScalarValue::Integer(7))\n                .with_property(\"delta\", ScalarValue::Integer(-1)),\n        ],\n        [\n            RelationshipRecord::new(0, 0, 1, \"LINK\").with_property(\"id\", ScalarValue::String(\"edge-user\".into())),\n            RelationshipRecord::new(1, 0, 1, \"LINK\"),\n            RelationshipRecord::new(2, 2, 2, \"LINK\").with_property(\"id\", ScalarValue::Integer(700)),\n        ],\n    )\n}\nasync fn run(query: &str, byog: bool) -> Vec<Vec<String>> {\n    run_with_parameters(query, byog, &ParameterMap::new()).await\n}\nasync fn run_with_parameters(query: &str, byog: bool, parameters: &ParameterMap) -> Vec<Vec<String>> {\n    let (template, _) = LoweredTemplate::lower_timed_with_id_properties(query, byog).unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    let prepared = template\n        .bind(parameters, &ListParameterMap::new())\n        .plan_with_statistics(&UnknownStatistics)\n        .unwrap();\n    let result = CypherEngine::new(graph())\n        .execute_prepared(&prepared)\n        .await\n        .unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    table(&result)\n}\n"
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "Retain the exact assertions for source-layout semantics, internal identities versus user properties, and transport column-name parity; generic TCK fixtures do not select a collection layout."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "byog_identity::identity_property_post_aggregation_order_by_named_example",
+      "package": "hydradb-cypher-engine",
+      "target": "byog_identity",
+      "source_path": "query-language/shared/tests/engine/byog_identity.rs",
+      "function": "identity_property_post_aggregation_order_by_named_example",
+      "fixture": "BYOG MemoryStorage fixture in byog_identity.rs: three nodes and three relationships with distinct stored and internal IDs.",
+      "dialect": "Cypher with explicit BYOG versus managed id-property semantics",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and execution with per-collection id-property semantics"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "identity property post aggregation order by named example",
+          "test_source": "#[tokio::test]\nasync fn identity_property_post_aggregation_order_by_named_example() {\n    for byog in [true, false] {\n        let query = \"MATCH (n:Reviewer586) UNWIND [n.id, 2] AS x RETURN x, count(*) ORDER BY x LIMIT 1\";\n        let actual = run(query, byog).await;\n        assert_eq!(actual, rows![[\"2\", \"1\"]]);\n    }\n}",
+          "local_helper_sources": [
+            "//! User properties and internal identities must stay distinct across every access form.\nmod common;\nuse common::{compat::table, MemoryStorage};\nuse hydradb_cypher_engine::{\n    CypherEngine, ListParameterMap, LoweredTemplate, ParameterMap, RelationshipRecord, ScalarValue, UnknownStatistics, VertexRecord,\n};\n\nfn graph() -> MemoryStorage {\n    MemoryStorage::with_graph(\n        [\n            VertexRecord::new(0)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::String(\"user-a\".into())),\n            VertexRecord::new(1)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::Integer(900)),\n            VertexRecord::new(2).with_label(\"Item\"),\n            VertexRecord::new(7)\n                .with_label(\"Reviewer586\")\n                .with_property(\"id\", ScalarValue::Integer(7))\n                .with_property(\"delta\", ScalarValue::Integer(-1)),\n        ],\n        [\n            RelationshipRecord::new(0, 0, 1, \"LINK\").with_property(\"id\", ScalarValue::String(\"edge-user\".into())),\n            RelationshipRecord::new(1, 0, 1, \"LINK\"),\n            RelationshipRecord::new(2, 2, 2, \"LINK\").with_property(\"id\", ScalarValue::Integer(700)),\n        ],\n    )\n}\nasync fn run(query: &str, byog: bool) -> Vec<Vec<String>> {\n    run_with_parameters(query, byog, &ParameterMap::new()).await\n}\nasync fn run_with_parameters(query: &str, byog: bool, parameters: &ParameterMap) -> Vec<Vec<String>> {\n    let (template, _) = LoweredTemplate::lower_timed_with_id_properties(query, byog).unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    let prepared = template\n        .bind(parameters, &ListParameterMap::new())\n        .plan_with_statistics(&UnknownStatistics)\n        .unwrap();\n    let result = CypherEngine::new(graph())\n        .execute_prepared(&prepared)\n        .await\n        .unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    table(&result)\n}\n"
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "Retain the exact assertions for source-layout semantics, internal identities versus user properties, and transport column-name parity; generic TCK fixtures do not select a collection layout."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "byog_identity::identity_property_sort_matches_integer_order_generated",
+      "package": "hydradb-cypher-engine",
+      "target": "byog_identity",
+      "source_path": "query-language/shared/tests/engine/byog_identity.rs",
+      "function": "identity_property_sort_matches_integer_order_generated",
+      "fixture": "BYOG MemoryStorage fixture in byog_identity.rs: three nodes and three relationships with distinct stored and internal IDs.",
+      "dialect": "Cypher with explicit BYOG versus managed id-property semantics",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and execution with per-collection id-property semantics"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "identity property sort matches integer order generated",
+          "test_source": "#[test]\nfn identity_property_sort_matches_integer_order_generated() {\n    use proptest::{\n        prelude::*,\n        test_runner::{Config, TestRunner},\n    };\n\n    let runtime = tokio::runtime::Runtime::new().unwrap();\n    let mut runner = TestRunner::new(Config {\n        cases: 128,\n        ..Config::default()\n    });\n    runner\n        .run(&(any::<u64>(), any::<i64>(), 0u32..10_000, any::<i16>()), |(id, other, small_id, half)| {\n            runtime.block_on(async {\n                for (id, other) in [\n                    (id, i128::from(other)),\n                    (id, i128::from(id)),\n                    (u64::MAX, i128::from(u64::MAX)),\n                    (u64::MAX, -1),\n                    (0, i128::from(other)),\n                ] {\n                    for byog in [true, false] {\n                        for grouped in [false, true] {\n                            for descending in [false, true] {\n                                let direction = if descending { \"DESC\" } else { \"ASC\" };\n                                let projection = if grouped { \"x, count(*)\" } else { \"x\" };\n                                let query =\n                                    format!(\"MATCH (n:Item) UNWIND [n.id, {other}] AS x RETURN {projection} ORDER BY x {direction}\");\n                                let storage = MemoryStorage::with_vertices([VertexRecord::new(id)\n                                    .with_label(\"Item\")\n                                    .with_property(\"id\", ScalarValue::Integer(i128::from(id)))]);\n                                let (template, _) = LoweredTemplate::lower_timed_with_id_properties(&query, byog).unwrap();\n                                let prepared = template\n                                    .bind(&ParameterMap::new(), &ListParameterMap::new())\n                                    .plan_with_statistics(&UnknownStatistics)\n                                    .unwrap();\n                                let result = CypherEngine::new(storage).execute_prepared(&prepared).await.unwrap();\n                                let actual: Vec<_> = table(&result)\n                                    .into_iter()\n                                    .map(|row| {\n                                        let value = row[0].trim_start_matches('#').parse::<i128>().unwrap();\n                                        let count = if grouped { row[1].parse::<usize>().unwrap() } else { 1 };\n                                        (value, count)\n                                    })\n                                    .collect();\n                                let mut expected = if grouped && i128::from(id) == other {\n                                    vec![(other, 2)]\n                                } else {\n                                    vec![(i128::from(id), 1), (other, 1)]\n                                };\n                                expected.sort();\n                                if descending {\n                                    expected.reverse();\n                                }\n                                prop_assert_eq!(actual, expected, \"{}, id={}, byog={}\", query, id, byog);\n                            }\n                        }\n                    }\n                }\n                let id = u64::from(small_id);\n                for byog in [false, true] {\n                    let storage = MemoryStorage::with_graph(\n                        [VertexRecord::new(id).with_label(\"Item\").with_property(\"id\", ScalarValue::Integer(i128::from(id))), VertexRecord::new(id + 1)],\n                        [RelationshipRecord::new(id, id, id + 1, \"LINK\")],\n                    );\n                    let engine = CypherEngine::new(storage);\n                    for (value, equal, less) in [\n                        (format!(\"{id}.0\"), true, false),\n                        (format!(\"{id}.5\"), false, true),\n                        (\"-1\".to_string(), false, false),\n                        (\"1e30\".to_string(), false, true),\n                        (format!(\"{:?}\", f64::from(half) / 2.0), f64::from(small_id) == f64::from(half) / 2.0, f64::from(small_id) < f64::from(half) / 2.0),\n                    ] {\n                        let parameters = ParameterMap::from([(\"candidate\".into(), ScalarValue::Float(value.clone().into()))]);\n                        for predicate in [format!(\"n.id={value}\"), format!(\"{value}=n.id\"), if value.starts_with('-') { \"n.id IN [$candidate]\".to_string() } else { format!(\"n.id IN [{value}]\") }] {\n                            for filter in [false, true] {\n                                let query = if filter { format!(\"MATCH (n:Item) WHERE {predicate} RETURN true\") } else { format!(\"MATCH (n:Item) RETURN {predicate}\") };\n                                let (template, _) = LoweredTemplate::lower_timed_with_id_properties(&query, byog).unwrap();\n                                let prepared = template.bind(&parameters, &ListParameterMap::new()).plan_with_statistics(&UnknownStatistics).unwrap();\n                                let actual = table(&engine.execute_prepared(&prepared).await.unwrap());\n                                let expected = if filter && !equal { vec![] } else { vec![vec![equal.to_string()]] };\n                                prop_assert_eq!(actual, expected, \"{}, id={}, byog={}\", query, id, byog);\n                            }\n                        }\n                        let query = format!(\"MATCH (n:Item)-[r:LINK]->(m) RETURN n.id<{value},{value}>n.id,n.id=n,n=n.id,n.id=r,r=n.id,n=m,n.id=n.id,n.id={id},{id}=n.id\");\n                        let (template, _) = LoweredTemplate::lower_timed_with_id_properties(&query, byog).unwrap();\n                        let prepared = template.bind(&parameters, &ListParameterMap::new()).plan_with_statistics(&UnknownStatistics).unwrap();\n                        let actual = table(&engine.execute_prepared(&prepared).await.unwrap());\n                        prop_assert_eq!(actual, vec![vec![less.to_string(),less.to_string(),\"false\".into(),\"false\".into(),\"false\".into(),\"false\".into(),\"false\".into(),\"true\".into(),\"true\".into(),\"true\".into()]], \"{}, id={}, byog={}\", query, id, byog);\n                    }\n                }\n                Ok(())\n            })\n        })\n        .unwrap();\n}",
+          "local_helper_sources": [
+            "//! User properties and internal identities must stay distinct across every access form.\nmod common;\nuse common::{compat::table, MemoryStorage};\nuse hydradb_cypher_engine::{\n    CypherEngine, ListParameterMap, LoweredTemplate, ParameterMap, RelationshipRecord, ScalarValue, UnknownStatistics, VertexRecord,\n};\n\nfn graph() -> MemoryStorage {\n    MemoryStorage::with_graph(\n        [\n            VertexRecord::new(0)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::String(\"user-a\".into())),\n            VertexRecord::new(1)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::Integer(900)),\n            VertexRecord::new(2).with_label(\"Item\"),\n            VertexRecord::new(7)\n                .with_label(\"Reviewer586\")\n                .with_property(\"id\", ScalarValue::Integer(7))\n                .with_property(\"delta\", ScalarValue::Integer(-1)),\n        ],\n        [\n            RelationshipRecord::new(0, 0, 1, \"LINK\").with_property(\"id\", ScalarValue::String(\"edge-user\".into())),\n            RelationshipRecord::new(1, 0, 1, \"LINK\"),\n            RelationshipRecord::new(2, 2, 2, \"LINK\").with_property(\"id\", ScalarValue::Integer(700)),\n        ],\n    )\n}\nasync fn run(query: &str, byog: bool) -> Vec<Vec<String>> {\n    run_with_parameters(query, byog, &ParameterMap::new()).await\n}\nasync fn run_with_parameters(query: &str, byog: bool, parameters: &ParameterMap) -> Vec<Vec<String>> {\n    let (template, _) = LoweredTemplate::lower_timed_with_id_properties(query, byog).unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    let prepared = template\n        .bind(parameters, &ListParameterMap::new())\n        .plan_with_statistics(&UnknownStatistics)\n        .unwrap();\n    let result = CypherEngine::new(graph())\n        .execute_prepared(&prepared)\n        .await\n        .unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    table(&result)\n}\n"
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "Retain the exact assertions for source-layout semantics, internal identities versus user properties, and transport column-name parity; generic TCK fixtures do not select a collection layout."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "byog_identity::identity_scalar_is_distinct_from_entities_in_all_equality_forms",
+      "package": "hydradb-cypher-engine",
+      "target": "byog_identity",
+      "source_path": "query-language/shared/tests/engine/byog_identity.rs",
+      "function": "identity_scalar_is_distinct_from_entities_in_all_equality_forms",
+      "fixture": "BYOG MemoryStorage fixture in byog_identity.rs: three nodes and three relationships with distinct stored and internal IDs.",
+      "dialect": "Cypher with explicit BYOG versus managed id-property semantics",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and execution with per-collection id-property semantics"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "identity scalar is distinct from entities in all equality forms",
+          "test_source": "#[tokio::test]\nasync fn identity_scalar_is_distinct_from_entities_in_all_equality_forms() {\n    for byog in [false, true] {\n        for entity in [\"n\", \"r\"] {\n            for (left, right) in [(\"n.id\", entity), (entity, \"n.id\")] {\n                let query = format!(\"MATCH (n:Item)-[r:LINK]->() WHERE id(n)=0 AND id(r)=0 RETURN {left}={right},{left}<>{right},CASE {left} WHEN {right} THEN 1 ELSE 0 END,[{left}]=[{right}],{{x:{left}}}={{x:{right}}},({left}={right})=false\");\n                assert_eq!(\n                    run(&query, byog).await,\n                    rows![[\"false\", \"true\", \"0\", \"false\", \"false\", \"true\"]],\n                    \"{query}, byog={byog}\"\n                );\n            }\n        }\n        assert_eq!(\n            run(\n                \"MATCH (n:Item)-[r:LINK]->(m) WHERE id(n)=0 AND id(r)=0 RETURN n=m,n=r,r=n,n=n,r=r,n.id=n.id\",\n                byog\n            )\n            .await,\n            rows![[\"false\", \"false\", \"false\", \"true\", \"true\", \"true\"]]\n        );\n    }\n}",
+          "local_helper_sources": [
+            "//! User properties and internal identities must stay distinct across every access form.\nmod common;\nuse common::{compat::table, MemoryStorage};\nuse hydradb_cypher_engine::{\n    CypherEngine, ListParameterMap, LoweredTemplate, ParameterMap, RelationshipRecord, ScalarValue, UnknownStatistics, VertexRecord,\n};\n\nfn graph() -> MemoryStorage {\n    MemoryStorage::with_graph(\n        [\n            VertexRecord::new(0)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::String(\"user-a\".into())),\n            VertexRecord::new(1)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::Integer(900)),\n            VertexRecord::new(2).with_label(\"Item\"),\n            VertexRecord::new(7)\n                .with_label(\"Reviewer586\")\n                .with_property(\"id\", ScalarValue::Integer(7))\n                .with_property(\"delta\", ScalarValue::Integer(-1)),\n        ],\n        [\n            RelationshipRecord::new(0, 0, 1, \"LINK\").with_property(\"id\", ScalarValue::String(\"edge-user\".into())),\n            RelationshipRecord::new(1, 0, 1, \"LINK\"),\n            RelationshipRecord::new(2, 2, 2, \"LINK\").with_property(\"id\", ScalarValue::Integer(700)),\n        ],\n    )\n}\nasync fn run(query: &str, byog: bool) -> Vec<Vec<String>> {\n    run_with_parameters(query, byog, &ParameterMap::new()).await\n}\nasync fn run_with_parameters(query: &str, byog: bool, parameters: &ParameterMap) -> Vec<Vec<String>> {\n    let (template, _) = LoweredTemplate::lower_timed_with_id_properties(query, byog).unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    let prepared = template\n        .bind(parameters, &ListParameterMap::new())\n        .plan_with_statistics(&UnknownStatistics)\n        .unwrap();\n    let result = CypherEngine::new(graph())\n        .execute_prepared(&prepared)\n        .await\n        .unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    table(&result)\n}\n"
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "Retain the exact assertions for source-layout semantics, internal identities versus user properties, and transport column-name parity; generic TCK fixtures do not select a collection layout."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "byog_identity::optional_entity_projection_preserves_nulls",
+      "package": "hydradb-cypher-engine",
+      "target": "byog_identity",
+      "source_path": "query-language/shared/tests/engine/byog_identity.rs",
+      "function": "optional_entity_projection_preserves_nulls",
+      "fixture": "BYOG MemoryStorage fixture in byog_identity.rs: three nodes and three relationships with distinct stored and internal IDs.",
+      "dialect": "Cypher with explicit BYOG versus managed id-property semantics",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and execution with per-collection id-property semantics"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "optional entity projection preserves nulls",
+          "test_source": "#[tokio::test]\nasync fn optional_entity_projection_preserves_nulls() {\n    for byog in [true, false] {\n        for query in [\n            \"OPTIONAL MATCH (p:Reviewer586Missing) RETURN p, p.id, [p]\",\n            \"OPTIONAL MATCH (p:Reviewer586Missing) WITH p RETURN p, p.id, [p]\",\n        ] {\n            let actual = run(query, byog).await;\n            assert_eq!(actual, rows![[\"null\", \"null\", \"[null]\"]]);\n        }\n    }\n}",
+          "local_helper_sources": [
+            "//! User properties and internal identities must stay distinct across every access form.\nmod common;\nuse common::{compat::table, MemoryStorage};\nuse hydradb_cypher_engine::{\n    CypherEngine, ListParameterMap, LoweredTemplate, ParameterMap, RelationshipRecord, ScalarValue, UnknownStatistics, VertexRecord,\n};\n\nfn graph() -> MemoryStorage {\n    MemoryStorage::with_graph(\n        [\n            VertexRecord::new(0)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::String(\"user-a\".into())),\n            VertexRecord::new(1)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::Integer(900)),\n            VertexRecord::new(2).with_label(\"Item\"),\n            VertexRecord::new(7)\n                .with_label(\"Reviewer586\")\n                .with_property(\"id\", ScalarValue::Integer(7))\n                .with_property(\"delta\", ScalarValue::Integer(-1)),\n        ],\n        [\n            RelationshipRecord::new(0, 0, 1, \"LINK\").with_property(\"id\", ScalarValue::String(\"edge-user\".into())),\n            RelationshipRecord::new(1, 0, 1, \"LINK\"),\n            RelationshipRecord::new(2, 2, 2, \"LINK\").with_property(\"id\", ScalarValue::Integer(700)),\n        ],\n    )\n}\nasync fn run(query: &str, byog: bool) -> Vec<Vec<String>> {\n    run_with_parameters(query, byog, &ParameterMap::new()).await\n}\nasync fn run_with_parameters(query: &str, byog: bool, parameters: &ParameterMap) -> Vec<Vec<String>> {\n    let (template, _) = LoweredTemplate::lower_timed_with_id_properties(query, byog).unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    let prepared = template\n        .bind(parameters, &ListParameterMap::new())\n        .plan_with_statistics(&UnknownStatistics)\n        .unwrap();\n    let result = CypherEngine::new(graph())\n        .execute_prepared(&prepared)\n        .await\n        .unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    table(&result)\n}\n"
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "Retain the exact assertions for source-layout semantics, internal identities versus user properties, and transport column-name parity; generic TCK fixtures do not select a collection layout."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "byog_identity::optional_null_entity_reused_in_match",
+      "package": "hydradb-cypher-engine",
+      "target": "byog_identity",
+      "source_path": "query-language/shared/tests/engine/byog_identity.rs",
+      "function": "optional_null_entity_reused_in_match",
+      "fixture": "BYOG MemoryStorage fixture in byog_identity.rs: three nodes and three relationships with distinct stored and internal IDs.",
+      "dialect": "Cypher with explicit BYOG versus managed id-property semantics",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and execution with per-collection id-property semantics"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "optional null entity reused in match",
+          "test_source": "#[tokio::test]\nasync fn optional_null_entity_reused_in_match() {\n    for byog in [true, false] {\n        let query = \"OPTIONAL MATCH (p:Reviewer586Missing) WITH p MATCH (p) RETURN p\";\n        assert!(run(query, byog).await.is_empty());\n    }\n}",
+          "local_helper_sources": [
+            "//! User properties and internal identities must stay distinct across every access form.\nmod common;\nuse common::{compat::table, MemoryStorage};\nuse hydradb_cypher_engine::{\n    CypherEngine, ListParameterMap, LoweredTemplate, ParameterMap, RelationshipRecord, ScalarValue, UnknownStatistics, VertexRecord,\n};\n\nfn graph() -> MemoryStorage {\n    MemoryStorage::with_graph(\n        [\n            VertexRecord::new(0)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::String(\"user-a\".into())),\n            VertexRecord::new(1)\n                .with_label(\"Item\")\n                .with_property(\"id\", ScalarValue::Integer(900)),\n            VertexRecord::new(2).with_label(\"Item\"),\n            VertexRecord::new(7)\n                .with_label(\"Reviewer586\")\n                .with_property(\"id\", ScalarValue::Integer(7))\n                .with_property(\"delta\", ScalarValue::Integer(-1)),\n        ],\n        [\n            RelationshipRecord::new(0, 0, 1, \"LINK\").with_property(\"id\", ScalarValue::String(\"edge-user\".into())),\n            RelationshipRecord::new(1, 0, 1, \"LINK\"),\n            RelationshipRecord::new(2, 2, 2, \"LINK\").with_property(\"id\", ScalarValue::Integer(700)),\n        ],\n    )\n}\nasync fn run(query: &str, byog: bool) -> Vec<Vec<String>> {\n    run_with_parameters(query, byog, &ParameterMap::new()).await\n}\nasync fn run_with_parameters(query: &str, byog: bool, parameters: &ParameterMap) -> Vec<Vec<String>> {\n    let (template, _) = LoweredTemplate::lower_timed_with_id_properties(query, byog).unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    let prepared = template\n        .bind(parameters, &ListParameterMap::new())\n        .plan_with_statistics(&UnknownStatistics)\n        .unwrap();\n    let result = CypherEngine::new(graph())\n        .execute_prepared(&prepared)\n        .await\n        .unwrap_or_else(|e| panic!(\"{query}: {e}\"));\n    table(&result)\n}\n"
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "Retain the exact assertions for source-layout semantics, internal identities versus user properties, and transport column-name parity; generic TCK fixtures do not select a collection layout."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "connected_match_batching::linear_expansion_rechecks_a_previously_bound_target",
+      "package": "hydradb-cypher-engine",
+      "target": "connected_match_batching",
+      "source_path": "query-language/shared/tests/engine/connected_match_batching.rs",
+      "function": "linear_expansion_rechecks_a_previously_bound_target",
+      "fixture": "Inline deterministic MemoryStorage fixture in connected_match_batching.rs, with source IDs 1, 2, 3 and a previously bound Chunk target.",
+      "dialect": "Cypher engine default dialect; explicit managed/BYOG identity policy where selected by the test.",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and MemoryStorage execution"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution",
+        "Diagnostics"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "Retain three matching rows while rechecking the bound target; an expansion request must batch source IDs [1, 2, 3].",
+          "test_source": "query-language/shared/tests/engine/connected_match_batching.rs::linear_expansion_rechecks_a_previously_bound_target",
+          "local_helper_sources": [
+            "fixture",
+            "parameters",
+            "run",
+            "SEEDS"
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "The original engine test remains authoritative for its complete assertion contract; no declarative replacement or dual coverage is claimed."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "operator_profile::a_linear_connected_input_profiles_the_single_batched_expansion",
+      "package": "hydradb-cypher-engine",
+      "target": "operator_profile",
+      "source_path": "query-language/shared/tests/engine/operator_profile.rs",
+      "function": "a_linear_connected_input_profiles_the_single_batched_expansion",
+      "fixture": "Six Person vertices and four KNOWS edges, with ProfilingStorage/Read hooks in operator_profile.rs.",
+      "dialect": "Cypher engine default dialect; explicit managed/BYOG identity policy where selected by the test.",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and MemoryStorage execution"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution",
+        "Diagnostics"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "The linear plan has no NaturalJoinExec; one ExpandExec invocation consumes six input rows and emits four rows, with consistent operator attribution.",
+          "test_source": "query-language/shared/tests/engine/operator_profile.rs::a_linear_connected_input_profiles_the_single_batched_expansion",
+          "local_helper_sources": [
+            "graph",
+            "profile",
+            "profile_with_statistics",
+            "by_name",
+            "assert_consistent"
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "The original engine test remains authoritative for its complete assertion contract; no declarative replacement or dual coverage is claimed."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "unwind::an_explicit_lookup_list_preserves_occurrences_with_an_existing_seed",
+      "package": "hydradb-cypher-engine",
+      "target": "unwind",
+      "source_path": "query-language/shared/tests/engine/unwind.rs",
+      "function": "an_explicit_lookup_list_preserves_occurrences_with_an_existing_seed",
+      "fixture": "common::compat::graph in query-language/shared/tests/engine/common/compat.rs. Hand-built explicit lookup list [1021, 1020, 1020] under a seed binding a=1020.",
+      "dialect": "Cypher engine default dialect; explicit managed/BYOG identity policy where selected by the test.",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and MemoryStorage execution"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "Reject the incompatible first lookup before applying LIMIT 1; removing the window must expose both matching occurrences of vertex 1020.",
+          "test_source": "query-language/shared/tests/engine/unwind.rs::an_explicit_lookup_list_preserves_occurrences_with_an_existing_seed",
+          "local_helper_sources": [],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "The original engine test remains authoritative for its complete assertion contract; no declarative replacement or dual coverage is claimed."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "unwind::connected_fixed_hops_are_linear_and_keep_prior_path_multiplicity",
+      "package": "hydradb-cypher-engine",
+      "target": "unwind",
+      "source_path": "query-language/shared/tests/engine/unwind.rs",
+      "function": "connected_fixed_hops_are_linear_and_keep_prior_path_multiplicity",
+      "fixture": "common::compat::graph in query-language/shared/tests/engine/common/compat.rs.",
+      "dialect": "Cypher engine default dialect; explicit managed/BYOG identity policy where selected by the test.",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and MemoryStorage execution"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution",
+        "Diagnostics"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "Duplicate IN membership does not multiply the source; two connected hops contain no NaturalJoin, preserve both paths to 1023, and batch [1021, 1022] into the second expansion.",
+          "test_source": "query-language/shared/tests/engine/unwind.rs::connected_fixed_hops_are_linear_and_keep_prior_path_multiplicity",
+          "local_helper_sources": [],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "The original engine test remains authoritative for its complete assertion contract; no declarative replacement or dual coverage is claimed."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "unwind::id_stream_becomes_a_scan_preserving_order_duplicates_and_scalar_projection",
+      "package": "hydradb-cypher-engine",
+      "target": "unwind",
+      "source_path": "query-language/shared/tests/engine/unwind.rs",
+      "function": "id_stream_becomes_a_scan_preserving_order_duplicates_and_scalar_projection",
+      "fixture": "common::compat::graph in query-language/shared/tests/engine/common/compat.rs.",
+      "dialect": "Cypher engine default dialect; explicit managed/BYOG identity policy where selected by the test.",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and MemoryStorage execution"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution",
+        "Diagnostics"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "UNWIND [1020, 1021, 1020, 9999] becomes an occurrence-preserving scan with no Unwind or NaturalJoin; exact row order, missing-ID behavior, column names, and scalar integer projection type remain unchanged, with one batched expansion for the two distinct matching source IDs.",
+          "test_source": "query-language/shared/tests/engine/unwind.rs::id_stream_becomes_a_scan_preserving_order_duplicates_and_scalar_projection",
+          "local_helper_sources": [],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "The original engine test remains authoritative for its complete assertion contract; no declarative replacement or dual coverage is claimed."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "unwind::id_stream_parameters_rebind_every_time",
+      "package": "hydradb-cypher-engine",
+      "target": "unwind",
+      "source_path": "query-language/shared/tests/engine/unwind.rs",
+      "function": "id_stream_parameters_rebind_every_time",
+      "fixture": "common::compat::graph in query-language/shared/tests/engine/common/compat.rs. One lowered template is rebound with duplicate, single-element, and empty ID lists.",
+      "dialect": "Cypher engine default dialect; explicit managed/BYOG identity policy where selected by the test.",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and MemoryStorage execution"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution",
+        "Diagnostics"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "Each binding produces a linear plan without Unwind or NaturalJoin and the current list produces respectively four, one, or zero rows; no previous lookup list leaks into the next preparation.",
+          "test_source": "query-language/shared/tests/engine/unwind.rs::id_stream_parameters_rebind_every_time",
+          "local_helper_sources": [
+            "list"
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "The original engine test remains authoritative for its complete assertion contract; no declarative replacement or dual coverage is claimed."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "unwind::id_stream_rewrite_does_not_substitute_across_rebinding_or_dropped_sources",
+      "package": "hydradb-cypher-engine",
+      "target": "unwind",
+      "source_path": "query-language/shared/tests/engine/unwind.rs",
+      "function": "id_stream_rewrite_does_not_substitute_across_rebinding_or_dropped_sources",
+      "fixture": "common::compat::graph in query-language/shared/tests/engine/common/compat.rs.",
+      "dialect": "Cypher engine default dialect; explicit managed/BYOG identity policy where selected by the test.",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and MemoryStorage execution"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution",
+        "Diagnostics"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "WITH rebinding and dropped-source variants retain their exact scalar results after the local UNWIND/join collapse. Restoring the input binding at the scan must preserve later scope rules without substituting consumer expressions.",
+          "test_source": "query-language/shared/tests/engine/unwind.rs::id_stream_rewrite_does_not_substitute_across_rebinding_or_dropped_sources",
+          "local_helper_sources": [],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "The original engine test remains authoritative for its complete assertion contract; no declarative replacement or dual coverage is claimed."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "unwind::id_streams_do_not_reinterpret_map_fields_or_stored_id_properties",
+      "package": "hydradb-cypher-engine",
+      "target": "unwind",
+      "source_path": "query-language/shared/tests/engine/unwind.rs",
+      "function": "id_streams_do_not_reinterpret_map_fields_or_stored_id_properties",
+      "fixture": "common::compat::graph in query-language/shared/tests/engine/common/compat.rs. The BYOG preparation variant treats id as a stored property.",
+      "dialect": "Cypher engine default dialect; explicit managed/BYOG identity policy where selected by the test.",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and MemoryStorage execution"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution",
+        "Diagnostics"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "Scalar src.id and src.key remain field reads yielding no matches and retain Unwind; a BYOG stored-id predicate also retains Unwind instead of becoming an intrinsic-ID lookup.",
+          "test_source": "query-language/shared/tests/engine/unwind.rs::id_streams_do_not_reinterpret_map_fields_or_stored_id_properties",
+          "local_helper_sources": [
+            "list"
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "The original engine test remains authoritative for its complete assertion contract; no declarative replacement or dual coverage is claimed."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "unwind::id_streams_respect_scalar_and_reserved_parameter_precedence",
+      "package": "hydradb-cypher-engine",
+      "target": "unwind",
+      "source_path": "query-language/shared/tests/engine/unwind.rs",
+      "function": "id_streams_respect_scalar_and_reserved_parameter_precedence",
+      "fixture": "common::compat::graph in query-language/shared/tests/engine/common/compat.rs.",
+      "dialect": "Cypher engine default dialect; explicit managed/BYOG identity policy where selected by the test.",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and MemoryStorage execution"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution",
+        "Diagnostics"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "A scalar parameter overrides the same-named list sidecar; reserved session-user and request-timestamp bindings cannot be replaced by lookup IDs. These cases retain Unwind and preserve their exact results.",
+          "test_source": "query-language/shared/tests/engine/unwind.rs::id_streams_respect_scalar_and_reserved_parameter_precedence",
+          "local_helper_sources": [
+            "list"
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "The original engine test remains authoritative for its complete assertion contract; no declarative replacement or dual coverage is claimed."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "unwind::repeated_id_occurrences_multiply_parallel_relationship_rows",
+      "package": "hydradb-cypher-engine",
+      "target": "unwind",
+      "source_path": "query-language/shared/tests/engine/unwind.rs",
+      "function": "repeated_id_occurrences_multiply_parallel_relationship_rows",
+      "fixture": "Inline MemoryStorage with vertices 1 and 2 and parallel relationships 100 and 101 from 1 to 2.",
+      "dialect": "Cypher engine default dialect; explicit managed/BYOG identity policy where selected by the test.",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and MemoryStorage execution"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "UNWIND [1, 1] emits exactly four rows in encounter order: relationship IDs 100 and 101 for each occurrence of source 1.",
+          "test_source": "query-language/shared/tests/engine/unwind.rs::repeated_id_occurrences_multiply_parallel_relationship_rows",
+          "local_helper_sources": [],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "The original engine test remains authoritative for its complete assertion contract; no declarative replacement or dual coverage is claimed."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "unwind::rewritten_streams_match_the_original_correlated_plan_across_windows_and_hops",
+      "package": "hydradb-cypher-engine",
+      "target": "unwind",
+      "source_path": "query-language/shared/tests/engine/unwind.rs",
+      "function": "rewritten_streams_match_the_original_correlated_plan_across_windows_and_hops",
+      "fixture": "common::compat::graph in query-language/shared/tests/engine/common/compat.rs. Each query is also planned directly with plan_physical to retain the original correlated baseline.",
+      "dialect": "Cypher engine default dialect; explicit managed/BYOG identity policy where selected by the test.",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and MemoryStorage execution"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution",
+        "Diagnostics"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "Compare exact columns and rows against the original correlated plan across repeated outer WHERE equalities, conjunctions, arithmetic, CASE, ordering/grouping/aggregates over the restored scalar, source properties, LIMIT, SKIP, DISTINCT, source labels, comma patterns, fixed hops, relationship uniqueness across MATCH scopes, and negative/null fallback inputs.",
+          "test_source": "query-language/shared/tests/engine/unwind.rs::rewritten_streams_match_the_original_correlated_plan_across_windows_and_hops",
+          "local_helper_sources": [],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "The original engine test remains authoritative for its complete assertion contract; no declarative replacement or dual coverage is claimed."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "connected_match_batching::target_constraints_decorrelate_without_changing_result_bags",
+      "package": "hydradb-cypher-engine",
+      "target": "connected_match_batching",
+      "source_path": "query-language/shared/tests/engine/connected_match_batching.rs",
+      "function": "target_constraints_decorrelate_without_changing_result_bags",
+      "fixture": "Inline MemoryStorage fixture with Entity sources, shared Chunk targets, parallel relationships and wrong-label/tenant/subtenant targets.",
+      "dialect": "Cypher engine default dialect; explicit managed/BYOG identity policy where selected by the test.",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and MemoryStorage execution"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution",
+        "Diagnostics"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "Label-only, properties-only, combined labels/properties and clause-WHERE spellings remove NaturalJoin, preserve result multiplicity against an unrewritten reference, and issue one expansion request for sources [1, 2, 3].",
+          "test_source": "query-language/shared/tests/engine/connected_match_batching.rs::target_constraints_decorrelate_without_changing_result_bags",
+          "local_helper_sources": [
+            "fixture",
+            "parameters",
+            "prepare_unrewritten",
+            "run_unrewritten",
+            "integers"
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "The original engine test remains authoritative for its complete assertion contract; no declarative replacement or dual coverage is claimed."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "connected_match_batching::independent_joins_optional_matches_and_subqueries_keep_their_plans",
+      "package": "hydradb-cypher-engine",
+      "target": "connected_match_batching",
+      "source_path": "query-language/shared/tests/engine/connected_match_batching.rs",
+      "function": "independent_joins_optional_matches_and_subqueries_keep_their_plans",
+      "fixture": "Inline MemoryStorage Entity/Chunk/Source graph, queried through independent joins, OPTIONAL MATCH, VALUE and CALL scopes.",
+      "dialect": "Cypher engine default dialect; explicit managed/BYOG identity policy where selected by the test.",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and MemoryStorage execution"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution",
+        "Diagnostics"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "Independent joins, optional matches, scalar subqueries and CALL retain their exact original physical plans and expected result cardinalities.",
+          "test_source": "query-language/shared/tests/engine/connected_match_batching.rs::independent_joins_optional_matches_and_subqueries_keep_their_plans",
+          "local_helper_sources": [
+            "fixture",
+            "parameters",
+            "prepare_unrewritten",
+            "run_unrewritten",
+            "integers"
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "The original engine test remains authoritative for its complete assertion contract; no declarative replacement or dual coverage is claimed."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "unwind::scalar_id_unwind_rewrites_filtered_and_named_paths",
+      "package": "hydradb-cypher-engine",
+      "target": "unwind",
+      "source_path": "query-language/shared/tests/engine/unwind.rs",
+      "function": "scalar_id_unwind_rewrites_filtered_and_named_paths",
+      "fixture": "common::compat::graph: diamond a->{b,c}->d plus a cycle and self-loop, with repeated IDs and one missing ID.",
+      "dialect": "Cypher engine default dialect; explicit managed/BYOG identity policy where selected by the test.",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and MemoryStorage execution"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution",
+        "Diagnostics"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "Scalar-ID UNWIND independently becomes an occurrence-preserving scan through target properties/labels, named paths, variable hops and later connected MATCH. Compare complete typed result multisets to the original plan; preserve the scalar binding and two repeated matching occurrences with no Unwind or NaturalJoin.",
+          "test_source": "query-language/shared/tests/engine/unwind.rs::scalar_id_unwind_rewrites_filtered_and_named_paths",
+          "local_helper_sources": [
+            "list"
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/"
+        }
+      ],
+      "retained_bespoke": [
+        "The original engine test remains authoritative for its complete assertion contract; no declarative replacement or dual coverage is claimed."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "expand_limit::unwindowed_supersession_filters_in_bounded_batches_without_losing_matches",
+      "package": "hydradb-cypher-engine",
+      "target": "expand_limit",
+      "source_path": "query-language/shared/tests/engine/expand_limit.rs",
+      "function": "unwindowed_supersession_filters_in_bounded_batches_without_losing_matches",
+      "fixture": "Inline setup in test and locally referenced helpers; see exact source contract.",
+      "dialect": "Cypher engine syntax; hand-built plan tests do not parse a dialect",
+      "adapters": [
+        "existing direct hydradb-cypher-engine test path; not legacy/experimental production dispatch"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "unwindowed supersession filters in bounded batches without losing matches",
+          "test_source": "async fn unwindowed_supersession_filters_in_bounded_batches_without_losing_matches() {\n    let mut storage = graph();\n    storage\n        .vertices\n        .get_mut(&1)\n        .unwrap()\n        .properties\n        .insert(\"description\".into(), ScalarValue::String(\"x\".repeat(32 * 1024).into()));\n    for r in &mut storage.relationships {\n        r.properties\n            .insert(\"relationship_id\".into(), ScalarValue::String(format!(\"r{}\", r.id).into()));\n        r.properties\n            .insert(\"canonical_relation\".into(), ScalarValue::String(\"old-fact\".into()));\n        // Missing timestamps, newer facts, and already-closed facts all\n        // exercise the production predicate's three-valued semantics.\n        if r.id % 3 != 0 {\n            r.properties.insert(\"timestamp\".into(), ScalarValue::Integer((r.id % 10).into()));\n        }\n        if r.id % 7 == 0 {\n            r.properties\n                .insert(\"superseded_by\".into(), ScalarValue::String(\"other-winner\".into()));\n        }\n    }\n    for predicate in [\"absent\", \"old-fact\"] {\n        let query = format!(\n            \"MATCH (src:Entity {{id: 1}})-[r:KNOWS]->() \\\n             WHERE r.canonical_relation = '{predicate}' AND r.superseded_by IS NULL \\\n             AND r.relationship_id <> 'r999999' AND (r.timestamp IS NULL OR r.timestamp < 5) \\\n             RETURN r.relationship_id AS relationship_id\"\n        );\n        let mut eager = storage.clone();\n        eager.without_neighbor_listing = true;\n        let expected = run(&eager, &query).await;\n        storage.hydration_requests.lock().unwrap().clear();\n        let actual = run(&storage, &query).await;\n        assert_eq!(actual, expected, \"{predicate}\");\n        if predicate == \"absent\" {\n            assert!(actual.is_empty());\n        } else {\n            assert!(actual.len() > 64, \"must return matches past the first batch\");\n        }\n        let largest = storage.hydration_requests.lock().unwrap().iter().map(Vec::len).max().unwrap();\n        assert!(largest <= 64, \"hydrated {largest} targets together instead of one batch\");\n    }\n}",
+          "local_helper_sources": [
+            {
+              "name": "graph",
+              "source": "fn graph() -> MemoryStorage {\n    let mut vertices = vec![\n        entity(1, \"Entity\", \"hub\"),\n        entity(2, \"Entity\", \"second\"),\n        entity(3, \"Entity\", \"third\"),\n    ];\n    let mut relationships = Vec::new();\n    let mut next_id = 1_000_000_u64;\n    let mut relationship = |source: VertexId, target: VertexId, weight: i128| {\n        next_id -= 1;\n        RelationshipRecord::new(next_id, source, target, \"KNOWS\")\n            .with_property(\"id\", ScalarValue::Integer(i128::from(next_id)))\n            .with_property(\"weight\", ScalarValue::Integer(weight))\n    };\n    for offset in (0..HUB_DEGREE).rev() {\n        let target = 1_000 + offset;\n        let label = if offset % 2 == 0 { \"Person\" } else { \"Robot\" };\n        vertices.push(\n            VertexRecord::new(target)\n                .with_label(label)\n                .with_property(\"n\", ScalarValue::Integer(i128::from(offset % 5))),\n        );\n        relationships.push(relationship(1, target, i128::from(offset)));\n        if offset % 7 == 0 {\n            relationships.push(relationship(1, target, i128::from(offset) + 1));\n        }\n    }\n    relationships.push(relationship(1, 1, -1));\n    relationships.push(relationship(1_001, 1, -2));\n    for target in [1_003, 1_002, 1_500] {\n        relationships.push(relationship(2, target, 7));\n        relationships.push(relationship(3, target, 8));\n    }\n    MemoryStorage::with_graph(vertices, relationships)\n}"
+            },
+            {
+              "name": "run",
+              "source": "async fn run(storage: &MemoryStorage, query: &str) -> Vec<QueryRow> {\n    let engine = CypherEngine::new(storage.clone());\n    engine\n        .execute(query, &ParameterMap::new())\n        .await\n        .unwrap_or_else(|error| panic!(\"{query:?} failed: {error}\"))\n        .rows\n}"
+            }
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/ where applicable"
+        }
+      ],
+      "retained_bespoke": [
+        "Entire original test remains authoritative, including all assertions and any helper, plan, storage, profile, error or ordering contracts."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "expand_limit::unwindowed_filtered_batches_preserve_direction_duplicates_and_bound_endpoints",
+      "package": "hydradb-cypher-engine",
+      "target": "expand_limit",
+      "source_path": "query-language/shared/tests/engine/expand_limit.rs",
+      "function": "unwindowed_filtered_batches_preserve_direction_duplicates_and_bound_endpoints",
+      "fixture": "Inline setup in test and locally referenced helpers; see exact source contract.",
+      "dialect": "Cypher engine syntax; hand-built plan tests do not parse a dialect",
+      "adapters": [
+        "existing direct hydradb-cypher-engine test path; not legacy/experimental production dispatch"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "unwindowed filtered batches preserve direction duplicates and bound endpoints",
+          "test_source": "async fn unwindowed_filtered_batches_preserve_direction_duplicates_and_bound_endpoints() {\n    for query in [\n        \"UNWIND [1, 2, 1] AS id MATCH (a:Entity {id: id})-[r:KNOWS]->(b) WHERE r.weight >= 7 RETURN a.id, b.id, r.id\",\n        \"MATCH (a:Entity {id: 1})<-[r:KNOWS]-(b) WHERE r.weight < 10 RETURN a.id, b.id, r.id\",\n        \"MATCH (a:Entity {id: 1})-[r:KNOWS]-(b) WHERE r.weight < 500 RETURN a.id, b.id, r.id\",\n        \"MATCH (a:Entity {id: 1})-[r:KNOWS]->(b:Person) WHERE b.n = 3 AND r.weight > 100 RETURN b.id, r.id\",\n        \"MATCH (a:Entity {id: 1}), (b:Person {id: 1003}) MATCH (a)-[r:KNOWS]->(b) WHERE r.weight >= 0 RETURN b.id, r.id\",\n        \"MATCH (a:Entity {id: 1}) OPTIONAL MATCH (a)-[r:KNOWS]->(b) WHERE r.weight > 10000 RETURN a.id, b.id\",\n        \"MATCH (a:Entity {id: 1})-[r:KNOWS]->(b) WHERE r.weight > 100 WITH a, b, r WHERE b.n = 3 RETURN b.id, r.id\",\n    ] {\n        let storage = graph();\n        let eager = MemoryStorage {\n            without_neighbor_listing: true,\n            ..graph()\n        };\n        assert_eq!(run(&storage, query).await, run(&eager, query).await, \"{query}\");\n    }\n}",
+          "local_helper_sources": [
+            {
+              "name": "graph",
+              "source": "fn graph() -> MemoryStorage {\n    let mut vertices = vec![\n        entity(1, \"Entity\", \"hub\"),\n        entity(2, \"Entity\", \"second\"),\n        entity(3, \"Entity\", \"third\"),\n    ];\n    let mut relationships = Vec::new();\n    let mut next_id = 1_000_000_u64;\n    let mut relationship = |source: VertexId, target: VertexId, weight: i128| {\n        next_id -= 1;\n        RelationshipRecord::new(next_id, source, target, \"KNOWS\")\n            .with_property(\"id\", ScalarValue::Integer(i128::from(next_id)))\n            .with_property(\"weight\", ScalarValue::Integer(weight))\n    };\n    for offset in (0..HUB_DEGREE).rev() {\n        let target = 1_000 + offset;\n        let label = if offset % 2 == 0 { \"Person\" } else { \"Robot\" };\n        vertices.push(\n            VertexRecord::new(target)\n                .with_label(label)\n                .with_property(\"n\", ScalarValue::Integer(i128::from(offset % 5))),\n        );\n        relationships.push(relationship(1, target, i128::from(offset)));\n        if offset % 7 == 0 {\n            relationships.push(relationship(1, target, i128::from(offset) + 1));\n        }\n    }\n    relationships.push(relationship(1, 1, -1));\n    relationships.push(relationship(1_001, 1, -2));\n    for target in [1_003, 1_002, 1_500] {\n        relationships.push(relationship(2, target, 7));\n        relationships.push(relationship(3, target, 8));\n    }\n    MemoryStorage::with_graph(vertices, relationships)\n}"
+            },
+            {
+              "name": "run",
+              "source": "async fn run(storage: &MemoryStorage, query: &str) -> Vec<QueryRow> {\n    let engine = CypherEngine::new(storage.clone());\n    engine\n        .execute(query, &ParameterMap::new())\n        .await\n        .unwrap_or_else(|error| panic!(\"{query:?} failed: {error}\"))\n        .rows\n}"
+            }
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/ where applicable"
+        }
+      ],
+      "retained_bespoke": [
+        "Entire original test remains authoritative, including all assertions and any helper, plan, storage, profile, error or ordering contracts."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "expand_limit::unwindowed_rejecting_filter_still_enforces_relationship_work_budget",
+      "package": "hydradb-cypher-engine",
+      "target": "expand_limit",
+      "source_path": "query-language/shared/tests/engine/expand_limit.rs",
+      "function": "unwindowed_rejecting_filter_still_enforces_relationship_work_budget",
+      "fixture": "Inline setup in test and locally referenced helpers; see exact source contract.",
+      "dialect": "Cypher engine syntax; hand-built plan tests do not parse a dialect",
+      "adapters": [
+        "existing direct hydradb-cypher-engine test path; not legacy/experimental production dispatch"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "unwindowed rejecting filter still enforces relationship work budget",
+          "test_source": "async fn unwindowed_rejecting_filter_still_enforces_relationship_work_budget() {\n    let storage = MemoryStorage {\n        max_intermediate_rows: Some(100),\n        ..graph()\n    };\n    let error = CypherEngine::new(storage)\n        .execute(\n            \"MATCH (a:Entity {id: 1})-[r:KNOWS]->(b) WHERE r.weight > 10000 RETURN r.id\",\n            &ParameterMap::new(),\n        )\n        .await\n        .expect_err(\"rejected rows must still consume the relationship work budget\");\n    assert!(error.to_string().contains(\"intermediate\"), \"{error}\");\n}",
+          "local_helper_sources": [
+            {
+              "name": "graph",
+              "source": "fn graph() -> MemoryStorage {\n    let mut vertices = vec![\n        entity(1, \"Entity\", \"hub\"),\n        entity(2, \"Entity\", \"second\"),\n        entity(3, \"Entity\", \"third\"),\n    ];\n    let mut relationships = Vec::new();\n    let mut next_id = 1_000_000_u64;\n    let mut relationship = |source: VertexId, target: VertexId, weight: i128| {\n        next_id -= 1;\n        RelationshipRecord::new(next_id, source, target, \"KNOWS\")\n            .with_property(\"id\", ScalarValue::Integer(i128::from(next_id)))\n            .with_property(\"weight\", ScalarValue::Integer(weight))\n    };\n    for offset in (0..HUB_DEGREE).rev() {\n        let target = 1_000 + offset;\n        let label = if offset % 2 == 0 { \"Person\" } else { \"Robot\" };\n        vertices.push(\n            VertexRecord::new(target)\n                .with_label(label)\n                .with_property(\"n\", ScalarValue::Integer(i128::from(offset % 5))),\n        );\n        relationships.push(relationship(1, target, i128::from(offset)));\n        if offset % 7 == 0 {\n            relationships.push(relationship(1, target, i128::from(offset) + 1));\n        }\n    }\n    relationships.push(relationship(1, 1, -1));\n    relationships.push(relationship(1_001, 1, -2));\n    for target in [1_003, 1_002, 1_500] {\n        relationships.push(relationship(2, target, 7));\n        relationships.push(relationship(3, target, 8));\n    }\n    MemoryStorage::with_graph(vertices, relationships)\n}"
+            }
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/ where applicable"
+        }
+      ],
+      "retained_bespoke": [
+        "Entire original test remains authoritative, including all assertions and any helper, plan, storage, profile, error or ordering contracts."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "expand_limit::incident_size_supersession_memory_probe",
+      "package": "hydradb-cypher-engine",
+      "target": "expand_limit",
+      "source_path": "query-language/shared/tests/engine/expand_limit.rs",
+      "function": "incident_size_supersession_memory_probe",
+      "fixture": "Inline setup in test and locally referenced helpers; see exact source contract.",
+      "dialect": "Cypher engine syntax; hand-built plan tests do not parse a dialect",
+      "adapters": [
+        "existing direct hydradb-cypher-engine test path; not legacy/experimental production dispatch"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "incident size supersession memory probe",
+          "test_source": "async fn incident_size_supersession_memory_probe() {\n    const DEGREE: u64 = 217_574;\n    let source = entity(1, \"Entity\", \"hub\").with_property(\"description\", ScalarValue::String(\"x\".repeat(4 * 1024).into()));\n    let relationships: Vec<_> = (0..DEGREE)\n        .map(|id| {\n            RelationshipRecord::new(id + 1, 1, 2, \"RELATES\")\n                .with_property(\"relationship_id\", ScalarValue::String(format!(\"r{id}\").into()))\n                .with_property(\"canonical_relation\", ScalarValue::String(\"current\".into()))\n                .with_property(\"timestamp\", ScalarValue::Integer(10))\n        })\n        .collect();\n    let storage = MemoryStorage::with_graph(vec![source, entity(2, \"Entity\", \"target\")], relationships);\n    let query = \"MATCH (src:Entity {id: 1})-[r:RELATES]->() \\\n        WHERE r.canonical_relation = 'older' AND r.superseded_by IS NULL \\\n        AND r.relationship_id <> 'winner' AND (r.timestamp IS NULL OR r.timestamp < 5) \\\n        RETURN r.relationship_id AS relationship_id\";\n    let start = std::time::Instant::now();\n    let tasks = (0..2)\n        .map(|_| {\n            let storage = storage.clone();\n            tokio::spawn(async move { assert!(run(&storage, query).await.is_empty()) })\n        })\n        .collect::<Vec<_>>();\n    for task in tasks {\n        task.await.unwrap();\n    }\n    assert!(\n        records(&storage) >= 2 * DEGREE as usize,\n        \"both queries must visit the full neighbourhood\"\n    );\n    eprintln!(\"two concurrent {DEGREE}-relationship queries finished in {:?}\", start.elapsed());\n}",
+          "local_helper_sources": [
+            {
+              "name": "records",
+              "source": "fn records(storage: &MemoryStorage) -> usize {\n    *storage.expanded_relationship_records.lock().unwrap()\n}"
+            },
+            {
+              "name": "run",
+              "source": "async fn run(storage: &MemoryStorage, query: &str) -> Vec<QueryRow> {\n    let engine = CypherEngine::new(storage.clone());\n    engine\n        .execute(query, &ParameterMap::new())\n        .await\n        .unwrap_or_else(|error| panic!(\"{query:?} failed: {error}\"))\n        .rows\n}"
+            }
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/ where applicable"
+        }
+      ],
+      "retained_bespoke": [
+        "Entire original test remains authoritative, including all assertions and any helper, plan, storage, profile, error or ordering contracts."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "expand_limit::a_folded_false_filter_reads_no_relationships",
+      "package": "hydradb-cypher-engine",
+      "target": "expand_limit",
+      "source_path": "query-language/shared/tests/engine/expand_limit.rs",
+      "function": "a_folded_false_filter_reads_no_relationships",
+      "fixture": "Inline setup in test and locally referenced helpers; see exact source contract.",
+      "dialect": "Cypher engine syntax; hand-built plan tests do not parse a dialect",
+      "adapters": [
+        "existing direct hydradb-cypher-engine test path; not legacy/experimental production dispatch"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "a folded false filter reads no relationships",
+          "test_source": "async fn a_folded_false_filter_reads_no_relationships() {\n    let storage = graph();\n    let rows = run(\n        &storage,\n        \"MATCH (src:Entity {id: 1})-[r:KNOWS]->(b) WHERE false FILTER b.n > 0 RETURN r.id AS id\",\n    )\n    .await;\n    assert!(rows.is_empty());\n    assert_eq!(records(&storage), 0, \"read relationship records under a constant false filter\");\n}",
+          "local_helper_sources": [
+            {
+              "name": "graph",
+              "source": "fn graph() -> MemoryStorage {\n    let mut vertices = vec![\n        entity(1, \"Entity\", \"hub\"),\n        entity(2, \"Entity\", \"second\"),\n        entity(3, \"Entity\", \"third\"),\n    ];\n    let mut relationships = Vec::new();\n    let mut next_id = 1_000_000_u64;\n    let mut relationship = |source: VertexId, target: VertexId, weight: i128| {\n        next_id -= 1;\n        RelationshipRecord::new(next_id, source, target, \"KNOWS\")\n            .with_property(\"id\", ScalarValue::Integer(i128::from(next_id)))\n            .with_property(\"weight\", ScalarValue::Integer(weight))\n    };\n    for offset in (0..HUB_DEGREE).rev() {\n        let target = 1_000 + offset;\n        let label = if offset % 2 == 0 { \"Person\" } else { \"Robot\" };\n        vertices.push(\n            VertexRecord::new(target)\n                .with_label(label)\n                .with_property(\"n\", ScalarValue::Integer(i128::from(offset % 5))),\n        );\n        relationships.push(relationship(1, target, i128::from(offset)));\n        if offset % 7 == 0 {\n            relationships.push(relationship(1, target, i128::from(offset) + 1));\n        }\n    }\n    relationships.push(relationship(1, 1, -1));\n    relationships.push(relationship(1_001, 1, -2));\n    for target in [1_003, 1_002, 1_500] {\n        relationships.push(relationship(2, target, 7));\n        relationships.push(relationship(3, target, 8));\n    }\n    MemoryStorage::with_graph(vertices, relationships)\n}"
+            },
+            {
+              "name": "records",
+              "source": "fn records(storage: &MemoryStorage) -> usize {\n    *storage.expanded_relationship_records.lock().unwrap()\n}"
+            },
+            {
+              "name": "run",
+              "source": "async fn run(storage: &MemoryStorage, query: &str) -> Vec<QueryRow> {\n    let engine = CypherEngine::new(storage.clone());\n    engine\n        .execute(query, &ParameterMap::new())\n        .await\n        .unwrap_or_else(|error| panic!(\"{query:?} failed: {error}\"))\n        .rows\n}"
+            }
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/ where applicable"
+        }
+      ],
+      "retained_bespoke": [
+        "Entire original test remains authoritative, including all assertions and any helper, plan, storage, profile, error or ordering contracts."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "expand_limit::a_broad_relationship_seek_hydrates_its_targets_in_bounded_batches",
+      "package": "hydradb-cypher-engine",
+      "target": "expand_limit",
+      "source_path": "query-language/shared/tests/engine/expand_limit.rs",
+      "function": "a_broad_relationship_seek_hydrates_its_targets_in_bounded_batches",
+      "fixture": "Inline setup in test and locally referenced helpers; see exact source contract.",
+      "dialect": "Cypher engine syntax; hand-built plan tests do not parse a dialect",
+      "adapters": [
+        "existing direct hydradb-cypher-engine test path; not legacy/experimental production dispatch"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "a broad relationship seek hydrates its targets in bounded batches",
+          "test_source": "async fn a_broad_relationship_seek_hydrates_its_targets_in_bounded_batches() {\n    let mut storage = graph();\n    for relationship in &mut storage.relationships {\n        relationship.properties.insert(\"chunk_id\".into(), ScalarValue::String(\"c\".into()));\n    }\n    let query = \"MATCH (src:Entity {id: 1})-[r:KNOWS]->(b) WHERE r.chunk_id = 'c' AND b.n > 100 RETURN r.id AS id\";\n    let eager = MemoryStorage {\n        without_neighbor_listing: true,\n        ..storage.clone()\n    };\n    let expected = run(&eager, query).await;\n    storage.answers_relationship_probes = true;\n    let actual = run(&storage, query).await;\n    assert_eq!(actual, expected);\n    assert!(actual.is_empty());\n    assert!(\n        storage\n            .relationship_probe_requests\n            .lock()\n            .unwrap()\n            .contains(&\"source:KNOWS.chunk_id\".to_string()),\n        \"the hop must take the seek\"\n    );\n    let largest = storage.hydration_requests.lock().unwrap().iter().map(Vec::len).max().unwrap_or(0);\n    assert!(largest <= 64, \"hydrated {largest} seeked targets together instead of one batch\");\n}",
+          "local_helper_sources": [
+            {
+              "name": "graph",
+              "source": "fn graph() -> MemoryStorage {\n    let mut vertices = vec![\n        entity(1, \"Entity\", \"hub\"),\n        entity(2, \"Entity\", \"second\"),\n        entity(3, \"Entity\", \"third\"),\n    ];\n    let mut relationships = Vec::new();\n    let mut next_id = 1_000_000_u64;\n    let mut relationship = |source: VertexId, target: VertexId, weight: i128| {\n        next_id -= 1;\n        RelationshipRecord::new(next_id, source, target, \"KNOWS\")\n            .with_property(\"id\", ScalarValue::Integer(i128::from(next_id)))\n            .with_property(\"weight\", ScalarValue::Integer(weight))\n    };\n    for offset in (0..HUB_DEGREE).rev() {\n        let target = 1_000 + offset;\n        let label = if offset % 2 == 0 { \"Person\" } else { \"Robot\" };\n        vertices.push(\n            VertexRecord::new(target)\n                .with_label(label)\n                .with_property(\"n\", ScalarValue::Integer(i128::from(offset % 5))),\n        );\n        relationships.push(relationship(1, target, i128::from(offset)));\n        if offset % 7 == 0 {\n            relationships.push(relationship(1, target, i128::from(offset) + 1));\n        }\n    }\n    relationships.push(relationship(1, 1, -1));\n    relationships.push(relationship(1_001, 1, -2));\n    for target in [1_003, 1_002, 1_500] {\n        relationships.push(relationship(2, target, 7));\n        relationships.push(relationship(3, target, 8));\n    }\n    MemoryStorage::with_graph(vertices, relationships)\n}"
+            },
+            {
+              "name": "run",
+              "source": "async fn run(storage: &MemoryStorage, query: &str) -> Vec<QueryRow> {\n    let engine = CypherEngine::new(storage.clone());\n    engine\n        .execute(query, &ParameterMap::new())\n        .await\n        .unwrap_or_else(|error| panic!(\"{query:?} failed: {error}\"))\n        .rows\n}"
+            }
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/ where applicable"
+        }
+      ],
+      "retained_bespoke": [
+        "Entire original test remains authoritative, including all assertions and any helper, plan, storage, profile, error or ordering contracts."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "aggregates::empty_input_materializes_fixed_nodes",
+      "package": "hydradb-cypher-engine",
+      "target": "aggregates",
+      "source_path": "query-language/shared/tests/engine/aggregates.rs",
+      "function": "empty_input_materializes_fixed_nodes",
+      "fixture": "common::compat::graph (query-language/shared/tests/engine/common/compat.rs), unless overridden by inline setup.",
+      "dialect": "GQL and Cypher scalar subqueries and aggregates",
+      "adapters": [
+        "existing direct hydradb-cypher-engine test path; not legacy/experimental production dispatch"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "empty input materializes fixed nodes",
+          "test_source": "async fn empty_input_materializes_fixed_nodes() {\n    let result = run(\"VALUE n = VALUE { MATCH (m:Hub) RETURN m LIMIT 1 } FOR x IN [] RETURN n, [n], count(*)\").await;\n    assert_eq!(table(&result), rows![[\"#1010\", \"[#1010]\", \"0\"]]);\n}",
+          "local_helper_sources": [],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/ where applicable"
+        }
+      ],
+      "retained_bespoke": [
+        "Entire original test remains authoritative, including all assertions and any helper, plan, storage, profile, error or ordering contracts."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "aggregates::empty_input_materializes_fixed_relationships",
+      "package": "hydradb-cypher-engine",
+      "target": "aggregates",
+      "source_path": "query-language/shared/tests/engine/aggregates.rs",
+      "function": "empty_input_materializes_fixed_relationships",
+      "fixture": "common::compat::graph (query-language/shared/tests/engine/common/compat.rs), unless overridden by inline setup.",
+      "dialect": "GQL and Cypher scalar subqueries and aggregates",
+      "adapters": [
+        "existing direct hydradb-cypher-engine test path; not legacy/experimental production dispatch"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "empty input materializes fixed relationships",
+          "test_source": "async fn empty_input_materializes_fixed_relationships() {\n    let result = run(\"VALUE r = VALUE { MATCH (:Hub)-[r:HAS]->() RETURN r LIMIT 1 } FOR x IN [] RETURN r, [r], count(*)\").await;\n    assert!(matches!(\n        &result.rows[0].values[0],\n        hydradb_cypher_engine::QueryValue::Relationship(_)\n    ));\n    assert_eq!(\n        result.rows[0].values[1],\n        hydradb_cypher_engine::QueryValue::List(vec![result.rows[0].values[0].clone()])\n    );\n    assert_eq!(result.rows[0].values[2], hydradb_cypher_engine::QueryValue::Count(0));\n}",
+          "local_helper_sources": [],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/ where applicable"
+        }
+      ],
+      "retained_bespoke": [
+        "Entire original test remains authoritative, including all assertions and any helper, plan, storage, profile, error or ordering contracts."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "aggregates::scalar_subquery_identity_propagates_errors",
+      "package": "hydradb-cypher-engine",
+      "target": "aggregates",
+      "source_path": "query-language/shared/tests/engine/aggregates.rs",
+      "function": "scalar_subquery_identity_propagates_errors",
+      "fixture": "common::compat::graph (query-language/shared/tests/engine/common/compat.rs), unless overridden by inline setup.",
+      "dialect": "GQL and Cypher scalar subqueries and aggregates",
+      "adapters": [
+        "existing direct hydradb-cypher-engine test path; not legacy/experimental production dispatch"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "scalar subquery identity propagates errors",
+          "test_source": "async fn scalar_subquery_identity_propagates_errors() {\n    let error = common::compat::refusal(\"WITH (VALUE { RETURN 1 / 0 AS v LIMIT 1 }).id AS k RETURN k\").await;\n    assert!(error.contains(\"division\"), \"{error}\");\n}",
+          "local_helper_sources": [],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/ where applicable"
+        }
+      ],
+      "retained_bespoke": [
+        "Entire original test remains authoritative, including all assertions and any helper, plan, storage, profile, error or ordering contracts."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "aggregates::unchosen_scalar_subquery_identity_stays_lazy",
+      "package": "hydradb-cypher-engine",
+      "target": "aggregates",
+      "source_path": "query-language/shared/tests/engine/aggregates.rs",
+      "function": "unchosen_scalar_subquery_identity_stays_lazy",
+      "fixture": "common::compat::graph (query-language/shared/tests/engine/common/compat.rs), unless overridden by inline setup.",
+      "dialect": "GQL and Cypher scalar subqueries and aggregates",
+      "adapters": [
+        "existing direct hydradb-cypher-engine test path; not legacy/experimental production dispatch"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "unchosen scalar subquery identity stays lazy",
+          "test_source": "async fn unchosen_scalar_subquery_identity_stays_lazy() {\n    let result = run(\"RETURN CASE WHEN true THEN 7 ELSE (VALUE { RETURN 1 / 0 AS v LIMIT 1 }).id END AS k\").await;\n    assert_eq!(table(&result), rows![[\"7\"]]);\n}",
+          "local_helper_sources": [],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/ where applicable"
+        }
+      ],
+      "retained_bespoke": [
+        "Entire original test remains authoritative, including all assertions and any helper, plan, storage, profile, error or ordering contracts."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "byog_identity::byog_identity_keys_and_properties_read_only_stored_properties",
+      "package": "hydradb-cypher-engine",
+      "target": "byog_identity",
+      "source_path": "query-language/shared/tests/engine/byog_identity.rs",
+      "function": "byog_identity_keys_and_properties_read_only_stored_properties",
+      "fixture": "BYOG MemoryStorage fixture in byog_identity.rs: three nodes and three relationships with distinct stored and internal IDs.",
+      "dialect": "Cypher with explicit BYOG versus managed id-property semantics",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and execution with per-collection id-property semantics"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        "Exact source assertion contract (including all query variants, loops, expected values and multiplicity):\n#[tokio::test]\nasync fn byog_identity_keys_and_properties_read_only_stored_properties() {\n    assert_eq!(\n        run(\"MATCH (n:Item) RETURN keys(n), properties(n) ORDER BY id(n)\", true).await,\n        rows![[\"[\\\"id\\\"]\", \"{id: \\\"user-a\\\"}\"], [\"[\\\"id\\\"]\", \"{id: 900}\"], [\"[]\", \"{}\"]]\n    );\n    assert_eq!(\n        run(\"MATCH (n:Item) RETURN keys(n), properties(n) ORDER BY id(n)\", false).await,\n        rows![[\"[\\\"id\\\"]\", \"{id: 0}\"], [\"[\\\"id\\\"]\", \"{id: 1}\"], [\"[\\\"id\\\"]\", \"{id: 2}\"]]\n    );\n}"
+      ],
+      "retained_bespoke": [
+        "Retain the exact assertions for source-layout semantics, internal identities versus user properties, and transport column-name parity; generic TCK fixtures do not select a collection layout."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "byog_identity::structural_relationships_have_stable_ids",
+      "package": "hydradb-cypher-engine",
+      "target": "byog_identity",
+      "source_path": "query-language/shared/tests/engine/byog_identity.rs",
+      "function": "structural_relationships_have_stable_ids",
+      "fixture": "BYOG MemoryStorage fixture in byog_identity.rs: three nodes and three relationships with distinct stored and internal IDs.",
+      "dialect": "Cypher with explicit BYOG versus managed id-property semantics",
+      "adapters": [
+        "direct hydradb-cypher-engine preparation and execution with per-collection id-property semantics"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        "Exact source assertion contract (including all query variants, loops, expected values and multiplicity):\n#[tokio::test]\nasync fn structural_relationships_have_stable_ids() {\n    use hydradb_cypher_engine::GENERATED_RELATIONSHIP_ID_FLOOR;\n    let storage = |generated: u64| {\n        MemoryStorage::with_graph(\n            [VertexRecord::new(1).with_label(\"A\"), VertexRecord::new(2).with_label(\"B\")],\n            [RelationshipRecord::new(GENERATED_RELATIONSHIP_ID_FLOOR + generated, 1, 2, \"LINK\")],\n        )\n    };\n    let ids = |generated: u64| async move {\n        let engine = CypherEngine::new(storage(generated));\n        let result = engine\n            .execute(\"MATCH ()-[r:LINK]->() RETURN id(r) AS i, elementId(r) AS e\", &ParameterMap::new())\n            .await\n            .unwrap();\n        table(&result).remove(0)\n    };\n    let first = ids(5).await;\n    assert_eq!(ids(77).await, first, \"a structural edge's ids follow its generated id\");\n    assert_eq!(first[1], \"\\\"edge:1:2:LINK\\\"\");\n    let number = first[0].parse::<u64>().unwrap();\n    assert!(((1 << 62)..(1 << 63)).contains(&number), \"{number}\");\n    let engine = CypherEngine::new(storage(9));\n    for query in [\n        format!(\"MATCH (a)-[r]->(b) WHERE id(r) = {number} RETURN a.id, b.id\"),\n        \"MATCH (a)-[r]->(b) WHERE elementId(r) = 'edge:1:2:LINK' RETURN a.id, b.id\".to_string(),\n    ] {\n        let rematched = engine.execute(&query, &ParameterMap::new()).await.unwrap();\n        assert_eq!(table(&rematched), rows![[\"#1\", \"#2\"]], \"{query}\");\n    }\n}"
+      ],
+      "retained_bespoke": [
+        "Retain the exact assertions for source-layout semantics, internal identities versus user properties, and transport column-name parity; generic TCK fixtures do not select a collection layout."
+      ],
+      "provisional_replacements": [],
+      "disposition": "retained"
+    },
+    {
+      "key": "scalar_functions::element_functions_of_null_are_null",
+      "package": "hydradb-cypher-engine",
+      "target": "scalar_functions",
+      "source_path": "query-language/shared/tests/engine/scalar_functions.rs",
+      "function": "element_functions_of_null_are_null",
+      "fixture": "common::compat::graph: six Item nodes with duplicate/missing values, Hub with three weighted HAS edges, Node diamond/cycle and self-loop; run/refusal use fresh MemoryStorage.",
+      "dialect": "Cypher (engine default; Neo4j CYPHER 25 reference where noted in source)",
+      "adapters": [
+        "direct hydradb-cypher-engine with MemoryStorage (current test; not production legacy/experimental adapters)",
+        "legacy production adapter (required for proposed case; not yet demonstrated)",
+        "experimental production adapter (required for proposed case; not yet demonstrated)"
+      ],
+      "required_layers": [
+        "Parser",
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        "Exact source assertion contract (including all query variants, loops, expected values and multiplicity):\n#[tokio::test]\nasync fn element_functions_of_null_are_null() {\n    let result = run(\"MATCH (h:Hub) OPTIONAL MATCH (h)-[r:MISSING]->(m) \\\n         RETURN labels(m) AS l, type(r) AS t, keys(m) AS k, properties(r) AS p, id(m) AS i, elementId(r) AS e\")\n    .await;\n    assert_eq!(table(&result), rows![[\"null\", \"null\", \"null\", \"null\", \"null\", \"null\"]]);\n}"
+      ],
+      "retained_bespoke": [
+        "Retained until a declarative replacement executes the same assertion contract on the required adapter and layers."
+      ],
+      "provisional_replacements": [
+        "Candidate local declarative case, not yet identified or implemented; prove same query, fixture, parameters, columns, ordering/multiplicity and result/error before any migration. Track differing legacy support explicitly; no executed replacement or dual coverage is claimed."
+      ],
+      "disposition": "retained"
+    },
+    {
+      "key": "scalar_functions::element_functions_read_carried_and_collected_elements",
+      "package": "hydradb-cypher-engine",
+      "target": "scalar_functions",
+      "source_path": "query-language/shared/tests/engine/scalar_functions.rs",
+      "function": "element_functions_read_carried_and_collected_elements",
+      "fixture": "common::compat::graph: six Item nodes with duplicate/missing values, Hub with three weighted HAS edges, Node diamond/cycle and self-loop; run/refusal use fresh MemoryStorage.",
+      "dialect": "Cypher (engine default; Neo4j CYPHER 25 reference where noted in source)",
+      "adapters": [
+        "direct hydradb-cypher-engine with MemoryStorage (current test; not production legacy/experimental adapters)",
+        "legacy production adapter (required for proposed case; not yet demonstrated)",
+        "experimental production adapter (required for proposed case; not yet demonstrated)"
+      ],
+      "required_layers": [
+        "Parser",
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        "Exact source assertion contract (including all query variants, loops, expected values and multiplicity):\n#[tokio::test]\nasync fn element_functions_read_carried_and_collected_elements() {\n    let result = run(\"MATCH (h:Hub)-[r:HAS]->(i:Item) WITH collect(r) AS rs, collect(i) AS items \\\n         UNWIND items AS i RETURN labels(i) AS l, keys(rs[0]) AS k ORDER BY i.name LIMIT 1\")\n    .await;\n    assert_eq!(table(&result), rows![[\"[\\\"Item\\\"]\", \"[\\\"weight\\\"]\"]]);\n    let result = run(\"MATCH (i:Item) RETURN i.kind AS kind, collect(DISTINCT labels(i)) AS l ORDER BY kind\").await;\n    assert_eq!(table(&result), rows![[\"\\\"fruit\\\"\", \"[[\\\"Item\\\"]]\"], [\"\\\"veg\\\"\", \"[[\\\"Item\\\"]]\"]]);\n}"
+      ],
+      "retained_bespoke": [
+        "Retained until a declarative replacement executes the same assertion contract on the required adapter and layers."
+      ],
+      "provisional_replacements": [
+        "Candidate local declarative case, not yet identified or implemented; prove same query, fixture, parameters, columns, ordering/multiplicity and result/error before any migration. Track differing legacy support explicitly; no executed replacement or dual coverage is claimed."
+      ],
+      "disposition": "retained"
+    },
+    {
+      "key": "scalar_functions::element_functions_refuse_the_wrong_kind_of_value",
+      "package": "hydradb-cypher-engine",
+      "target": "scalar_functions",
+      "source_path": "query-language/shared/tests/engine/scalar_functions.rs",
+      "function": "element_functions_refuse_the_wrong_kind_of_value",
+      "fixture": "common::compat::graph: six Item nodes with duplicate/missing values, Hub with three weighted HAS edges, Node diamond/cycle and self-loop; run/refusal use fresh MemoryStorage.",
+      "dialect": "Cypher (engine default; Neo4j CYPHER 25 reference where noted in source)",
+      "adapters": [
+        "direct hydradb-cypher-engine with MemoryStorage (current test; not production legacy/experimental adapters)",
+        "legacy production adapter (required for proposed case; not yet demonstrated)",
+        "experimental production adapter (required for proposed case; not yet demonstrated)"
+      ],
+      "required_layers": [
+        "Parser",
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        "Exact source assertion contract (including all query variants, loops, expected values and multiplicity):\n#[tokio::test]\nasync fn element_functions_refuse_the_wrong_kind_of_value() {\n    assert!(refusal(\"MATCH (:Hub)-[r:HAS]->() RETURN labels(r) AS x\")\n        .await\n        .contains(\"labels takes a node\"));\n    assert!(refusal(\"MATCH (h:Hub) RETURN type(h) AS x\")\n        .await\n        .contains(\"type takes a relationship\"));\n    assert!(refusal(\"RETURN keys(1) AS x\")\n        .await\n        .contains(\"keys takes a node, a relationship or a map\"));\n    assert!(refusal(\"RETURN properties('x') AS x\")\n        .await\n        .contains(\"properties takes a node, a relationship or a map\"));\n}"
+      ],
+      "retained_bespoke": [
+        "Retained until a declarative replacement executes the same assertion contract on the required adapter and layers."
+      ],
+      "provisional_replacements": [
+        "Candidate local declarative case, not yet identified or implemented; prove same query, fixture, parameters, columns, ordering/multiplicity and result/error before any migration. Track differing legacy support explicitly; no executed replacement or dual coverage is claimed."
+      ],
+      "disposition": "retained"
+    },
+    {
+      "key": "scalar_functions::id_and_element_id_match_the_same_element_again",
+      "package": "hydradb-cypher-engine",
+      "target": "scalar_functions",
+      "source_path": "query-language/shared/tests/engine/scalar_functions.rs",
+      "function": "id_and_element_id_match_the_same_element_again",
+      "fixture": "common::compat::graph: six Item nodes with duplicate/missing values, Hub with three weighted HAS edges, Node diamond/cycle and self-loop; run/refusal use fresh MemoryStorage.",
+      "dialect": "Cypher (engine default; Neo4j CYPHER 25 reference where noted in source)",
+      "adapters": [
+        "direct hydradb-cypher-engine with MemoryStorage (current test; not production legacy/experimental adapters)",
+        "legacy production adapter (required for proposed case; not yet demonstrated)",
+        "experimental production adapter (required for proposed case; not yet demonstrated)"
+      ],
+      "required_layers": [
+        "Parser",
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        "Exact source assertion contract (including all query variants, loops, expected values and multiplicity):\n#[tokio::test]\nasync fn id_and_element_id_match_the_same_element_again() {\n    let result = run(\"MATCH (i:Item {name: 'banana'}) RETURN id(i) AS i, elementId(i) AS e\").await;\n    assert_eq!(table(&result), rows![[\"1001\", \"\\\"node:1001\\\"\"]]);\n    let result = run(\"MATCH (:Hub)-[r:HAS]->(:Item {name: 'banana'}) RETURN id(r) AS i, elementId(r) AS e\").await;\n    assert_eq!(table(&result), rows![[\"2\", \"\\\"edge:2\\\"\"]]);\n    // Each answer finds the element it came from.\n    let result = run(\"MATCH (i) WHERE elementId(i) = 'node:1001' RETURN i.name AS name\").await;\n    assert_eq!(table(&result), rows![[\"\\\"banana\\\"\"]]);\n    let result = run(\"MATCH (i) WHERE id(i) = 1001 RETURN i.name AS name\").await;\n    assert_eq!(table(&result), rows![[\"\\\"banana\\\"\"]]);\n    let result = run(\"MATCH ()-[r]->(i) WHERE elementId(r) = 'edge:2' RETURN i.name AS name, type(r) AS t\").await;\n    assert_eq!(table(&result), rows![[\"\\\"banana\\\"\", \"\\\"HAS\\\"\"]]);\n    let result = run(\"MATCH ()-[r]->(i) WHERE id(r) = 2 RETURN i.name AS name\").await;\n    assert_eq!(table(&result), rows![[\"\\\"banana\\\"\"]]);\n}"
+      ],
+      "retained_bespoke": [
+        "Retained until a declarative replacement executes the same assertion contract on the required adapter and layers."
+      ],
+      "provisional_replacements": [
+        "Candidate local declarative case, not yet identified or implemented; prove same query, fixture, parameters, columns, ordering/multiplicity and result/error before any migration. Track differing legacy support explicitly; no executed replacement or dual coverage is claimed."
+      ],
+      "disposition": "retained"
+    },
+    {
+      "key": "scalar_functions::keys_and_properties_of_a_map_keep_null_fields",
+      "package": "hydradb-cypher-engine",
+      "target": "scalar_functions",
+      "source_path": "query-language/shared/tests/engine/scalar_functions.rs",
+      "function": "keys_and_properties_of_a_map_keep_null_fields",
+      "fixture": "common::compat::graph: six Item nodes with duplicate/missing values, Hub with three weighted HAS edges, Node diamond/cycle and self-loop; run/refusal use fresh MemoryStorage.",
+      "dialect": "Cypher (engine default; Neo4j CYPHER 25 reference where noted in source)",
+      "adapters": [
+        "direct hydradb-cypher-engine with MemoryStorage (current test; not production legacy/experimental adapters)",
+        "legacy production adapter (required for proposed case; not yet demonstrated)",
+        "experimental production adapter (required for proposed case; not yet demonstrated)"
+      ],
+      "required_layers": [
+        "Parser",
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        "Exact source assertion contract (including all query variants, loops, expected values and multiplicity):\n#[tokio::test]\nasync fn keys_and_properties_of_a_map_keep_null_fields() {\n    let result = run(\"RETURN keys({b: 1, a: null}) AS k, properties({b: 1, a: null}) AS p\").await;\n    assert_eq!(table(&result), rows![[\"[\\\"a\\\", \\\"b\\\"]\", \"{a: null, b: 1}\"]]);\n}"
+      ],
+      "retained_bespoke": [
+        "Retained until a declarative replacement executes the same assertion contract on the required adapter and layers."
+      ],
+      "provisional_replacements": [
+        "Candidate local declarative case, not yet identified or implemented; prove same query, fixture, parameters, columns, ordering/multiplicity and result/error before any migration. Track differing legacy support explicitly; no executed replacement or dual coverage is claimed."
+      ],
+      "disposition": "retained"
+    },
+    {
+      "key": "scalar_functions::keys_and_properties_of_a_node_include_its_id_and_skip_missing_properties",
+      "package": "hydradb-cypher-engine",
+      "target": "scalar_functions",
+      "source_path": "query-language/shared/tests/engine/scalar_functions.rs",
+      "function": "keys_and_properties_of_a_node_include_its_id_and_skip_missing_properties",
+      "fixture": "common::compat::graph: six Item nodes with duplicate/missing values, Hub with three weighted HAS edges, Node diamond/cycle and self-loop; run/refusal use fresh MemoryStorage.",
+      "dialect": "Cypher (engine default; Neo4j CYPHER 25 reference where noted in source)",
+      "adapters": [
+        "direct hydradb-cypher-engine with MemoryStorage (current test; not production legacy/experimental adapters)",
+        "legacy production adapter (required for proposed case; not yet demonstrated)",
+        "experimental production adapter (required for proposed case; not yet demonstrated)"
+      ],
+      "required_layers": [
+        "Parser",
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        "Exact source assertion contract (including all query variants, loops, expected values and multiplicity):\n#[tokio::test]\nasync fn keys_and_properties_of_a_node_include_its_id_and_skip_missing_properties() {\n    // Item 1003 has no name: it is not a key, and not a null-valued one.\n    let result = run(\"MATCH (i:Item {score: 5}) RETURN keys(i) AS k, properties(i) AS p\").await;\n    assert_eq!(\n        table(&result),\n        rows![[\"[\\\"id\\\", \\\"kind\\\", \\\"score\\\"]\", \"{id: 1003, kind: \\\"veg\\\", score: 5}\"]]\n    );\n    let result = run(\"MATCH (i:Item {score: 5}) RETURN properties(i).id AS id, properties(i).name AS name\").await;\n    assert_eq!(table(&result), rows![[\"1003\", \"null\"]]);\n}"
+      ],
+      "retained_bespoke": [
+        "Retained until a declarative replacement executes the same assertion contract on the required adapter and layers."
+      ],
+      "provisional_replacements": [
+        "Candidate local declarative case, not yet identified or implemented; prove same query, fixture, parameters, columns, ordering/multiplicity and result/error before any migration. Track differing legacy support explicitly; no executed replacement or dual coverage is claimed."
+      ],
+      "disposition": "retained"
+    },
+    {
+      "key": "scalar_functions::keys_and_properties_of_a_relationship_are_its_stored_properties",
+      "package": "hydradb-cypher-engine",
+      "target": "scalar_functions",
+      "source_path": "query-language/shared/tests/engine/scalar_functions.rs",
+      "function": "keys_and_properties_of_a_relationship_are_its_stored_properties",
+      "fixture": "common::compat::graph: six Item nodes with duplicate/missing values, Hub with three weighted HAS edges, Node diamond/cycle and self-loop; run/refusal use fresh MemoryStorage.",
+      "dialect": "Cypher (engine default; Neo4j CYPHER 25 reference where noted in source)",
+      "adapters": [
+        "direct hydradb-cypher-engine with MemoryStorage (current test; not production legacy/experimental adapters)",
+        "legacy production adapter (required for proposed case; not yet demonstrated)",
+        "experimental production adapter (required for proposed case; not yet demonstrated)"
+      ],
+      "required_layers": [
+        "Parser",
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        "Exact source assertion contract (including all query variants, loops, expected values and multiplicity):\n#[tokio::test]\nasync fn keys_and_properties_of_a_relationship_are_its_stored_properties() {\n    let result = run(\"MATCH (:Hub)-[r:HAS]->(:Item {name: 'banana'}) RETURN keys(r) AS k, properties(r) AS p\").await;\n    assert_eq!(table(&result), rows![[\"[\\\"weight\\\"]\", \"{weight: 1}\"]]);\n    // A relationship with no properties has no keys; its id is not one.\n    let result = run(\"MATCH (:Node {name: 'loop'})-[r:R]->() RETURN keys(r) AS k, properties(r) AS p\").await;\n    assert_eq!(table(&result), rows![[\"[]\", \"{}\"]]);\n}"
+      ],
+      "retained_bespoke": [
+        "Retained until a declarative replacement executes the same assertion contract on the required adapter and layers."
+      ],
+      "provisional_replacements": [
+        "Candidate local declarative case, not yet identified or implemented; prove same query, fixture, parameters, columns, ordering/multiplicity and result/error before any migration. Track differing legacy support explicitly; no executed replacement or dual coverage is claimed."
+      ],
+      "disposition": "retained"
+    },
+    {
+      "key": "scalar_functions::labels_and_type_name_the_element",
+      "package": "hydradb-cypher-engine",
+      "target": "scalar_functions",
+      "source_path": "query-language/shared/tests/engine/scalar_functions.rs",
+      "function": "labels_and_type_name_the_element",
+      "fixture": "common::compat::graph: six Item nodes with duplicate/missing values, Hub with three weighted HAS edges, Node diamond/cycle and self-loop; run/refusal use fresh MemoryStorage.",
+      "dialect": "Cypher (engine default; Neo4j CYPHER 25 reference where noted in source)",
+      "adapters": [
+        "direct hydradb-cypher-engine with MemoryStorage (current test; not production legacy/experimental adapters)",
+        "legacy production adapter (required for proposed case; not yet demonstrated)",
+        "experimental production adapter (required for proposed case; not yet demonstrated)"
+      ],
+      "required_layers": [
+        "Parser",
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        "Exact source assertion contract (including all query variants, loops, expected values and multiplicity):\n#[tokio::test]\nasync fn labels_and_type_name_the_element() {\n    let result = run(\"MATCH (h:Hub)-[r:HAS]->(i:Item {name: 'banana'}) RETURN labels(h) AS h, labels(i) AS i, type(r) AS t\").await;\n    assert_eq!(table(&result), rows![[\"[\\\"Hub\\\"]\", \"[\\\"Item\\\"]\", \"\\\"HAS\\\"\"]]);\n}"
+      ],
+      "retained_bespoke": [
+        "Retained until a declarative replacement executes the same assertion contract on the required adapter and layers."
+      ],
+      "provisional_replacements": [
+        "Candidate local declarative case, not yet identified or implemented; prove same query, fixture, parameters, columns, ordering/multiplicity and result/error before any migration. Track differing legacy support explicitly; no executed replacement or dual coverage is claimed."
+      ],
+      "disposition": "retained"
+    },
+    {
+      "key": "expand_limit::a_distinct_neighbour_page_without_listing_counts_each_target_once",
+      "package": "hydradb-cypher-engine",
+      "target": "expand_limit",
+      "source_path": "query-language/shared/tests/engine/expand_limit.rs",
+      "function": "a_distinct_neighbour_page_without_listing_counts_each_target_once",
+      "fixture": "Inline setup in test and locally referenced helpers; see exact source contract.",
+      "dialect": "Cypher engine syntax; hand-built plan tests do not parse a dialect",
+      "adapters": [
+        "existing direct hydradb-cypher-engine test path; not legacy/experimental production dispatch"
+      ],
+      "required_layers": [
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        {
+          "description": "a distinct neighbour page without listing counts each target once",
+          "test_source": "async fn a_distinct_neighbour_page_without_listing_counts_each_target_once() {\n    let storage = MemoryStorage {\n        without_neighbor_listing: true,\n        ..graph()\n    };\n    let pattern = \"MATCH (src:Entity {id: 1})-[:KNOWS]->(b) WHERE b.n >= 0 RETURN DISTINCT b.id AS target ORDER BY target\";\n    let full = run(&storage, pattern).await;\n    let query = format!(\"{pattern} LIMIT 2\");\n    let page = run(&storage, &query).await;\n    assert_eq!(page.len(), 2, \"{query}: {page:?}\");\n    assert_eq!(page, full[..2], \"{query}\");\n}",
+          "local_helper_sources": [
+            {
+              "name": "graph",
+              "source": "fn graph() -> MemoryStorage {\n    let mut vertices = vec![\n        entity(1, \"Entity\", \"hub\"),\n        entity(2, \"Entity\", \"second\"),\n        entity(3, \"Entity\", \"third\"),\n    ];\n    let mut relationships = Vec::new();\n    let mut next_id = 1_000_000_u64;\n    let mut relationship = |source: VertexId, target: VertexId, weight: i128| {\n        next_id -= 1;\n        RelationshipRecord::new(next_id, source, target, \"KNOWS\")\n            .with_property(\"id\", ScalarValue::Integer(i128::from(next_id)))\n            .with_property(\"weight\", ScalarValue::Integer(weight))\n    };\n    for offset in (0..HUB_DEGREE).rev() {\n        let target = 1_000 + offset;\n        let label = if offset % 2 == 0 { \"Person\" } else { \"Robot\" };\n        vertices.push(\n            VertexRecord::new(target)\n                .with_label(label)\n                .with_property(\"n\", ScalarValue::Integer(i128::from(offset % 5))),\n        );\n        relationships.push(relationship(1, target, i128::from(offset)));\n        if offset % 7 == 0 {\n            relationships.push(relationship(1, target, i128::from(offset) + 1));\n        }\n    }\n    relationships.push(relationship(1, 1, -1));\n    relationships.push(relationship(1_001, 1, -2));\n    for target in [1_003, 1_002, 1_500] {\n        relationships.push(relationship(2, target, 7));\n        relationships.push(relationship(3, target, 8));\n    }\n    MemoryStorage::with_graph(vertices, relationships)\n}"
+            },
+            {
+              "name": "run",
+              "source": "async fn run(storage: &MemoryStorage, query: &str) -> Vec<QueryRow> {\n    let engine = CypherEngine::new(storage.clone());\n    engine\n        .execute(query, &ParameterMap::new())\n        .await\n        .unwrap_or_else(|error| panic!(\"{query:?} failed: {error}\"))\n        .rows\n}"
+            }
+          ],
+          "shared_helper_reference": "query-language/shared/tests/engine/common/ where applicable"
+        }
+      ],
+      "retained_bespoke": [
+        "Entire original test remains authoritative, including all assertions and any helper, plan, storage, profile, error or ordering contracts."
       ],
       "provisional_replacements": [],
       "disposition": "retained"

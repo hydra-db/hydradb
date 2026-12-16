@@ -19,6 +19,7 @@ pub(crate) async fn complete_legacy_statement_receipt(
 fn legacy_mutation_counters(result: &QueryMutationResult) -> MutationCounters {
     MutationCounters {
         nodes_created: result.created_vertices,
+        nodes_deleted: result.deleted_vertices,
         relationships_created: result.created_relationships.max(result.created_edges),
         relationships_deleted: result.deleted_edges,
         properties_set: result.updated_vertices.saturating_add(result.updated_relationships),

@@ -1,4 +1,4 @@
-//! Statistics-driven access path selection.
+//! Statistics-driven access path selection (, steps 3 and 4).
 //!
 //! With a provider that ranks access candidates, the planner weighs every
 //! equality and range on a vertex against each other and the label, and may
@@ -318,16 +318,44 @@ fn everything_broader_than_the_label_scans_the_label() {
     assert!(explain.contains("label=Source, estimated_rows=1000, read_limit=10000"), "{explain}");
 }
 
+/// A presence plan for a property statistics do not count (sampled past its
+/// exact cap, or absent from the object) still walks the range bounding it,
+/// estimated at the walk's read limit, and declines to that same presence
+/// plan when the range is wider.
+fn assert_walks_before_presence(query: &str, statistics: &dyn StatisticsProvider) {
+    let plan = corpus_access(query, statistics);
+    assert_eq!(vertex_scan(&plan).access_kind(), "property-range", "{query}: {plan:?}");
+    assert_eq!(vertex_scan(&plan).properties().estimated_rows, Some(50_000), "{query}");
+    let ranked = explain_corpus(query, statistics);
+    assert!(ranked.contains("estimated_rows=50000, read_limit=50000"), "{ranked}");
+    let unranked = explain_corpus(query, &UnknownStatistics);
+    let presence = unranked
+        .lines()
+        .find(|line| line.contains("access=property-presence"))
+        .unwrap_or_else(|| panic!("{query}: no presence plan without statistics: {unranked}"))
+        .trim();
+    let fallback = ranked
+        .split_once("fallback:")
+        .unwrap_or_else(|| panic!("{query}: no fallback: {ranked}"))
+        .1;
+    assert!(
+        fallback.contains(presence),
+        "{query}: the fallback is the plan without statistics\n{ranked}"
+    );
+}
+
 #[test]
 fn an_unknown_property_plans_as_without_statistics() {
     let statistics = RankingStatistics::default().label("Source", 50_000);
-    for query in [CORPUS[1], CORPUS[2], CORPUS[6]] {
+    for query in [CORPUS[1], CORPUS[2]] {
         assert_eq!(
             explain_corpus(query, &statistics),
             explain_corpus(query, &UnknownStatistics),
             "{query}"
         );
     }
+    // Except that a presence plan walks the range that bounds it first.
+    assert_walks_before_presence(CORPUS[6], &statistics);
 }
 
 #[test]
@@ -336,6 +364,32 @@ fn a_string_bound_is_not_a_range_candidate() {
     let query = "MATCH (s:Source {tenant_id: $tenant_id}) WHERE s.created_at >= 'a' RETURN s";
     let plan = corpus_access(query, &statistics);
     assert_ne!(vertex_scan(&plan).access_kind(), "property-range", "{plan:?}");
+}
+
+/// A string range statistics cannot estimate is never ranked against an
+/// estimated access (above), but when nothing else is offered it walks its
+/// own slice of the index rather than reading every entry the property
+/// holds -- also when statistics do not count the property. The
+/// plan without statistics is unchanged.
+#[test]
+fn an_unestimated_range_alone_walks_its_own_slice() {
+    let statistics = RankingStatistics::default()
+        .label("Source", 50_000)
+        .property("created_at", 1_000, 900);
+    let query = "MATCH (s:Source) WHERE s.created_at >= 'a' AND s.created_at < 'b' RETURN s";
+    let plan = corpus_access(query, &statistics);
+    assert_eq!(vertex_scan(&plan).access_kind(), "property-range", "{plan:?}");
+    let explain = explain_physical_plan(&plan);
+    assert!(explain.contains("lower=inclusive 'a', upper=exclusive 'b'"), "{explain}");
+    let unranked = corpus_access(query, &UnknownStatistics);
+    assert_ne!(vertex_scan(&unranked).access_kind(), "property-range", "{unranked:?}");
+    let unknown_property = RankingStatistics::default().label("Source", 50_000);
+    assert_walks_before_presence(query, &unknown_property);
+    // A label smaller than the property is scanned, as it was: only a
+    // presence plan gains the bounded walk, and its fallback is that plan.
+    let small_label = RankingStatistics::default().label("Source", 2).property("created_at", 102, 102);
+    let plan = corpus_access(query, &small_label);
+    assert_eq!(vertex_scan(&plan).access_kind(), "label-prefix", "{plan:?}");
 }
 
 #[test]
@@ -510,7 +564,7 @@ fn mixed_statistics() -> RankingStatistics {
 fn ids(rows: &[QueryRow]) -> Vec<u64> {
     rows.iter()
         .map(|row| match row.values.as_slice() {
-            [QueryValue::VertexId(id)] => *id,
+            [QueryValue::Node(node)] => node.id,
             other => panic!("unexpected row {other:?}"),
         })
         .collect()
@@ -617,6 +671,53 @@ async fn a_range_spanning_integers_and_floats() {
     )
     .await;
     assert!(rows.contains(&13) && rows.contains(&14), "{rows:?}");
+}
+
+/// The unestimated string range keeps the rows the plan without statistics
+/// returns: only strings fall inside string bounds, beside numbers, booleans
+/// and absent values.
+#[tokio::test]
+async fn an_unestimated_string_range_keeps_the_filter_only_rows() {
+    let storage = mixed_fixture();
+    let statistics = RankingStatistics::default()
+        .label("Source", 50_000)
+        .property("created_at", 1_000, 900);
+    let rows = same_rows_as_filter_only(
+        &storage,
+        "MATCH (s:Source) WHERE s.created_at >= '0' AND s.created_at < '9' RETURN s",
+        &statistics,
+    )
+    .await;
+    assert_eq!(rows, vec![11]);
+}
+
+/// A fallible conjunct beside a string range keeps the presence plan, so the
+/// filter still evaluates it on every entry and raises as it does without
+/// statistics, rather than the bounded walk skipping the rows it would
+/// raise on.
+#[tokio::test]
+async fn a_fallible_residual_keeps_the_presence_plan_and_its_error() {
+    let storage = MemoryStorage::with_vertices([source(1, Some(string("a")))]);
+    let statistics = RankingStatistics::default().label("Source", 50_000).property("created_at", 1, 1);
+    let (parameters, lists) = corpus_parameters();
+    let query = "MATCH (s:Source) WHERE s.created_at >= 'b' AND 1 / 0 = 0 RETURN s";
+    for (name, provider) in [("ranked", &statistics as &dyn StatisticsProvider), ("unranked", &UnknownStatistics)] {
+        let prepared = prepare(query, &parameters, &lists, provider);
+        assert!(
+            !prepared.explain().contains("access=property-range"),
+            "{name}: {}",
+            prepared.explain()
+        );
+        let error = CypherEngine::new(storage.clone())
+            .execute_prepared(&prepared)
+            .await
+            .expect_err("the division raises on the row outside the range");
+        assert!(error.to_string().to_lowercase().contains("zero"), "{name}: {error}");
+    }
+    // A total residual beside the range is still narrowed.
+    let total = "MATCH (s:Source) WHERE s.created_at >= 'b' AND s.created_at IS NOT NULL RETURN s";
+    let prepared = prepare(total, &parameters, &lists, &statistics);
+    assert!(prepared.explain().contains("access=property-range"), "{}", prepared.explain());
 }
 
 #[tokio::test]

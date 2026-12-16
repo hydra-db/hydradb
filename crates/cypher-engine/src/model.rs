@@ -1,7 +1,9 @@
+use crate::plan::ordering::PredicateOrdering;
+use hydradb_cypher_numeric::ExactInteger;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{ExpandDirection, ScalarValue};
+use crate::{EngineResult, ExpandDirection, ScalarValue};
 
 pub type VertexId = u64;
 pub type RelationshipId = u64;
@@ -37,10 +39,22 @@ pub fn scalar_values_equal(left: &ScalarValue, right: &ScalarValue) -> bool {
     }
 }
 
+pub(crate) fn scalar_value_is_nan(value: &ScalarValue) -> bool {
+    matches!(value, ScalarValue::Float(value) if value.parse::<f64>().is_ok_and(f64::is_nan))
+}
+
+pub(crate) fn vertex_id_from_scalar(value: &ScalarValue) -> Option<VertexId> {
+    let candidate = match value {
+        ScalarValue::Integer(value) => u64::try_from(*value).ok()?,
+        ScalarValue::Float(value) => value.parse::<f64>().ok()? as u64,
+        ScalarValue::Decimal(value) => u64::try_from(value.integer()?).ok()?,
+        _ => return None,
+    };
+    scalar_values_equal(&ScalarValue::Integer(i128::from(candidate)), value).then_some(candidate)
+}
+
 fn integer_float_equal(integer: i128, float: f64) -> bool {
-    const I128_INCLUSIVE_LOWER: f64 = -170141183460469231731687303715884105728.0;
-    const I128_EXCLUSIVE_UPPER: f64 = 170141183460469231731687303715884105728.0;
-    float.is_finite() && float.fract() == 0.0 && (I128_INCLUSIVE_LOWER..I128_EXCLUSIVE_UPPER).contains(&float) && (float as i128) == integer
+    ExactInteger(integer) == float
 }
 
 pub(crate) fn scalar_value_rank(value: &ScalarValue) -> u8 {
@@ -58,9 +72,8 @@ pub(crate) fn scalar_value_rank(value: &ScalarValue) -> u8 {
 /// The total order Cypher sorts scalar values by, and the order an ordered
 /// property index walk must produce: booleans, then numbers (integers and
 /// floats compared by value, so `1` ties `1.0` and `-0.0` ties `0.0`, with NaN
-/// above every other number), then strings; `NULL` sorts last. Comparisons in
-/// expressions use the same order, so an index bound on a stored value decides
-/// exactly what the equivalent predicate would.
+/// above every other number), then strings; `NULL` sorts last. Predicate
+/// comparisons instead require mutually comparable values.
 pub fn compare_property_values(left: &ScalarValue, right: &ScalarValue) -> Ordering {
     match (left, right) {
         (ScalarValue::Null, ScalarValue::Null) => Ordering::Equal,
@@ -122,30 +135,7 @@ fn compare_float_spellings(left: &str, right: &str) -> Ordering {
 }
 
 fn compare_integer_float(integer: i128, float: f64) -> Ordering {
-    const I128_INCLUSIVE_LOWER: f64 = -170141183460469231731687303715884105728.0;
-    const I128_EXCLUSIVE_UPPER: f64 = 170141183460469231731687303715884105728.0;
-    // Float-to-float comparison places NaN above every number (and a
-    // negative NaN below), as legacy does for both comparisons. Integers must
-    // agree, or the order would not be transitive.
-    if float.is_nan() {
-        return if float.is_sign_negative() {
-            Ordering::Greater
-        } else {
-            Ordering::Less
-        };
-    }
-    if float < I128_INCLUSIVE_LOWER {
-        return Ordering::Greater;
-    }
-    if float >= I128_EXCLUSIVE_UPPER {
-        return Ordering::Less;
-    }
-    let truncated = float as i128;
-    match integer.cmp(&truncated) {
-        Ordering::Equal if float.fract().is_sign_positive() && float.fract() > 0.0 => Ordering::Less,
-        Ordering::Equal if float.fract().is_sign_negative() && float.fract() < 0.0 => Ordering::Greater,
-        ordering => ordering,
-    }
+    ExactInteger(integer).total_cmp(&float)
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -252,6 +242,24 @@ impl BoundedVertexIds {
 pub struct PropertyBound {
     pub value: ScalarValue,
     pub inclusive: bool,
+}
+
+impl PropertyBound {
+    fn accepts_lower(&self, value: &ScalarValue) -> EngineResult<bool> {
+        Ok(match value.predicate_cmp(&self.value)? {
+            PredicateOrdering::Ordered(Ordering::Greater) => true,
+            PredicateOrdering::Ordered(Ordering::Equal) => self.inclusive,
+            PredicateOrdering::Unknown | PredicateOrdering::Unordered | PredicateOrdering::Ordered(Ordering::Less) => false,
+        })
+    }
+
+    fn accepts_upper(&self, value: &ScalarValue) -> EngineResult<bool> {
+        Ok(match value.predicate_cmp(&self.value)? {
+            PredicateOrdering::Ordered(Ordering::Less) => true,
+            PredicateOrdering::Ordered(Ordering::Equal) => self.inclusive,
+            PredicateOrdering::Unknown | PredicateOrdering::Unordered | PredicateOrdering::Ordered(Ordering::Greater) => false,
+        })
+    }
 }
 
 /// A position in an ordered walk, naming the last entry a page returned.
@@ -368,9 +376,10 @@ pub struct OrderedPropertyScanRequest {
 
 impl OrderedPropertyScanRequest {
     /// Whether a stored, non-null value satisfies every restriction carried
-    /// by this request, under [`compare_property_values`]. A prefix admits
-    /// only strings. Backends without a native seek can filter with it.
-    pub fn accepts(&self, value: &ScalarValue) -> bool {
+    /// by this request, under predicate comparison semantics. Incomparable
+    /// values are rejected. A prefix admits only strings. Backends without a
+    /// native seek can filter with it.
+    pub fn accepts(&self, value: &ScalarValue) -> EngineResult<bool> {
         restrictions_accept(self.prefix.as_deref(), self.lower.as_ref(), self.upper.as_ref(), value)
     }
 }
@@ -430,28 +439,31 @@ pub enum VertexStorageScanPage {
     Ordered(OrderedPropertyScanPage),
 }
 
-fn restrictions_accept(prefix: Option<&str>, lower: Option<&PropertyBound>, upper: Option<&PropertyBound>, value: &ScalarValue) -> bool {
+fn restrictions_accept(
+    prefix: Option<&str>,
+    lower: Option<&PropertyBound>,
+    upper: Option<&PropertyBound>,
+    value: &ScalarValue,
+) -> EngineResult<bool> {
     if matches!(value, ScalarValue::Null) {
-        return false;
+        return Ok(false);
     }
     if let Some(prefix) = prefix {
         if !matches!(value, ScalarValue::String(value) if value.starts_with(prefix)) {
-            return false;
+            return Ok(false);
         }
     }
     if let Some(lower) = lower {
-        let ordering = compare_property_values(value, &lower.value);
-        if ordering.is_lt() || (ordering.is_eq() && !lower.inclusive) {
-            return false;
+        if !lower.accepts_lower(value)? {
+            return Ok(false);
         }
     }
     if let Some(upper) = upper {
-        let ordering = compare_property_values(value, &upper.value);
-        if ordering.is_gt() || (ordering.is_eq() && !upper.inclusive) {
-            return false;
+        if !upper.accepts_upper(value)? {
+            return Ok(false);
         }
     }
-    true
+    Ok(true)
 }
 
 /// One page of an ordered walk over one relationship property index: the
@@ -491,7 +503,7 @@ pub struct OrderedRelationshipPropertyScanRequest {
 impl OrderedRelationshipPropertyScanRequest {
     /// Whether a stored, non-null value satisfies every restriction carried
     /// by this request; see [`OrderedPropertyScanRequest::accepts`].
-    pub fn accepts(&self, value: &ScalarValue) -> bool {
+    pub fn accepts(&self, value: &ScalarValue) -> EngineResult<bool> {
         restrictions_accept(self.prefix.as_deref(), self.lower.as_ref(), self.upper.as_ref(), value)
     }
 }
@@ -586,7 +598,15 @@ pub struct QueryColumn {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum QueryValue {
     Null,
+    /// A node handle during execution, materialized as `Node` in results.
     VertexId(VertexId),
+    /// The numeric `n.id` scalar: deduplicates as an integer while retaining
+    /// its node identity for property lookup; unlike `VertexId`, never a node result.
+    Identity(VertexId),
+    /// A complete result node, with labels and properties from the read snapshot.
+    Node(Box<VertexRecord>),
+    /// A complete result relationship, with endpoints, type and snapshot properties.
+    Relationship(Box<RelationshipRecord>),
     RelationshipId(RelationshipId),
     Count(u64),
     Scalar(ScalarValue),

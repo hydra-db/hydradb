@@ -1080,7 +1080,35 @@
       "legacy": "rejected",
       "engine": "supported",
       "columns": ["e"],
-      "rows": [[{"vertex_id": 1}], [{"vertex_id": 3}], [{"vertex_id": 4}]],
+      "rows": [
+        [
+          {
+            "node": {
+              "id": 1,
+              "labels": ["Entity"],
+              "properties": {"entity_id": {"string": "alpha"}, "rank": {"integer": 2}}
+            }
+          }
+        ],
+        [
+          {
+            "node": {
+              "id": 3,
+              "labels": ["Entity"],
+              "properties": {"entity_id": {"string": "beta"}, "rank": {"integer": 3}}
+            }
+          }
+        ],
+        [
+          {
+            "node": {
+              "id": 4,
+              "labels": ["Entity"],
+              "properties": {"entity_id": {"string": "gamma"}, "rank": {"integer": 1}}
+            }
+          }
+        ]
+      ],
       "multiplicity": "exact",
       "ordering": "unspecified",
       "error_class": "query",
@@ -1157,7 +1185,7 @@
       "ab": false,
       "test_ref": "src/shard/legacy_read_parity.rs::matrix_rows_agree_across_engines",
       "divergence": {
-        "reason": "Legacy's WITH is a validated no-op that rejects aliases, DISTINCT, WHERE, ORDER BY, SKIP and LIMIT (src/query/opencypher.rs:2891-2939), so there is no legacy behaviour for these shapes to be identical to. an internal tracking item Workstream 8 implements WITH as a real scope boundary, which the definition of done permits where the new engine intentionally adds support and carries a positive correctness test. The recorded rows above are that test; legacy's refusal is pinned by error_class.",
+        "reason": "Legacy's WITH is a validated no-op that rejects aliases, DISTINCT, WHERE, ORDER BY, SKIP and LIMIT (src/query/opencypher.rs:2891-2939), so there is no legacy behaviour for these shapes to be identical to. The experimental engine implements WITH as a real scope boundary, which the definition of done permits where the new engine intentionally adds support and carries a positive correctness test. The recorded rows above are that test; legacy's refusal is pinned by error_class.",
         "reviewer": "hydradb maintainers"
       }
     },
@@ -2278,21 +2306,17 @@
       "cell": "bench",
       "traits": ["read-only", "aggregating"],
       "legacy_path": "generic",
-      "legacy": "rejected",
+      "legacy": "supported",
       "engine": "supported",
       "columns": ["total"],
       "rows": [[{"count": 5}]],
       "multiplicity": "exact",
       "ordering": "single-row",
-      "error_class": "query",
+      "error_class": null,
       "read_epoch": "snapshot-seq",
       "storage_sequence": "equals-read-epoch",
       "ab": false,
-      "test_ref": "src/shard/legacy_read_parity.rs::matrix_rows_agree_across_engines",
-      "divergence": {
-        "reason": "legacy refuses count(n) while answering count(*) on the same scan -- it reads the binding inside count() as a property-value expression and reports that property values support only integer, float, boolean and string literals. The engine counts the binding and returns the same total. count(n) is ordinary openCypher, so this is a legacy gap the engine declines to reproduce, not a deliberate difference. The recorded row is the positive correctness test the definition of done requires. Public error class unchanged: query.",
-        "reviewer": "hydradb maintainers"
-      }
+      "test_ref": "src/shard/legacy_read_parity.rs::matrix_rows_agree_across_engines"
     },
     {
       "id": "bench_distinct_property_ordered",
@@ -2523,7 +2547,7 @@
       "test_ref": "src/shard/legacy_read_parity.rs::matrix_rows_agree_across_engines",
       "parameters": {"id": {"integer": 300}, "floor": {"integer": 0}},
       "divergence": {
-        "reason": "legacy refuses a WITH that filters; the engine treats WITH as a scope boundary and applies the predicate. This is the net-new capability an internal tracking item's syntax work adds, and the recorded row is its positive correctness test. Public error class unchanged: query.",
+        "reason": "legacy refuses a WITH that filters; the engine treats WITH as a scope boundary and applies the predicate. This is the net-new capability the experimental engine syntax adds, and the recorded row is its positive correctness test. Public error class unchanged: query.",
         "reviewer": "hydradb maintainers"
       }
     },
@@ -2850,7 +2874,7 @@
       "ab": false,
       "test_ref": "src/shard/legacy_read_parity.rs::matrix_rows_agree_across_engines",
       "divergence": {
-        "reason": "legacy refuses a WITH carrying DISTINCT; the engine treats WITH as a projection boundary, so DISTINCT applies there and RETURN orders the result. Net-new capability from an internal tracking item's syntax work; the recorded row is its positive correctness test. Public error class on legacy unchanged: query.",
+        "reason": "legacy refuses a WITH carrying DISTINCT; the engine treats WITH as a projection boundary, so DISTINCT applies there and RETURN orders the result. Net-new capability from the experimental engine syntax; the recorded row is its positive correctness test. Public error class on legacy unchanged: query.",
         "reviewer": "hydradb maintainers"
       }
     },
@@ -5474,7 +5498,18 @@
       "legacy": "rejected",
       "engine": "supported",
       "columns": ["h", "i"],
-      "rows": [[{"vertex_id": 1010}, {"vertex_id": 1001}]],
+      "rows": [
+        [
+          {"node": {"id": 1010, "labels": ["Hub"], "properties": {"name": {"string": "hub"}}}},
+          {
+            "node": {
+              "id": 1001,
+              "labels": ["Item"],
+              "properties": {"name": {"string": "banana"}, "score": {"integer": 1}, "kind": {"string": "fruit"}}
+            }
+          }
+        ]
+      ],
       "multiplicity": "exact",
       "ordering": "single-row",
       "error_class": "query",

@@ -1,4 +1,4 @@
-//! The turbolay proxy's Bolt adapter.
+//! The HydraDB proxy's Bolt adapter.
 //!
 //! A client session is terminated here: handshake, HELLO and LOGON are
 //! answered by the proxy, ROUTE is answered from the route snapshot, and every
@@ -22,9 +22,9 @@ mod unit;
 use std::sync::Arc;
 use std::time::Duration;
 
+use hydradb_proxy_core::{Placement, RendezvousPlacement, Router};
 use hydradb_scope::database::DatabaseName;
 use hydradb_scope::GraphScope;
-use turbolay_proxy_core::{Placement, RendezvousPlacement, Router};
 
 pub use pool::{BackendPools, PoolConfig};
 pub use resolve::DatabaseResolver;
@@ -102,13 +102,13 @@ impl<P: Placement> BoltProxy<P> {
     /// sending anything. Returns the scope and the candidate node ids.
     pub async fn debug_route(&self, database: Option<&str>, read: bool) -> Result<(String, Vec<String>), String> {
         let key = self.resolver.resolve(database).map_err(|error| error.to_string())?;
-        let operation = turbolay_proxy_core::types::Operation {
+        let operation = hydradb_proxy_core::types::Operation {
             access: if read {
-                turbolay_proxy_core::types::Access::Read
+                hydradb_proxy_core::types::Access::Read
             } else {
-                turbolay_proxy_core::types::Access::Write
+                hydradb_proxy_core::types::Access::Write
             },
-            protocol: turbolay_proxy_core::types::Protocol::Bolt,
+            protocol: hydradb_proxy_core::types::Protocol::Bolt,
         };
         let route = self
             .router

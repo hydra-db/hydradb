@@ -43,15 +43,17 @@
 //! it does not promote writers. It answers one question, four ways:
 //! [`CellOwnership`].
 
-use super::*;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
-use std::sync::{Mutex, PoisonError, RwLock};
+use crate::{validate_component, GraphError, Result};
 
 use chrono::Utc;
 use hydradb_placement::hash as rendezvous;
 use hydradb_placement::heartbeat::{self, HeartbeatEntry, PlacementError};
 use hydradb_placement::liveness::{HeartbeatAction, LiveNodeSet, LiveView, NodeView, ViewState};
 use slatedb::object_store::path::Path;
+use slatedb::object_store::ObjectStore;
 
 /// The two durations placement runs on: decision 5's 5s / 15s.
 ///
@@ -301,16 +303,6 @@ impl PlacementView {
                 published: RwLock::new(initial),
             }),
         })
-    }
-
-    /// A view over the fleet an [`ObjectStoreNodeDirectory`] configures.
-    ///
-    /// The directory is the *membership* operand of `membership ∩ liveness`; it
-    /// performs no object-store I/O despite the name. This constructor exists so
-    /// the runtime cannot accidentally build a live set over a different node
-    /// list than the cluster was opened with.
-    pub fn from_directory(local_node_id: impl Into<String>, directory: &ObjectStoreNodeDirectory, config: PlacementConfig) -> Result<Self> {
-        Self::new(local_node_id, directory.node_ids(), config)
     }
 
     /// This node's id — the one ownership answers are relative to.

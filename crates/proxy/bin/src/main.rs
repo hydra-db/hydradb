@@ -1,4 +1,4 @@
-//! `turbolay-proxy`: one Bolt and HTTP endpoint in front of every graph-node.
+//! `hydradb-proxy`: one Bolt and HTTP endpoint in front of every graph-node.
 //!
 //! Wiring only. Topology publishes the route snapshot, the core decides, the
 //! two adapters translate, and pingora runs the listeners.
@@ -13,16 +13,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use hydradb_proxy_bolt::{Advertise, BoltConfig, BoltProxy, PoolConfig};
+use hydradb_proxy_core::types::RetryBudget;
+use hydradb_proxy_core::{Lifecycle, RendezvousPlacement, RouteWriter, Router, RouterConfig};
+use hydradb_proxy_http::{HttpConfig, HttpProxy};
+use hydradb_proxy_topology::{FileProxySet, MembershipSource, ProxySetSource, StaticMembership, StaticProxySet, Topology};
 use pingora_core::server::configuration::ServerConf;
 use pingora_core::server::{Server, ShutdownWatch};
 use pingora_core::services::background::{background_service, BackgroundService};
 use pingora_core::services::listening::Service;
 use tokio::sync::watch;
-use turbolay_proxy_bolt::{Advertise, BoltConfig, BoltProxy, PoolConfig};
-use turbolay_proxy_core::types::RetryBudget;
-use turbolay_proxy_core::{Lifecycle, RendezvousPlacement, RouteWriter, Router, RouterConfig};
-use turbolay_proxy_http::{HttpConfig, HttpProxy};
-use turbolay_proxy_topology::{FileProxySet, MembershipSource, ProxySetSource, StaticMembership, StaticProxySet, Topology};
 
 use crate::config::{Config, ProxySet};
 
@@ -101,14 +101,14 @@ impl ProxySetSource for Reported {
 #[cfg(feature = "boringssl")]
 fn add_https<A>(service: &mut Service<A>, addr: &str, certificate: &Path, key: &Path) {
     if let Err(error) = service.add_tls(addr, &certificate.to_string_lossy(), &key.to_string_lossy()) {
-        eprintln!("turbolay-proxy: HTTPS on {addr}: {error}");
+        eprintln!("hydradb-proxy: HTTPS on {addr}: {error}");
         std::process::exit(2);
     }
 }
 
 #[cfg(not(feature = "boringssl"))]
 fn add_https<A>(_service: &mut Service<A>, _addr: &str, _certificate: &Path, _key: &Path) {
-    eprintln!("turbolay-proxy: TLS is configured but this build serves HTTP without it; build with the `boringssl` feature or set GRAPH_ALLOW_PLAINTEXT=true");
+    eprintln!("hydradb-proxy: TLS is configured but this build serves HTTP without it; build with the `boringssl` feature or set GRAPH_ALLOW_PLAINTEXT=true");
     std::process::exit(2);
 }
 
@@ -117,14 +117,14 @@ fn proxy_set_source(set: &ProxySet) -> Box<dyn ProxySetSource> {
         ProxySet::Static(peers) => Box::new(StaticProxySet::new(peers.clone())),
         ProxySet::File { path, interval } => Box::new(FileProxySet::new(path, *interval)),
         #[cfg(feature = "k8s")]
-        ProxySet::K8s { namespace, service, port } => Box::new(turbolay_proxy_k8s::EndpointSliceProxySet {
+        ProxySet::K8s { namespace, service, port } => Box::new(hydradb_proxy_k8s::EndpointSliceProxySet {
             namespace: namespace.clone(),
             service: service.clone(),
             port: *port,
         }),
         #[cfg(not(feature = "k8s"))]
         ProxySet::K8s { .. } => {
-            eprintln!("TURBOLAY_PROXY_SET=k8s needs a build with the `k8s` feature");
+            eprintln!("HYDRADB_PROXY_SET=k8s needs a build with the `k8s` feature");
             std::process::exit(2);
         }
     }
@@ -139,7 +139,7 @@ fn main() {
         // `--help`, `--version` and flag errors print the way clap prints them.
         Err(error) if error.is::<clap::Error>() => error.downcast_ref::<clap::Error>().expect("checked").exit(),
         Err(error) => {
-            eprintln!("turbolay-proxy: {error}");
+            eprintln!("hydradb-proxy: {error}");
             std::process::exit(2);
         }
     };
@@ -195,7 +195,7 @@ fn main() {
         Some((certificate, key)) => match bolt_app::tls_acceptor(certificate, key) {
             Ok(acceptor) => Some(acceptor),
             Err(error) => {
-                eprintln!("turbolay-proxy: TLS: {error}");
+                eprintln!("hydradb-proxy: TLS: {error}");
                 std::process::exit(2);
             }
         },
@@ -216,7 +216,7 @@ fn main() {
     let lifecycle = Lifecycle::default();
     let peers_known = Arc::new(AtomicBool::new(false));
     let mut bolt_service = Service::new(
-        "turbolay-proxy bolt".to_string(),
+        "hydradb-proxy bolt".to_string(),
         bolt_app::BoltApp {
             proxy: Arc::clone(&bolt),
             tls,
@@ -225,7 +225,7 @@ fn main() {
     bolt_service.add_tcp(&config.bolt_addr);
 
     let mut admin_service = Service::new(
-        "turbolay-proxy admin".to_string(),
+        "hydradb-proxy admin".to_string(),
         admin::AdminApp {
             proxy: Arc::clone(&bolt),
             lifecycle: lifecycle.clone(),
@@ -236,7 +236,7 @@ fn main() {
     admin_service.threads = Some(1);
 
     let mut topology_service = background_service(
-        "turbolay-proxy topology",
+        "hydradb-proxy topology",
         TopologyTask {
             feed: Mutex::new(Some(Feed {
                 topology,
@@ -284,7 +284,7 @@ fn main() {
         admin = %config.admin_addr,
         nodes = config.nodes.len(),
         read_policy = config.read_policy.as_str(),
-        "turbolay-proxy starting"
+        "hydradb-proxy starting"
     );
     server.run_forever();
 }

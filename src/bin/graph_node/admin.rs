@@ -1,12 +1,14 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "admin/cpu_profile.rs"]
 mod cpu_profile;
+
 #[path = "admin/memory_sampler.rs"]
 pub(crate) mod memory_sampler;
 #[path = "admin/resource_profile.rs"]
 mod resource_profile;
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -24,7 +26,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::otel_metrics::{CounterSource, ExportUnit, FieldSource};
+use crate::metrics::{CounterSource, ExportUnit, FieldSource};
 use crate::readiness::NodeReadiness;
 
 /// One row of the Prometheus name table.
@@ -276,6 +278,34 @@ pub const PROMETHEUS_HISTOGRAMS: &[PrometheusHistogram] = &[
         source: FieldSource::GraphNode,
     },
     PrometheusHistogram {
+        field: "graph_index_generation_load_latency",
+        name: "graph_index_generation_load_duration_microseconds",
+        unit: ExportUnit::Microseconds,
+        carries_scope: false,
+        source: FieldSource::GraphNode,
+    },
+    PrometheusHistogram {
+        field: "graph_index_generation_decode_latency",
+        name: "graph_index_generation_decode_duration_microseconds",
+        unit: ExportUnit::Microseconds,
+        carries_scope: false,
+        source: FieldSource::GraphNode,
+    },
+    PrometheusHistogram {
+        field: "graph_index_generation_compile_latency",
+        name: "graph_index_generation_compile_duration_microseconds",
+        unit: ExportUnit::Microseconds,
+        carries_scope: false,
+        source: FieldSource::GraphNode,
+    },
+    PrometheusHistogram {
+        field: "graph_index_wal_overlay_latency",
+        name: "graph_index_wal_overlay_duration_microseconds",
+        unit: ExportUnit::Microseconds,
+        carries_scope: false,
+        source: FieldSource::GraphNode,
+    },
+    PrometheusHistogram {
         field: "rpc_latency",
         name: "graph_query_transport_rpc_duration_microseconds",
         unit: ExportUnit::Microseconds,
@@ -324,6 +354,8 @@ pub enum PrometheusCounterExport {
     /// that turned scope evictions into phantom spikes of thousands
     /// of `graph_write_commits` a minute with no client writes at all.
     PerCell(&'static str),
+    /// One series per cell and bounded expansion path (`csc`, `adjacency`, `seek`, `page`).
+    PerCellPath(&'static str, &'static str),
     /// One series per `{scope, cell_id}`.
     ///
     /// Three families only, and no new row may use it. They predate the label
@@ -346,7 +378,7 @@ impl PrometheusCounterExport {
     /// The series name, or `None` for a derived counter.
     pub fn name(self) -> Option<&'static str> {
         match self {
-            Self::Global(name) | Self::PerCell(name) | Self::ScopePerCell(name) => Some(name),
+            Self::Global(name) | Self::PerCell(name) | Self::PerCellPath(name, _) | Self::ScopePerCell(name) => Some(name),
             Self::Derived(_) => None,
         }
     }
@@ -532,11 +564,6 @@ pub const PROMETHEUS_COUNTERS: &[PrometheusCounter] = &[
     },
     PrometheusCounter {
         source: CounterSource::Shard,
-        field: "bulk_import_counter_read_us",
-        export: PrometheusCounterExport::PerCell("graph_bulk_import_counter_read_microseconds"),
-    },
-    PrometheusCounter {
-        source: CounterSource::Shard,
         field: "bulk_import_commit_us",
         export: PrometheusCounterExport::PerCell("graph_bulk_import_commit_microseconds"),
     },
@@ -584,11 +611,6 @@ pub const PROMETHEUS_COUNTERS: &[PrometheusCounter] = &[
         source: CounterSource::Shard,
         field: "relationship_import_segment_neighbors",
         export: PrometheusCounterExport::PerCell("graph_relationship_import_segment_neighbors"),
-    },
-    PrometheusCounter {
-        source: CounterSource::Shard,
-        field: "relationship_import_counter_read_us",
-        export: PrometheusCounterExport::PerCell("graph_relationship_import_counter_read_microseconds"),
     },
     PrometheusCounter {
         source: CounterSource::Shard,
@@ -974,6 +996,31 @@ pub const PROMETHEUS_COUNTERS: &[PrometheusCounter] = &[
         field: "query_graphblas_rebuilt_snapshots",
         export: PrometheusCounterExport::ScopePerCell("graph_query_graphblas_rebuilt_snapshots"),
     },
+    PrometheusCounter {
+        source: CounterSource::Shard,
+        field: "query_expansion_csc_lookups",
+        export: PrometheusCounterExport::PerCellPath("graph_query_expansion_lookups", "csc"),
+    },
+    PrometheusCounter {
+        source: CounterSource::Shard,
+        field: "query_expansion_adjacency_lookups",
+        export: PrometheusCounterExport::PerCellPath("graph_query_expansion_lookups", "adjacency"),
+    },
+    PrometheusCounter {
+        source: CounterSource::Shard,
+        field: "query_expansion_seek_lookups",
+        export: PrometheusCounterExport::PerCellPath("graph_query_expansion_lookups", "seek"),
+    },
+    PrometheusCounter {
+        source: CounterSource::Shard,
+        field: "query_expansion_page_lookups",
+        export: PrometheusCounterExport::PerCellPath("graph_query_expansion_lookups", "page"),
+    },
+    PrometheusCounter {
+        source: CounterSource::Shard,
+        field: "graph_index_generation_load_bytes",
+        export: PrometheusCounterExport::PerCell("graph_index_generation_load_bytes"),
+    },
     // One row per plan shape, all `PerCell` because a bad plan belongs to the
     // tenant whose data shape produced it. `graph_query_plans_total` is the
     // denominator: the other four are fractions of it, and none of them sums
@@ -1033,26 +1080,38 @@ pub const PROMETHEUS_COUNTERS: &[PrometheusCounter] = &[
         field: "backpressure_waits",
         export: PrometheusCounterExport::PerCell("graph_backpressure_waits"),
     },
-    // The graph write permit. `PerCell` because the permit *is*
-    // per cell: `max_concurrent_graph_writes` is one per shard, so
-    // `rate(graph_write_permit_held_microseconds[5m]) / 1e6` is the fraction
-    // of wall time the cell's single writer slot was occupied. A `scope`
+    // The scope's commit order. `PerCell` because each scope's writer orders
+    // its own commits: `rate(graph_commit_turn_wait_microseconds[5m]) /
+    // rate(graph_commit_turns[5m])` is the mean wait for a turn. A `scope`
     // label is ruled out by the same §1.4 cardinality decision as every
     // other row here.
     PrometheusCounter {
         source: CounterSource::Shard,
-        field: "write_permit_acquisitions",
-        export: PrometheusCounterExport::PerCell("graph_write_permit_acquisitions"),
+        field: "commit_turns",
+        export: PrometheusCounterExport::PerCell("graph_commit_turns"),
     },
     PrometheusCounter {
         source: CounterSource::Shard,
-        field: "write_permit_wait_us",
-        export: PrometheusCounterExport::PerCell("graph_write_permit_wait_microseconds"),
+        field: "commit_turn_wait_us",
+        export: PrometheusCounterExport::PerCell("graph_commit_turn_wait_microseconds"),
+    },
+    // The execution gate `GRAPH_SCOPE_WRITE_CONCURRENCY` sets; all zero when
+    // it is off. `rate(..._hold_microseconds) / rate(..._holds)` is how long
+    // one write keeps the others out.
+    PrometheusCounter {
+        source: CounterSource::Shard,
+        field: "write_execution_holds",
+        export: PrometheusCounterExport::PerCell("graph_write_execution_holds"),
     },
     PrometheusCounter {
         source: CounterSource::Shard,
-        field: "write_permit_held_us",
-        export: PrometheusCounterExport::PerCell("graph_write_permit_held_microseconds"),
+        field: "write_execution_hold_us",
+        export: PrometheusCounterExport::PerCell("graph_write_execution_hold_microseconds"),
+    },
+    PrometheusCounter {
+        source: CounterSource::Shard,
+        field: "write_execution_wait_us",
+        export: PrometheusCounterExport::PerCell("graph_write_execution_wait_microseconds"),
     },
     // `GraphCacheMetricsSnapshot`. The nineteen counters that reached nothing
     // at all before M2, under the `graph_cache_*` prefix the two existing cache
@@ -1675,7 +1734,7 @@ async fn metrics(State(state): State<AdminState>) -> Response {
     prometheus::TextEncoder::new()
         .encode_utf8(&state.routed_node.writer_lease_directory().collect_metrics(), &mut output)
         .expect("writer lease collectors emit valid metric families");
-    append_slatedb_cache_metrics(&mut output, state.routed_node.slatedb_cache_metrics());
+    append_slatedb_cache_metrics(&mut output, state.routed_node.slatedb_cache_aggregate_metrics());
     // The node's one disk cache, read from its own counters: not per shard,
     // and not inside the shard budget above.
     crate::otel_metrics::storage_caches::append(&mut output, state.routed_node.shared_disk_cache_metrics());
@@ -1740,13 +1799,20 @@ fn append_slatedb_cache_metrics(output: &mut String, cache: hydradb::SlateDbCach
     output.push_str("# TYPE graph_slatedb_cache_capacity_bytes gauge\n");
     output.push_str("# TYPE graph_slatedb_cache_resident_bytes gauge\n");
     output.push_str("# TYPE graph_slatedb_cache_entries gauge\n");
+    output.push_str("# TYPE graph_slatedb_resident_filter_bytes gauge\n");
+    output.push_str("# TYPE graph_slatedb_resident_filter_capacity_bytes gauge\n");
     output.push_str(&format!("graph_slatedb_cache_capacity_bytes {}\n", cache.capacity_bytes));
     output.push_str(&format!("graph_slatedb_cache_resident_bytes {}\n", cache.resident_bytes));
     output.push_str(&format!("graph_slatedb_cache_entries {}\n", cache.entries));
+    output.push_str(&format!("graph_slatedb_resident_filter_bytes {}\n", cache.resident_filter_bytes));
+    output.push_str(&format!(
+        "graph_slatedb_resident_filter_capacity_bytes {}\n",
+        cache.resident_filter_capacity_bytes
+    ));
     append_cache_observe_metrics(output, &cache.observe);
 }
 
-/// Bounded observer series (ENG-3466). Kind and reason label sets are
+/// Bounded observer series. Kind and reason label sets are
 /// closed enums, so series count is fixed regardless of traffic. When
 /// observation is disabled only the `observe_enabled` gauge is emitted;
 /// enabling it later adds the bounded families below, never per-key series.
@@ -1894,17 +1960,9 @@ fn append_cache_observe_metrics(output: &mut String, observe: &hydradb::CacheObs
             &observe.reload_failed_duration,
         ),
     ] {
-        append_cache_observe_histogram(output, name, histogram);
+        writeln!(output, "# TYPE {name} histogram").unwrap();
+        append_histogram(output, name, histogram, ExportUnit::Microseconds, "");
     }
-}
-
-fn append_cache_observe_histogram(output: &mut String, name: &str, histogram: &DurationHistogramSnapshot) {
-    output.push_str(&format!("# TYPE {name} histogram\n"));
-    for (bound, count) in histogram.cumulative() {
-        let le = bound.map_or_else(|| LE_INFINITY.to_string(), |value| value.to_string());
-        output.push_str(&format!("{name}_bucket{{le=\"{le}\"}} {count}\n"));
-    }
-    output.push_str(&format!("{name}_sum {}\n{name}_count {}\n", histogram.sum_us, histogram.count()));
 }
 
 /// A point-in-time process-memory snapshot for the Linux graph-node process.
@@ -2013,14 +2071,14 @@ fn parse_linux_rss_bytes(status: &str) -> Option<u64> {
 
 /// Highest write-permit utilization (in use / capacity) across the scopes
 /// hosted on each cell, skipping shards with no permit capacity.
-fn max_scope_write_permit_utilization(shard_metrics: &[ScopedGraphShardRuntimeMetrics]) -> BTreeMap<&str, f64> {
+fn max_scope_write_pipeline_utilization(shard_metrics: &[ScopedGraphShardRuntimeMetrics]) -> BTreeMap<&str, f64> {
     let mut max_scope_utilization = BTreeMap::<&str, f64>::new();
     for metrics in shard_metrics {
         let shard = &metrics.shard;
-        if shard.write_permit_capacity == 0 {
+        if shard.write_pipeline_capacity == 0 {
             continue;
         }
-        let utilization = shard.write_permits_in_use as f64 / shard.write_permit_capacity as f64;
+        let utilization = shard.writes_in_flight as f64 / shard.write_pipeline_capacity as f64;
         max_scope_utilization
             .entry(shard.cell_id.as_str())
             .and_modify(|current| *current = current.max(utilization))
@@ -2088,10 +2146,10 @@ fn append_node_metrics(output: &mut String, shard_metrics: &[ScopedGraphShardRun
     // per-cell cardinality. Consumers average the available scrape samples and
     // separately require adequate sample coverage; the average alone is not a
     // continuous-time utilization measurement when scrapes are sparse.
-    output.push_str("# TYPE graph_write_permit_max_scope_utilization_ratio gauge\n");
-    for (cell_id, utilization) in max_scope_write_permit_utilization(shard_metrics) {
+    output.push_str("# TYPE graph_write_pipeline_max_scope_utilization_ratio gauge\n");
+    for (cell_id, utilization) in max_scope_write_pipeline_utilization(shard_metrics) {
         output.push_str(&format!(
-            "graph_write_permit_max_scope_utilization_ratio{{cell_id=\"{cell_id}\"}} {utilization}\n"
+            "graph_write_pipeline_max_scope_utilization_ratio{{cell_id=\"{cell_id}\"}} {utilization}\n"
         ));
     }
     // Histograms that do not carry `scope` are keyed by `cell_id` alone, and a
@@ -2106,7 +2164,7 @@ fn append_node_metrics(output: &mut String, shard_metrics: &[ScopedGraphShardRun
     for metrics in shard_metrics {
         let scope = metrics.scope.to_string();
         let metrics = &metrics.shard;
-        let scoped = render_labels(&[("scope", &scope), ("cell_id", &metrics.cell_id)], None);
+        let scoped = render_labels([("scope", scope.as_str()), ("cell_id", metrics.cell_id.as_str())]);
         for (field, value) in metrics.operational.counter_fields() {
             let Some(export) = prometheus_counter(CounterSource::Shard, field) else {
                 debug_assert!(false, "{field} is enumerated but absent from PROMETHEUS_COUNTERS");
@@ -2431,18 +2489,27 @@ fn append_per_cell_family(
     fields: impl Iterator<Item = (&'static str, u64)>,
     totals: &BTreeMap<&str, Vec<(&'static str, u64)>>,
 ) {
+    let mut declared = std::collections::BTreeSet::new();
     for (field, _) in fields {
         let Some(export) = prometheus_counter(source, field) else {
             debug_assert!(false, "{field} is enumerated but absent from PROMETHEUS_COUNTERS");
             continue;
         };
-        let PrometheusCounterExport::PerCell(name) = export.export else {
-            continue;
+        let (name, path) = match export.export {
+            PrometheusCounterExport::PerCell(name) => (name, None),
+            PrometheusCounterExport::PerCellPath(name, path) => (name, Some(path)),
+            _ => continue,
         };
-        output.push_str(&format!("# TYPE {name} counter\n"));
+        if declared.insert(name) {
+            output.push_str(&format!("# TYPE {name} counter\n"));
+        }
         for (cell_id, cell) in totals {
             let value = cell.iter().find(|(name, _)| *name == field).map_or(0, |(_, value)| *value);
-            output.push_str(&format!("{name}{{cell_id=\"{cell_id}\"}} {value}\n"));
+            if let Some(path) = path {
+                output.push_str(&format!("{name}{{cell_id=\"{cell_id}\",path=\"{path}\"}} {value}\n"));
+            } else {
+                output.push_str(&format!("{name}{{cell_id=\"{cell_id}\"}} {value}\n"));
+            }
         }
     }
 }
@@ -2593,48 +2660,48 @@ fn append_histograms<'a>(
             debug_assert!(false, "{field} is enumerated but absent from PROMETHEUS_HISTOGRAMS");
             continue;
         };
-        let owned: Vec<(&str, &str)>;
-        let labels: &[(&str, &str)] = if export.carries_scope {
-            labels
-        } else {
-            owned = labels.iter().copied().filter(|(key, _)| *key != "scope").collect();
-            &owned
-        };
-        // Cumulative, because that is what `le` means. The kernel counts per
-        // bucket -- one `fetch_add` -- and `DurationHistogramSnapshot` owns the
-        // accumulation, so this rendering and the meter's cannot drift.
-        for (bound, cumulative) in snapshot.cumulative() {
-            let le = bound.map_or_else(|| LE_INFINITY.to_string(), |bound| export.unit.render_bound(bound));
-            output.push_str(&format!(
-                "{}_bucket{} {cumulative}\n",
-                export.name,
-                render_labels(labels, Some(("le", &le)))
-            ));
-        }
-        let labelled = render_labels(labels, None);
-        output.push_str(&format!(
-            "{}_sum{labelled} {}\n",
-            export.name,
-            export.unit.render_sum(snapshot.sum_us)
-        ));
-        // Derived from the buckets, not carried alongside them, so `_count` and
-        // `le="+Inf"` are equal by construction.
-        output.push_str(&format!("{}_count{labelled} {}\n", export.name, snapshot.count()));
+        let labelled = render_labels(labels.iter().copied().filter(|(key, _)| export.carries_scope || *key != "scope"));
+        append_histogram(output, export.name, snapshot, export.unit, &labelled);
     }
 }
 
-/// The `le` value of the overflow bucket.
-const LE_INFINITY: &str = "+Inf";
+fn append_histogram(output: &mut String, name: &str, snapshot: &DurationHistogramSnapshot, unit: ExportUnit, labels: &str) {
+    use hydradb::DURATION_BUCKET_BOUNDS_US;
+    use std::sync::LazyLock;
 
-/// `{a="1",b="2"}`, or the empty string when there is nothing to render.
-///
-/// Prometheus accepts `metric{}` but no existing series here writes it, and a
-/// bare name is what a diff of the unlabelled families should show.
-fn render_labels(labels: &[(&str, &str)], extra: Option<(&str, &str)>) -> String {
+    // All duration histograms share these bounds. Format each unit once.
+    static MICROS: LazyLock<Vec<String>> = LazyLock::new(|| bucket_labels(ExportUnit::Microseconds));
+    static SECONDS: LazyLock<Vec<String>> = LazyLock::new(|| bucket_labels(ExportUnit::Seconds));
+    fn bucket_labels(unit: ExportUnit) -> Vec<String> {
+        DURATION_BUCKET_BOUNDS_US
+            .into_iter()
+            .map(|bound| unit.render_bound(bound))
+            .chain(std::iter::once("+Inf".to_owned()))
+            .collect()
+    }
+
+    let bounds = match unit {
+        ExportUnit::Microseconds => &*MICROS,
+        ExportUnit::Seconds => &*SECONDS,
+    };
+    let prefix = match labels.strip_suffix('}') {
+        Some(open) => format!("{name}_bucket{open},le=\""),
+        None => format!("{name}_bucket{{le=\""),
+    };
+    let mut count = 0;
+    for ((_, cumulative), bound) in snapshot.cumulative().zip(bounds) {
+        writeln!(output, "{prefix}{bound}\"}} {cumulative}").unwrap();
+        count = cumulative;
+    }
+    writeln!(output, "{name}_sum{labels} {}", unit.render_sum(snapshot.sum_us)).unwrap();
+    writeln!(output, "{name}_count{labels} {count}").unwrap();
+}
+
+fn render_labels<'a>(labels: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
     let mut rendered = String::new();
-    for (key, value) in labels.iter().copied().chain(extra) {
-        rendered.push_str(if rendered.is_empty() { "{" } else { "," });
-        rendered.push_str(&format!("{key}=\"{value}\""));
+    for (key, value) in labels {
+        rendered.push(if rendered.is_empty() { '{' } else { ',' });
+        write!(rendered, "{key}=\"{value}\"").unwrap();
     }
     if !rendered.is_empty() {
         rendered.push('}');

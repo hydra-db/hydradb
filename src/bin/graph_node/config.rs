@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use hydradb::{
     BoltReadRouting, CypherEngineMode, GraphBackpressurePolicy, GraphCacheConfig, GraphCachePolicy, GraphDurabilityConfig, GraphId,
-    GraphIndexPolicy, GraphLimits, GraphMemoryConfig, GraphOpenOptions, GraphScope, GraphStorageMemoryConfig, MutationAtomicityPolicy,
-    NamespacePath, PlannerStatisticsConfig, SparseKernelBackend,
+    GraphIndexPolicy, GraphLimits, GraphMemoryConfig, GraphOpenOptions, GraphScope, GraphStorageMemoryConfig, HttpCorsOrigins,
+    MutationAtomicityPolicy, NamespacePath, PlannerStatisticsConfig, SparseKernelBackend,
 };
 use hydradb_placement::NodeAddresses;
 
@@ -85,9 +85,15 @@ pub struct RuntimeConfig {
     /// answers name `bolt_node_addresses` like the public one.
     pub bolt_internal_addr: Option<SocketAddr>,
     pub http_internal_addr: Option<SocketAddr>,
+    /// `GRAPH_HTTP_CORS_ORIGINS`: browser origins allowed to read HTTP query
+    /// API responses, comma-separated, or `*` for any. Unset sends no CORS
+    /// headers. Applies to the internal HTTP listener too, so a TLS proxy in
+    /// front of it passes the headers through.
+    pub http_cors_origins: HttpCorsOrigins,
     pub admin_addr: SocketAddr,
     pub bolt_node_addresses: BTreeMap<String, String>,
     pub read_routing: BoltReadRouting,
+    pub bolt_discovery_address: Option<String>,
     /// `GRAPH_BUDDY_WAL`: publish this node's writers' durable frontiers on the
     /// admin listener for replica graph-nodes (buddy WAL, phase 1). Default
     /// off; off, nothing is served and nothing else changes.
@@ -100,6 +106,7 @@ pub struct RuntimeConfig {
     pub cypher_engine: CypherEngineMode,
     pub mutation_atomicity_policy: MutationAtomicityPolicy,
     pub planner_statistics: bool,
+    pub experimental_csc_expansion: bool,
     pub planner_statistics_ttl: Duration,
     pub planner_statistics_hint_threshold: u32,
     pub auth_token_file: PathBuf,
@@ -300,9 +307,12 @@ impl RuntimeConfig {
             http_addr: parse_socket(&values, "GRAPH_HTTP_ADDR", "0.0.0.0:8443")?,
             bolt_internal_addr: parse_optional_socket(&values, "GRAPH_BOLT_INTERNAL_ADDR")?,
             http_internal_addr: parse_optional_socket(&values, "GRAPH_HTTP_INTERNAL_ADDR")?,
+            http_cors_origins: parse_cors_origins(&values, "GRAPH_HTTP_CORS_ORIGINS")?,
             admin_addr: parse_socket(&values, "GRAPH_ADMIN_ADDR", "0.0.0.0:9090")?,
             bolt_node_addresses,
             read_routing: parse_read_routing(&values, "GRAPH_READ_ROUTING")?,
+            bolt_discovery_address: parse_bool(&values, "GRAPH_BOLT_DISCOVER_VIA_ADVERTISED_ADDRESS", false)?
+                .then_some(advertised_bolt_addr),
             buddy_wal: parse_bool(&values, "GRAPH_BUDDY_WAL", false)?,
             // Peers serve TLS exactly when this node does: with plaintext
             // allowed the listeners serve plaintext whatever certificates are
@@ -316,6 +326,7 @@ impl RuntimeConfig {
             cypher_engine: parse_cypher_engine(&values, "GRAPH_CYPHER_ENGINE")?,
             mutation_atomicity_policy: parse_mutation_atomicity_policy(&values, "GRAPH_CYPHER_MUTATION_ATOMICITY")?,
             planner_statistics: parse_planner_statistics(&values, "GRAPH_PLANNER_STATISTICS")?,
+            experimental_csc_expansion: parse_bool(&values, "GRAPH_EXPERIMENTAL_CSC_EXPANSION", true)?,
             planner_statistics_ttl: parse_duration(
                 &values,
                 "GRAPH_PLANNER_STATISTICS_TTL_MS",
@@ -407,6 +418,7 @@ impl RuntimeConfig {
         };
         options.backpressure_policy = GraphBackpressurePolicy::default();
         options.index_policy = GraphIndexPolicy::Full;
+        options.experimental_csc_expansion = self.experimental_csc_expansion;
         options.planner_statistics = PlannerStatisticsConfig {
             enabled: self.planner_statistics,
             ttl: self.planner_statistics_ttl,
@@ -470,9 +482,12 @@ impl RuntimeConfig {
         self.bolt_node_addresses
             .iter()
             .filter(|(node_id, _)| **node_id != self.node_id)
-            .filter_map(|(node_id, address)| {
-                let (host, _bolt_port) = address.rsplit_once(':')?;
-                Some((node_id.clone(), format!("{host}:{port}")))
+            .map(|(node_id, address)| {
+                // `NodeAddresses` is only built by a parser that requires
+                // host:port. Fail loudly if that ever stops holding rather
+                // than silently dropping a replication peer.
+                let (host, _bolt_port) = address.rsplit_once(':').expect("node address has a port");
+                (node_id.clone(), format!("{host}:{port}"))
             })
             .collect()
     }
@@ -518,6 +533,11 @@ fn parse_optional_socket(values: &BTreeMap<String, String>, name: &str) -> Confi
                 .map_err(|err| Error::new(ErrorKind::InvalidInput, format!("invalid {name}: {err}")).into())
         })
         .transpose()
+}
+
+/// Unset or blank is [`HttpCorsOrigins::Disabled`].
+fn parse_cors_origins(values: &BTreeMap<String, String>, name: &str) -> ConfigResult<HttpCorsOrigins> {
+    HttpCorsOrigins::parse(&value(values, name, "")).or_else(|err| invalid(format!("invalid {name}: {err}")))
 }
 
 fn parse_duration(values: &BTreeMap<String, String>, name: &str, default_ms: u64) -> ConfigResult<Duration> {
@@ -598,13 +618,19 @@ fn parse_read_routing(values: &BTreeMap<String, String>, name: &str) -> ConfigRe
     }
 }
 
-/// `GRAPH_CYPHER_ENGINE = legacy | experimental | datafusion`, default `legacy`.
+/// `GRAPH_CYPHER_ENGINE = legacy | experimental | datafusion`.
 ///
-/// The runtime switch is intentionally independent from the Cargo feature: an
-/// operator cannot select code that was not compiled into the node, and merely
-/// compiling the experimental adapter never changes production behavior.
+/// Unset, a node built with the `experimental-cypher-engine` feature runs the
+/// experimental engine; one built without it runs `legacy`, so such a binary
+/// still starts. An operator cannot select code that was not compiled into the
+/// node, and `GRAPH_CYPHER_ENGINE=legacy` keeps the legacy route available.
 fn parse_cypher_engine(values: &BTreeMap<String, String>, name: &str) -> ConfigResult<CypherEngineMode> {
-    match value(values, name, "legacy").to_ascii_lowercase().as_str() {
+    let default = if cfg!(feature = "experimental-cypher-engine") {
+        "experimental"
+    } else {
+        "legacy"
+    };
+    match value(values, name, default).to_ascii_lowercase().as_str() {
         "legacy" => Ok(CypherEngineMode::Legacy),
         "experimental" => {
             #[cfg(feature = "experimental-cypher-engine")]
