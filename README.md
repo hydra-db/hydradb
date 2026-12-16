@@ -11,6 +11,7 @@
 > This repository is the HydraDB graph database engine, which you run yourself.
 > To add the hosted HydraDB to your project or coding agent, with no account
 > needed first, tell your agent: `Set up HydraDB in this project by following https://docs.hydradb.com/get-started/prompt.md`
+> It can start on a temporary hosted database, which you claim later to keep.
 
 HydraDB is an object-store-native distributed graph database written in Rust.
 It pairs durable graph storage on SlateDB with snapshot-consistent OpenCypher
