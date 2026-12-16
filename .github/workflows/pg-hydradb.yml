@@ -31,7 +31,7 @@ jobs:
       matrix:
         pg: [18]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@just
       - name: Install PostgreSQL ${{ matrix.pg }} development dependencies
