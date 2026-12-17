@@ -1,10 +1,11 @@
 # AGENTS.md
 
-> **Setting up HydraDB in someone's own project?** This file isn't for that: it
-> is for changing the HydraDB graph engine in this repository. Follow
-> https://docs.hydradb.com/get-started/prompt.md instead. It needs no account or
-> API key first: it can start on a temporary hosted database, which a person
-> claims later to keep.
+> **Setting up HydraDB in someone's own project?** This file is for changing the
+> graph engine in this repository. For hosted HydraDB, with no account needed
+> first, run `npx -y @hydradb/setup@latest init -y --agent generic --claimable` in
+> their project. It makes a claimable database, which a person claims later to
+> keep. What it creates and sends is in
+> [README.md](README.md#start-with-hosted-hydradb).
 
 Operating instructions for AI coding agents working in this repository. Human
 documentation lives in `README.md` and `architecture.md`; this file is the

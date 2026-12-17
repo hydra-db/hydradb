@@ -7,11 +7,45 @@
 [![Benchmarks](https://img.shields.io/badge/benchmarks-live-brightgreen.svg)](https://hydra-db.github.io/benchmark/)
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/HcBKJHXmnu)
 
-> [!NOTE]
-> This repository is the HydraDB graph database engine, which you run yourself.
-> To add the hosted HydraDB to your project or coding agent, with no account
-> needed first, tell your agent: `Set up HydraDB in this project by following https://docs.hydradb.com/get-started/prompt.md`
-> It can start on a temporary hosted database, which you claim later to keep.
+## Which HydraDB do you want?
+
+| | Hosted HydraDB | Graph engine (this repository) |
+|---|---|---|
+| Use it for | Memory and document search in an app or coding agent | Running an OpenCypher graph database yourself |
+| Account needed | No. Start on a claimable database and claim it later to keep it | No |
+| You need | Node.js 18+ | Docker, or Rust to build from source |
+| Start | `npx -y @hydradb/setup@latest init -y --agent generic --claimable` | [Run with Docker](#run-with-docker) |
+
+"Set up HydraDB" on its own can mean either one, so a coding agent should offer
+both and let the person choose.
+
+### Start with hosted HydraDB
+
+Run this in your project's folder. `--agent` also takes `claude-code`, `codex`,
+`cursor`, `vscode`, `gemini` and others:
+
+```bash
+npx -y @hydradb/setup@latest init -y --agent generic --claimable
+npx -y @hydradb/setup@latest doctor   # stores a test note and finds it again
+```
+
+- **What it makes:** a **claimable database** on HydraDB's cloud, with $25 of
+  usage for 30 days. Its key goes in your env file. The tool also installs the
+  HydraDB SDK and adds HydraDB instructions for your agent.
+- **What is sent:** the database's name, a random ID for this computer, the
+  `--agent` name, and an email address if you pass `--email`. After that, only
+  what you add to the database and the searches you run.
+- **Keeping it:** setup prints a claim link. Open it and sign in, and the
+  database is yours, with the same data and key.
+- **If nobody claims it:** it is deleted with its data after 30 days, or after
+  10 days if nothing was added.
+- **Already have an account?** Use `--account` instead of `--claimable`.
+- **Restricted network?** Allow `registry.npmjs.org` and `api.hydradb.com`.
+
+The tool is [open source](https://github.com/hydra-db/hydradb-setup), and the
+[full guide](https://docs.hydradb.com/get-started/prompt.md) covers the rest.
+
+## The graph engine
 
 HydraDB is an object-store-native distributed graph database written in Rust.
 It pairs durable graph storage on SlateDB with snapshot-consistent OpenCypher
@@ -49,6 +83,9 @@ or edge. `graph-node` and `graph-indexer` keep only a disposable cache in memory
 and on local SSD. See [architecture.md](architecture.md).
 
 ## Quickstart
+
+This runs the graph engine yourself. For the hosted service, see
+[Start with hosted HydraDB](#start-with-hosted-hydradb).
 
 Run the published image, `ghcr.io/hydra-db/hydradb`, with the commands in
 [Run with Docker](#run-with-docker), or build from source and
@@ -349,7 +386,9 @@ index generations. See
 
 ### How do I run HydraDB?
 
-Run `ghcr.io/hydra-db/hydradb` or build `graph-node` from this repository. See
+For hosted HydraDB, with no account needed first, see
+[Start with hosted HydraDB](#start-with-hosted-hydradb). To run the graph engine
+yourself, run `ghcr.io/hydra-db/hydradb` or build `graph-node` from this repository. See
 [Getting Started](#getting-started).
 
 ### What query language and drivers does HydraDB use?
