@@ -1313,7 +1313,8 @@ async fn main() -> RuntimeResult<()> {
 
     let data_path = env_value("GRAPH_DATA_PATH", "graph/data")?;
     let root_scope = graph_scope()?;
-    let cells = env_value("GRAPH_CELLS", "cell-0")?
+    let cell_id = env_value("GRAPH_CELL_ID", "cell-0")?;
+    let cells = env_value("GRAPH_CELLS", &cell_id)?
         .split(',')
         .map(str::trim)
         .filter(|value| !value.is_empty())
