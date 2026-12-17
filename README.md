@@ -1,148 +1,75 @@
-# HydraDB
+<h1 align="center">HydraDB</h1>
 
-[![OpenCypher TCK](https://github.com/hydra-db/hydradb/actions/workflows/opencypher-tck.yml/badge.svg)](https://github.com/hydra-db/hydradb/actions/workflows/opencypher-tck.yml)
-[![Release](https://img.shields.io/github/v/release/hydra-db/hydradb?sort=semver)](https://github.com/hydra-db/hydradb/releases)
-[![License: ELv2](https://img.shields.io/badge/license-ELv2-blue.svg)](LICENSE)
-[![Rust 1.99+](https://img.shields.io/badge/rust-1.99%2B-orange.svg)](rust-toolchain.toml)
-[![Benchmarks](https://img.shields.io/badge/benchmarks-live-brightgreen.svg)](https://hydra-db.github.io/benchmark/)
-[![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/HcBKJHXmnu)
+<p align="center">
+  <strong>A distributed graph database for agents, built on object storage.</strong><br>
+  Rust · S3-compatible storage · OpenCypher over Bolt and HTTP<br>
+  Source available under the <a href="LICENSE">Elastic License 2.0</a>
+</p>
 
-> [!NOTE]
-> This repository is the HydraDB graph database engine, which you run yourself.
-> To add the hosted HydraDB to your project or coding agent, with no account
-> needed first, tell your agent: `Set up HydraDB in this project by following https://docs.hydradb.com/get-started/prompt.md`
-> It can start on a temporary hosted database, which you claim later to keep.
+<p align="center">
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="USING-HYDRADB.md">Query guide</a> ·
+  <a href="architecture.md">Architecture</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="https://github.com/hydra-db/selfgraph">SelfGraph</a> ·
+  <a href="https://docs.hydradb.com">Cloud docs</a> ·
+  <a href="https://discord.gg/HcBKJHXmnu">Discord</a>
+</p>
 
-HydraDB is an object-store-native distributed graph database written in Rust.
-It pairs durable graph storage on SlateDB with snapshot-consistent OpenCypher
-queries, GraphBLAS traversal, Neo4j-compatible Bolt, and an HTTPS query API.
-S3-compatible storage is the source of truth; query nodes and indexers hold
-only disposable cache in memory and on local SSD, so they scale and restart
-without moving the graph.
+<p align="center">
+  <a href="https://github.com/hydra-db/hydradb/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/hydra-db/hydradb?sort=semver&amp;style=flat-square"></a>
+  <a href="https://github.com/hydra-db/hydradb/actions/workflows/opencypher-tck.yml"><img alt="OpenCypher compatibility tests" src="https://github.com/hydra-db/hydradb/actions/workflows/opencypher-tck.yml/badge.svg"></a>
+</p>
 
-HydraDB is source-available under the [Elastic License 2.0 (ELv2)](LICENSE).
+---
 
-Join the community on [Discord](https://discord.gg/HcBKJHXmnu). Contributions
-start with an approved issue; see [CONTRIBUTING.md](CONTRIBUTING.md).
+**Why did we disable retries on checkout?** A coding agent can see the setting
+in the repo. The reason lives in an incident report. Link the service to the
+decision and the decision to its evidence, and the next agent can fetch both
+in one query.
 
-HydraDB is an object storage graph database: a graph database on S3-compatible
-object storage.
+```cypher
+MATCH (s:Service {name: 'checkout'})-[:HAS_DECISION]->(d)-[:BASED_ON]->(i)
+RETURN d.summary AS decision, i.cause AS reason, i.ticket AS source
+```
 
-**Links:** [hydradb.com](https://hydradb.com) ·
-[docs.hydradb.com](https://docs.hydradb.com) ·
-[benchmarks](https://hydra-db.github.io/benchmark/) ·
-[GitHub](https://github.com/hydra-db/hydradb)
+| decision | reason | source |
+|---|---|---|
+| Disable automatic retries | A timeout after payment capture caused duplicate charges | INC-42 |
 
-## What HydraDB is
+HydraDB stores this context graph across sessions. Each query reads one
+snapshot, even as other agents update the graph.
 
-HydraDB stores vertices, labels, typed relationships, and properties on both,
-and queries them with a practical OpenCypher subset. Clients connect with
-Bolt 5.x drivers or the typed JSON and streaming NDJSON HTTP API. Traversal can
-use SuiteSparse GraphBLAS on a pinned snapshot.
-
-## How HydraDB stores a graph on S3
-
-The durable graph lives in S3-compatible object storage. SlateDB holds the WAL,
-manifests, and SSTs; writer leases and immutable CSC index generations sit in
-the same object store. Graph records are SlateDB keys, not one object per vertex
-or edge. `graph-node` and `graph-indexer` keep only a disposable cache in memory
-and on local SSD. See [architecture.md](architecture.md).
+If you already have structured data, write nodes and relationships directly.
+For text, [SelfGraph](https://github.com/hydra-db/selfgraph)
+can extract entities and relationships from documents or conversations,
+track changes, and store the graph in HydraDB.
 
 ## Quickstart
 
-Run the published image, `ghcr.io/hydra-db/hydradb`, with the commands in
-[Run with Docker](#run-with-docker), or build from source and
-[run a local node](#run-a-local-node). A local development node listens on Bolt
-`127.0.0.1:7687`, HTTP `127.0.0.1:8443`, and admin `127.0.0.1:9090`.
-
-## HydraDB at a glance
-
-| Property | Value |
-|---|---|
-| Product | Object-store-native distributed graph database written in Rust |
-| Durable storage | S3-compatible object storage via SlateDB |
-| Compute | `graph-node` and `graph-indexer`, with disposable memory and SSD cache |
-| Queries | Practical OpenCypher subset, plus `algo.SPpaths`, `algo.SSpaths`, `algo.MSpaths`, `algo.degree` |
-| Clients | Bolt 5.x drivers; JSON and streaming NDJSON over HTTP |
-| Reads | One pinned SlateDB snapshot per query |
-| License | Source-available, Elastic License 2.0 (ELv2) |
-| Source build | Rust 1.99+ |
-
-## Why HydraDB
-
-- **Object-store durability.** Graph records, WALs, manifests, and immutable
-  traversal indexes live in S3-compatible storage.
-- **Independent compute.** Query nodes and indexers scale separately and rebuild
-  their local caches from durable state.
-- **Safe writer handoff.** Object-store CAS leases pick the active writer per
-  cell; SlateDB writer epochs fence stale writers.
-- **Consistent reads.** Every query runs against one pinned SlateDB snapshot,
-  combining a compiled CSC generation with its visible WAL overlay.
-- **Graph-native execution.** Property indexes, reverse adjacency, sparse
-  traversal, and SuiteSparse GraphBLAS.
-- **Familiar clients.** Neo4j drivers over Bolt 5.x, or the typed JSON and
-  streaming NDJSON HTTP API.
-- **Bounded operation.** Auth, deadlines, result limits, backpressure,
-  cancellation, cache budgets, metrics, and traces are part of the runtime.
-
-## Architecture
-
-```mermaid
-flowchart LR
-    C["Applications<br/>Neo4j drivers or HTTPS"]
-    SVC["Service or load balancer"]
-
-    subgraph Q["Query tier"]
-        Q1["graph-node"]
-        Q2["graph-node"]
-        QN["graph-node"]
-    end
-
-    subgraph I["Indexing tier"]
-        IX1["graph-indexer"]
-        IXN["graph-indexer"]
-    end
-
-    CACHE["Disposable memory and SSD cache"]
-    STORE["S3-compatible object storage<br/>WAL, SSTs, leases, CSC generations"]
-
-    C --> SVC
-    SVC --> Q1
-    SVC --> Q2
-    SVC --> QN
-    Q1 <--> CACHE
-    Q2 <--> CACHE
-    QN <--> CACHE
-    Q1 <--> STORE
-    Q2 <--> STORE
-    QN <--> STORE
-    IX1 <--> STORE
-    IXN <--> STORE
-```
-
-Query nodes serve reads and canonical mutations. Indexer workers build immutable
-CSC generations asynchronously and publish them through atomic object-store
-pointers. Readers stay correct when an index is absent or behind because the
-visible WAL tail is applied to the indexed base. See
-[architecture.md](architecture.md) for the full design.
-
-## Getting Started
+Use Docker, Python 3 and a fresh working directory. The example runs locally
+without a cloud account, an S3 bucket or an LLM.
 
 ### Run with Docker
 
-The published image needs no Rust toolchain or native libraries. Each release
-pushes `ghcr.io/hydra-db/hydradb` for `linux/amd64` and `linux/arm64`, tagged
-`latest`, the version (`0.6.0`, `0.6`, `0`), and `sha-<commit>`. Its entrypoint
-is `graph-node`. Use `0.5.0` or later: a `0.4.x` node can abort with
-`has overflowed its stack` on a normal write unless you pass
-`-e RUST_MIN_STACK=33554432`
-([issue 177](https://github.com/hydra-db/hydradb/issues/177)). A single
-plaintext development node on a local directory:
+<details>
+<summary><strong>Start a local node</strong> (expand for the Docker command)</summary>
+
+Use the published `ghcr.io/hydra-db/hydradb` image for Linux on AMD64 or ARM64.
+This configuration binds only to localhost and
+disables TLS for development. Anonymous [usage reports](crates/usage-report/README.md)
+are on by default. Add `-e GRAPH_USAGE_REPORT_ENABLED=false` to opt out.
 
 ```bash
 mkdir -p .hydradb/store
 printf '%s\n' 'local-development-token-32-bytes' > .hydradb/auth-token
 chmod 600 .hydradb/auth-token
+```
+
+On Linux with the default container user, run
+`sudo chown -R 10001:10001 .hydradb/store .hydradb/auth-token` now. Skip this step on Docker Desktop.
+
+```bash
 
 docker run -d --name hydradb \
   -p 127.0.0.1:7687:7687 -p 127.0.0.1:8443:8443 -p 127.0.0.1:9090:9090 \
@@ -166,9 +93,8 @@ token as the password. The graph persists in `.hydradb/store` across
 
 The token is readable only by its owner, and the ports are published on
 loopback only, so nothing outside this machine can reach the node. This recipe
-is for local development. For production, treat the token as a real secret:
-generate a unique random value, keep it out of docs and shell history, deliver
-it through a secret manager, and turn TLS back on by dropping
+is for local development. In production, generate a unique random token,
+deliver it through a secret manager and turn TLS back on by dropping
 `GRAPH_ALLOW_PLAINTEXT`.
 
 The container runs as uid `10001`. Docker Desktop maps bind-mount ownership for
@@ -183,9 +109,146 @@ Don't use `--user` instead: the image's cache directory is owned by `10001`,
 and the node exits with `Permission denied`. Change `GRAPH_ADVERTISED_BOLT_ADDR`
 and `GRAPH_BOLT_NODE_ADDRESSES` if clients reach the node by another address.
 
-The image also ships `graph-indexer` and `falkor-dump-import` (use
-`--entrypoint`), and is built with the DataFusion engine and OTLP export. It runs
-the experimental Cypher engine by default; pass `-e GRAPH_CYPHER_ENGINE=legacy`
+</details>
+
+Wait for `READY`. If the node is still starting, run
+`curl -fsS http://127.0.0.1:9090/readyz && echo READY` again.
+If it still fails, check `docker logs hydradb`.
+
+### Write a decision and retrieve its source
+
+Run this in the same directory. The first session records a decision. The
+second starts with only the service name and follows two relationships to
+the incident.
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install neo4j
+
+.venv/bin/python - <<'PY'
+from neo4j import GraphDatabase
+
+uri = "bolt://127.0.0.1:7687"
+auth = ("neo4j", "local-development-token-32-bytes")
+
+with GraphDatabase.driver(uri, auth=auth) as driver:
+    with driver.session(database="default") as writer:
+        writer.run("""
+            MERGE (s:Service {id: 101, name: 'checkout'})
+                  -[:HAS_DECISION]->
+                  (d:Decision {id: 102, summary: 'Disable automatic retries'})
+        """).consume()
+        writer.run("""
+            MERGE (d:Decision {id: 102})-[:BASED_ON]->(i:Incident {
+                id: 103, ticket: 'INC-42',
+                cause: 'A timeout after payment capture caused duplicate charges'
+            })
+        """).consume()
+
+    with driver.session(database="default") as reader:
+        row = reader.run("""
+            MATCH (s:Service {name: 'checkout'})-[:HAS_DECISION]->(d)-[:BASED_ON]->(i)
+            RETURN d.summary AS decision, i.cause AS reason, i.ticket AS source
+        """).single(strict=True)
+        print(f"{row['decision']}. {row['reason']} ({row['source']}).")
+PY
+```
+
+Expected output
+
+```text
+Disable automatic retries. A timeout after payment capture caused duplicate charges (INC-42).
+```
+
+The two writes share decision `102`. HydraDB uses the integer `id` you supply
+as the node's identity. You can rerun these `MERGE` statements without adding
+duplicate edges. Repeating the same `CREATE` would add parallel edges.
+
+Stop the container with `docker stop hydradb` and restart it with
+`docker start hydradb`. The graph stays in `.hydradb/store`.
+
+[JavaScript](USING-HYDRADB.md#bolt-javascript) ·
+[HTTP and streaming results](USING-HYDRADB.md#http-query-api) ·
+[Batch writes](USING-HYDRADB.md#batch-writes) ·
+[Path queries](USING-HYDRADB.md#path-queries)
+
+### Set up a coding agent
+
+For a running node, give your agent the [application guide](USING-HYDRADB.md).
+It covers connections, parameters, result types and query limits.
+For a temporary hosted database, paste this into your coding agent and claim
+the database later to keep it.
+
+```text
+Set up HydraDB in this project by following https://docs.hydradb.com/get-started/prompt.md
+```
+
+Hosted integrations include the [MCP server](https://github.com/hydra-db/hydradb-mcp),
+[Claude Code plugin](https://github.com/hydra-db/hydradb-claude-code) and
+[Cursor plugin](https://github.com/hydra-db/hydradb-cursor-plugin).
+
+## How HydraDB stores a graph on S3
+
+HydraDB is a distributed graph database written in Rust. In production,
+[SlateDB](https://github.com/hydra-db/slatedb) stores graph records as keys
+in S3-compatible object storage. The local example uses a directory instead.
+
+```mermaid
+flowchart TD
+    A["Agent or application"] -->|Bolt or HTTP| Q["graph-node"]
+    Q -->|Commit writes| S["Object storage"]
+    S -->|Snapshot reads| Q
+    S -->|Read graph records| I["graph-indexer"]
+    I -->|Publish traversal indexes| S
+```
+
+| Engineering question | How the engine handles it |
+|---|---|
+| Can a query mix two versions of the graph? | Each query pins one [snapshot](architecture.md#read-consistency) for the entire traversal. |
+| What if an index is behind? | The reader applies visible writes from the write-ahead log to the indexed graph or reads the snapshot directly. [Indexing](architecture.md#indexer-architecture) |
+| What happens when a node restarts? | Memory and SSD caches refill from object storage. Query nodes and indexers can scale independently. [Cache hierarchy](architecture.md#cache-hierarchy) |
+| Can two nodes write the same cell? | A lease admits one writer per cell. SlateDB writer epochs fence out a stale writer after failover. [Writer ownership](architecture.md#writer-ownership-and-mutations) |
+
+## Before you deploy
+
+HydraDB supports a subset of OpenCypher over Bolt 5.x and HTTP. The official
+image defaults to the experimental engine. Check the [engine differences](USING-HYDRADB.md#query-engines)
+before porting queries.
+
+- **Read after a write.** When another node handles the read, pass the write's
+  bookmark. Use a [strong read](USING-HYDRADB.md#read-consistency) when you
+  need all writes committed before the request.
+- **Transactions.** Each statement commits independently. Bolt transactions
+  support a [single statement](USING-HYDRADB.md#transactions). A rollback
+  cannot undo a committed write.
+
+## Benchmarks
+
+The [depth test](https://github.com/hydra-db/benchmark/blob/main/docs/data/minio.json)
+measures how long it takes to return rows along paths up to a given depth.
+The graph has 200,000 edges in synthetic layers.
+
+| Traversal depth | Warm cache (p50) | Cold cache (p50) |
+|---|---:|---:|
+| 1 hop | 0.91 ms | 51 ms |
+| 5 hops | 3.2 ms | 55 ms |
+| 10 hops | 5.8 ms | 56 ms |
+| 15 hops | 8.4 ms | 60 ms |
+| 20 hops | 11.1 ms | 63 ms |
+
+The harness called the engine in process, one query at a time, with MinIO
+on the same 15-core Apple Silicon machine. These figures come from one depth
+sweep and exclude Bolt, server overhead and network latency to remote S3.
+
+[Results](https://hydra-db.github.io/benchmark/) ·
+[Methodology](https://github.com/hydra-db/benchmark/blob/main/METHODOLOGY.md) ·
+[Reproduce the measurements](https://github.com/hydra-db/benchmark#reproducing)
+
+## Docker image and source builds
+
+Use `--entrypoint` to run `graph-indexer` or `falkor-dump-import` from the
+same image. It includes DataFusion and OTLP export. To switch from the
+experimental Cypher engine, pass `-e GRAPH_CYPHER_ENGINE=legacy`
 or `-e GRAPH_CYPHER_ENGINE=datafusion` to pick another. See
 [Query engines](USING-HYDRADB.md#query-engines).
 
@@ -210,23 +273,29 @@ native-dependency setup and the common build and startup failure modes.
 ```bash
 git clone https://github.com/hydra-db/hydradb.git
 cd hydradb
+# Linux and WSL only. Homebrew includes LAGraph in suite-sparse.
+if [ "$(uname -s)" = Linux ]; then
+  bash scripts/install_lagraph.sh "$HOME/.local/lagraph"
+  export LAGRAPH_LIB_DIR="$HOME/.local/lagraph/lib"
+fi
 
 just native-check   # confirms cypher-parser and GraphBLAS are discoverable
 just check          # compiles every default-feature target
 ```
 
-`bash scripts/runtime_smoke.sh` then builds `graph-node`, starts it, and
-exercises Bolt and HTTP against a throwaway store, printing `runtime-smoke-ok`.
+To test both protocols, follow the [runtime smoke test](AGENTS.md#6-full-runtime-smoke)
+with the Neo4j Python driver installed. A successful run prints `runtime-smoke-ok`.
 
 ### Run a local node
 
-A single plaintext development node on a local directory. TLS is required in
-deployed environments and disabled explicitly here.
+Use a fresh directory for the store. This starts a single development node
+with TLS disabled. Keep TLS enabled in deployed environments.
 
 ```bash
 mkdir -p .hydradb/store .hydradb/cache
 printf '%s\n' 'local-development-token-32-bytes' > .hydradb/auth-token
 
+chmod 600 .hydradb/auth-token
 export CLOUD_PROVIDER=local LOCAL_PATH="$PWD/.hydradb/store"
 export GRAPH_NAMESPACE=default GRAPH_ID=default GRAPH_CELL_ID=cell-0 GRAPH_CELLS=cell-0
 export GRAPH_NODE_ID=node-0 GRAPH_BOLT_NODE_ADDRESSES=node-0=127.0.0.1:7687
@@ -238,36 +307,12 @@ export RUST_MIN_STACK=33554432
 cargo run --locked --features server-runtime --bin graph-node
 ```
 
-It listens on Bolt `127.0.0.1:7687`, HTTP `127.0.0.1:8443`, and admin
-`127.0.0.1:9090`. The node holds the foreground; from a second shell, write and
-read a small graph over Bolt with the Neo4j Python driver:
-
-```bash
-python3 -m venv .hydradb/venv && .hydradb/venv/bin/pip install neo4j
-
-.hydradb/venv/bin/python - <<'PY'
-from neo4j import GraphDatabase
-
-TOKEN = "local-development-token-32-bytes"
-with GraphDatabase.driver("bolt://127.0.0.1:7687", auth=("neo4j", TOKEN)) as driver:
-    driver.verify_connectivity()
-    with driver.session(database="default") as session:
-        session.run("MERGE (a {id: 1})-[:FOLLOWS]->(b {id: 2})").consume()
-        row = session.run(
-            "MATCH (a {id: 1})-[:FOLLOWS]->(b) RETURN b.id AS id"
-        ).single(strict=True)
-        print(row["id"])  # 2
-PY
-```
-
-It prints `2`. Any Neo4j driver works the same way. JavaScript, and the HTTP
-query API for clients without a driver, are in
-[USING-HYDRADB.md](USING-HYDRADB.md#connecting).
+The node runs in the foreground. In a second terminal, follow
+[the Python example](#write-a-decision-and-retrieve-its-source) from the repo root.
 
 ## Querying
 
-HydraDB speaks a practical OpenCypher subset for reads and mutations: typed
-relationships, bounded variable-length paths, property and label predicates,
+HydraDB supports typed relationships, bounded variable-length paths, property and label predicates,
 ordering, pagination, aggregation, `OPTIONAL MATCH`, `UNION`, and batched
 `UNWIND` writes. Connect with a Neo4j driver over a routed URI
 (`neo4j://127.0.0.1:7687`; `neo4j+s://` with a trusted certificate).
@@ -280,107 +325,27 @@ topology. The query surface, worked examples, and read-consistency modes are in
 
 ## Observability
 
-The public HTTP server exposes `GET /healthz`; graph-node and indexer admin
-servers expose `GET /readyz` and `GET /metrics`. Build with `otlp` added to the
-feature set to export OpenTelemetry data. Duration histograms state their unit
-in the metric name (`_seconds` vs `_microseconds`); do not compare across the
-two. The optional failed-query telemetry sink is described in
-[crates/query-telemetry/README.md](crates/query-telemetry/README.md).
+Check `/healthz` on the HTTP port (`8443`) and `/readyz` and `/metrics` on the
+admin port (`9090`). Build with the `otlp` feature for OpenTelemetry export.
+See [observability](architecture.md#observability) and
+[failed-query telemetry](crates/query-telemetry/README.md).
 
 ## Development
 
-Run `just` for the full command surface; recipes run from the repository root.
-`just ci` runs the local CI-equivalent sequence. The openCypher TCK runner lives
-under `query-language/` behind the `just tck-*` recipes. Benchmark, stress,
-chaos, and deployment harnesses are maintained separately in
-[hydra-db/benchmark](https://github.com/hydra-db/benchmark).
-
-```text
-src/core/           configuration, graph model, cache policy, errors
-src/shard/          storage lifecycle, reads, writes, queries, path procedures
-src/engine/         routing, placement, immutable indexes, index GC
-src/query/          OpenCypher parsing, algebra, planning, transport types
-src/client/         Bolt, HTTP, authentication, quotas, cursors
-src/sparse_kernel/  Rust sparse and SuiteSparse GraphBLAS execution
-crates/             placement and telemetry workspace crates
-query-language/     openCypher and GQL grammar, harness, and the TCK suite
-```
-
-## Documentation
-
-| Document | Contents |
+| Follow a request through the code | Source |
 |---|---|
-| [Architecture](architecture.md) | Design, snapshots, writer ownership, query execution, indexing |
-| [Using HydraDB](USING-HYDRADB.md) | Connecting, the OpenCypher dialect, path queries, query engines, consistency, operating |
-| [Legacy OpenCypher subset](cypher-compat.md) | What the engine accepts and rejects at parse time |
-| [Website](https://hydradb.com) | Product site |
-| [Docs](https://docs.hydradb.com) | Hosted HydraDB documentation |
-
-## Benchmarks
-
-Published results are on the
-[HydraDB benchmark site](https://hydra-db.github.io/benchmark/); the harness
-lives in [hydra-db/benchmark](https://github.com/hydra-db/benchmark).
+| Connect and authenticate | [Bolt and HTTP adapters](src/client) |
+| Parse and plan Cypher | [Query layer](src/query) · [Graph plans](crates/graph-plan) |
+| Read or mutate a graph | [Graph shard](src/shard) · [Routing and indexes](src/engine) |
+| Traverse a snapshot | [Sparse kernels](src/sparse_kernel) |
+| Check query compatibility | [Test suite](query-language) · [Legacy dialect](cypher-compat.md) |
 
 ## Contributing
 
-Issues and pull requests are welcome. Keep changes focused, add regression
-coverage for behavioral changes, and run `just ci` before opening a PR. Changes
-to storage, fencing, snapshots, routing, or index publication should state the
-invariant they preserve and include a failure-oriented test.
-
-## FAQ
-
-### What is HydraDB?
-
-HydraDB is an object-store-native distributed graph database written in Rust.
-S3-compatible storage is the source of truth for the graph.
-
-### Is HydraDB a graph database on S3?
-
-Yes. The durable graph lives in S3-compatible object storage. Query nodes and
-indexers hold only disposable cache.
-
-### How does HydraDB store graphs in object storage?
-
-As SlateDB keys (WAL, manifests, and SSTs), plus writer leases and immutable CSC
-index generations. See
-[How HydraDB stores a graph on S3](#how-hydradb-stores-a-graph-on-s3).
-
-### How do I run HydraDB?
-
-Run `ghcr.io/hydra-db/hydradb` or build `graph-node` from this repository. See
-[Getting Started](#getting-started).
-
-### What query language and drivers does HydraDB use?
-
-A practical OpenCypher subset over Bolt 5.x, so Neo4j drivers work, or over HTTP
-at `POST /v1/graphs/{graph_id}/query`. See [USING-HYDRADB.md](USING-HYDRADB.md)
-for the dialect and its limits.
-
-### Is HydraDB a temporal knowledge graph library?
-
-No. This repository is a graph database engine. Some query engines support
-temporal values such as dates and durations, but valid-time and transaction-time
-edges are not documented features.
-
-### Does this repository include an MCP server for Claude or Cursor?
-
-No. The [MCP server](https://github.com/hydra-db/hydradb-mcp),
-[Claude Code plugin](https://github.com/hydra-db/hydradb-claude-code), and
-[Cursor plugin](https://github.com/hydra-db/hydradb-cursor-plugin) are separate
-repositories for hosted HydraDB.
-
-### What license covers HydraDB?
-
-HydraDB is source-available under the [Elastic License 2.0 (ELv2)](LICENSE).
-
-### Where are HydraDB's benchmarks?
-
-On the [HydraDB benchmark site](https://hydra-db.github.io/benchmark/). The
-harness is in [hydra-db/benchmark](https://github.com/hydra-db/benchmark).
+Start with an issue and wait for maintainer approval before opening a pull
+request. See [CONTRIBUTING.md](CONTRIBUTING.md) for the review process.
+Run `just ci` to check your changes. Ask questions on [Discord](https://discord.gg/HcBKJHXmnu).
 
 ## License
 
-HydraDB is source-available. It is licensed under the
-[Elastic License 2.0 (ELv2)](LICENSE).
+HydraDB is **source available** under the [Elastic License 2.0 (ELv2)](LICENSE).
