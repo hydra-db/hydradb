@@ -357,7 +357,7 @@ class AggregateGateTests(unittest.TestCase):
         )
         self.assertTrue(any("cleanup failure" in error for error in self.aggregate()))
 
-    def unsupported_fixture(self, observed_reason: str, actual_reason: str) -> None:
+    def unsupported_fixture(self, observed_reason: str, actual_reason: object) -> None:
         self.capabilities.write_text(
             json.dumps({
                 "schema_version": 1,
@@ -380,7 +380,8 @@ class AggregateGateTests(unittest.TestCase):
             for record in records:
                 if engine in aggregate_script.POLICY_ENGINES and record["case_id"] == self.case_id:
                     record["verdict"] = "unsupported"
-                    record["evidence"]["adapter_failure"] = actual_reason
+                    if actual_reason is not None:
+                        record["evidence"]["adapter_failure"] = actual_reason
 
         self.write_fixture(mutate)
 
@@ -395,6 +396,14 @@ class AggregateGateTests(unittest.TestCase):
             'Unsupported("parameter $expr is a map value unsupported by the production shard context")',
         )
         self.assertTrue(any("unsupported capability changed" in error for error in self.aggregate()))
+
+    def test_missing_adapter_failure_does_not_match_none(self) -> None:
+        self.unsupported_fixture("None", None)
+        self.assertTrue(any("unsupported verdict without capability evidence" in error for error in self.aggregate()))
+
+    def test_non_string_adapter_failure_does_not_match_its_string_form(self) -> None:
+        self.unsupported_fixture("7", 7)
+        self.assertTrue(any("unsupported verdict without capability evidence" in error for error in self.aggregate()))
 
     def test_skipped_verdict_fails(self) -> None:
         self.write_fixture(
