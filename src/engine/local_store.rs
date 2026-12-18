@@ -8,13 +8,16 @@
 //! never take the lease over, and every write failed until the store was
 //! deleted (#318).
 //!
-//! [`LocalConditionalStore`] does the update itself: it reads the object's
-//! current ETag, compares it with the expected one, and overwrites the object
-//! with `LocalFileSystem`'s own atomic rename. The read and the rename run under
-//! two locks: a mutex for the tasks of this process, and on Unix an exclusive
-//! `flock` on the store's root directory for other processes that share the
-//! directory. If the directory cannot be locked, the update fails rather than
-//! run unprotected.
+//! [`LocalConditionalStore`] does the update itself, in the same steps
+//! `LocalFileSystem` uses for an overwrite: it reads the object's current ETag,
+//! compares it with the expected one, writes the new bytes to a staging file
+//! next to the object and renames that file over the object. All of it runs in
+//! one blocking task under two locks: a mutex for the tasks of this process, and
+//! on Unix an exclusive `flock` on the store's root directory for other
+//! processes that share the directory. A blocking task is never cancelled, not
+//! by a caller that stops waiting and not by a runtime that shuts down, so both
+//! locks are held until the rename is done. If the directory cannot be locked,
+//! the update fails rather than run unprotected.
 //!
 //! Only conditional updates take the locks. An unconditional put, a create, a
 //! delete or a rename of the same object is not ordered against them, so do not
@@ -23,24 +26,35 @@
 //! publication control records) is only ever created or conditionally updated.
 //! Locking every write instead would serialize all of SlateDB's writes.
 
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
+use slatedb::object_store::local::LocalFileSystem;
 use slatedb::object_store::path::Path;
 use slatedb::object_store::{
-    CopyOptions, Error, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result,
+    CopyOptions, Error, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode, PutMultipartOptions,
+    PutOptions, PutPayload, PutResult, RenameOptions, Result,
 };
 use tokio::sync::Mutex;
+
+const STORE: &str = "LocalConditionalStore";
 
 #[derive(Debug)]
 pub(crate) struct LocalConditionalStore {
     inner: Arc<dyn ObjectStore>,
     root: PathBuf,
     update: Arc<Mutex<()>>,
+    /// A directory where the blocking task stops after the ETag check, before
+    /// it writes the staging file; see [`tests::wait_at_gate`]. Tests use it to
+    /// hold an update back, as a slow disk would.
+    #[cfg(test)]
+    write_gate: Option<PathBuf>,
 }
 
 impl LocalConditionalStore {
@@ -50,50 +64,123 @@ impl LocalConditionalStore {
             inner,
             root: root.into(),
             update: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            write_gate: None,
         }
     }
 
-    async fn update(&self, location: &Path, payload: PutPayload, mut opts: PutOptions) -> Result<PutResult> {
+    async fn update(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> Result<PutResult> {
         let PutMode::Update(expected) = &opts.mode else {
             unreachable!("only PutMode::Update is routed here");
         };
         let Some(expected) = expected.e_tag.clone() else {
             return Err(precondition(location, "an update needs the ETag it expects"));
         };
-        opts.mode = PutMode::Overwrite;
-        let (inner, root, update, location) = (
-            Arc::clone(&self.inner),
-            self.root.clone(),
-            Arc::clone(&self.update),
-            location.clone(),
-        );
-        // `LocalFileSystem` writes and renames on a blocking thread that runs
-        // on when its caller stops waiting. The check and the rename therefore
-        // run in their own task, which holds both locks until the rename is
-        // done, so a cancelled caller cannot let a second update check the old
-        // ETag while the first rename is still pending.
-        let task = tokio::spawn(async move {
-            let _process = update.lock_owned().await;
-            let _processes = lock_directory(root).await?;
-            let current = match inner.head(&location).await {
-                Ok(meta) => meta,
-                Err(Error::NotFound { .. }) => return Err(precondition(&location, "the object to update does not exist")),
-                Err(error) => return Err(error),
+        if !opts.attributes.is_empty() {
+            return Err(Error::NotImplemented {
+                operation: "`put_opts` with mode `PutMode::Update` and `opts.attributes` specified".into(),
+                implementer: self.to_string(),
+            });
+        }
+        // Waiting for the mutex does not hold a blocking thread. The guard then
+        // moves into the blocking task, so it is released only when that task ends.
+        let process = Arc::clone(&self.update).lock_owned().await;
+        let (root, location) = (self.root.clone(), location.clone());
+        #[cfg(test)]
+        let write_gate = self.write_gate.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            let _process = process;
+            let _processes = lock_directory(&root)?;
+            let path = LocalFileSystem::new_with_prefix(&root)?.path_to_filesystem(&location)?;
+            let current = match std::fs::metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return Err(precondition(&location, "the object to update does not exist"))
+                }
+                Err(error) => return Err(generic(format!("cannot read the metadata of {}: {error}", path.display()))),
             };
-            if current.e_tag.as_deref() != Some(expected.as_str()) {
+            if e_tag(&current) != expected {
                 return Err(precondition(&location, "the object changed since it was read"));
             }
-            inner.put_opts(&location, payload, opts).await
+            #[cfg(test)]
+            if let Some(gate) = &write_gate {
+                tests::wait_at_gate(gate);
+            }
+            let e_tag = overwrite(&path, &payload)?;
+            Ok(PutResult {
+                e_tag: Some(e_tag),
+                version: None,
+                extensions: Default::default(),
+            })
         });
         match task.await {
             Ok(result) => result,
             Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
             Err(error) => Err(Error::Generic {
-                store: "LocalConditionalStore",
+                store: STORE,
                 source: Box::new(error),
             }),
         }
     }
+}
+
+/// Replaces the file at `path` the way `LocalFileSystem` does for
+/// `PutMode::Overwrite`: it writes a staging file `{path}#{n}` in the same
+/// directory and renames it over `path`. `LocalFileSystem` does not list
+/// `#{n}` files, so a staging file left by a crash stays invisible. Returns the
+/// new ETag.
+fn overwrite(path: &std::path::Path, payload: &PutPayload) -> Result<String> {
+    let (mut file, staging) = staging_file(path)?;
+    let written = payload
+        .iter()
+        .try_for_each(|bytes| file.write_all(bytes))
+        .and_then(|()| file.metadata())
+        .and_then(|metadata| {
+            // Rename keeps the inode and the modification time, so this is the
+            // ETag that `head` returns for the object once it is renamed.
+            let e_tag = e_tag(&metadata);
+            drop(file);
+            std::fs::rename(&staging, path)?;
+            Ok(e_tag)
+        });
+    written.map_err(|error| {
+        let _ = std::fs::remove_file(&staging);
+        generic(format!("cannot write {}: {error}", path.display()))
+    })
+}
+
+/// Creates a new staging file `{path}#{n}` with the first free `n`, as
+/// `LocalFileSystem` does. The object exists, so its directory does too.
+fn staging_file(path: &std::path::Path) -> Result<(File, PathBuf)> {
+    for n in 1u64.. {
+        let mut staging = path.as_os_str().to_owned();
+        staging.push(format!("#{n}"));
+        let staging = PathBuf::from(staging);
+        match OpenOptions::new().read(true).write(true).create_new(true).open(&staging) {
+            Ok(file) => return Ok((file, staging)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(generic(format!("cannot create {}: {error}", staging.display()))),
+        }
+    }
+    unreachable!("the staging file numbers are not exhausted")
+}
+
+/// The ETag `LocalFileSystem` gives a file. Callers compare it with the ETags
+/// that `head` and `get` return, so the format must stay the same:
+/// `"{inode:x}-{mtime_micros:x}-{size:x}"`, with inode 0 where there is none.
+fn e_tag(metadata: &Metadata) -> String {
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(metadata);
+    #[cfg(not(unix))]
+    let inode = 0u64;
+    let size = metadata.len();
+    let mtime = metadata
+        .modified()
+        .ok()
+        .and_then(|mtime| mtime.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .unwrap_or_default()
+        .as_micros();
+    format!("\"{inode:x}-{mtime:x}-{size:x}\"")
 }
 
 fn precondition(location: &Path, reason: &str) -> Error {
@@ -103,29 +190,21 @@ fn precondition(location: &Path, reason: &str) -> Error {
     }
 }
 
-/// Takes an exclusive `flock` on `root` and holds it until the returned file is
-/// dropped. If the directory cannot be locked (a file system without `flock`,
-/// or a platform without directory handles), the update fails: without the
-/// lock, two processes on this directory could both pass the same ETag check.
-async fn lock_directory(root: PathBuf) -> Result<std::fs::File> {
-    let locked = tokio::task::spawn_blocking(move || {
-        let directory = std::fs::File::open(&root)?;
-        directory.lock()?;
-        Ok::<_, std::io::Error>(directory)
-    })
-    .await;
-    match locked {
-        Ok(Ok(directory)) => Ok(directory),
-        Ok(Err(error)) => Err(Error::Generic {
-            store: "LocalConditionalStore",
-            source: format!("cannot lock the local store directory for a conditional update: {error}").into(),
-        }),
-        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-        Err(error) => Err(Error::Generic {
-            store: "LocalConditionalStore",
-            source: Box::new(error),
-        }),
+fn generic(message: String) -> Error {
+    Error::Generic {
+        store: STORE,
+        source: message.into(),
     }
+}
+
+/// Takes an exclusive `flock` on `root` and holds it until the returned file is
+/// dropped. It blocks, so call it on a blocking thread. If the directory cannot
+/// be locked (a file system without `flock`, or a platform without directory
+/// handles), the update fails: without the lock, two processes on this
+/// directory could both pass the same ETag check.
+fn lock_directory(root: &std::path::Path) -> Result<File> {
+    let locked = File::open(root).and_then(|directory| directory.lock().map(|()| directory));
+    locked.map_err(|error| generic(format!("cannot lock the local store directory for a conditional update: {error}")))
 }
 
 impl std::fmt::Display for LocalConditionalStore {
@@ -185,13 +264,9 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use futures::stream::BoxStream;
     use slatedb::object_store::local::LocalFileSystem;
     use slatedb::object_store::path::Path;
-    use slatedb::object_store::{
-        CopyOptions, Error, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode,
-        PutMultipartOptions, PutOptions, PutPayload, PutResult, UpdateVersion,
-    };
+    use slatedb::object_store::{Error, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, UpdateVersion};
 
     use crate::engine::writer_lease::ObjectStoreWriterLeaseDirectory;
     use crate::{local_object_store, GraphId, GraphScope, NamespacePath};
@@ -242,7 +317,7 @@ mod tests {
         store.put(&path, PutPayload::from("0")).await.unwrap();
         let read = version(store.as_ref(), &path).await;
 
-        let other_process = super::lock_directory(dir.path().to_path_buf()).await.unwrap();
+        let other_process = super::lock_directory(dir.path()).unwrap();
         let pending = tokio::spawn({
             let (store, path) = (Arc::clone(&store), path.clone());
             async move { store.put_opts(&path, PutPayload::from("1"), update(read)).await }
@@ -268,46 +343,48 @@ mod tests {
         assert_eq!(store.get(&path).await.unwrap().bytes().await.unwrap().as_ref(), b"41");
     }
 
-    /// Holds every write back, as a slow disk would.
-    #[derive(Debug)]
-    struct SlowPuts(Arc<dyn ObjectStore>);
+    /// The ETag an update returns is the one `head` and `get` report, so a
+    /// caller can chain updates on it. Nested paths map to the same files as
+    /// `LocalFileSystem`'s, and the staging file does not show up in a listing.
+    #[tokio::test]
+    async fn an_update_returns_the_e_tag_that_head_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = local_object_store(dir.path()).unwrap();
+        let path = Path::from("scope/a b/record");
+        store.put(&path, PutPayload::from("1")).await.unwrap();
+        let mut read = version(store.as_ref(), &path).await;
+        for value in ["22", "333"] {
+            let put = store.put_opts(&path, PutPayload::from(value), update(read.clone())).await.unwrap();
+            read = version(store.as_ref(), &path).await;
+            assert_eq!(put.e_tag, read.e_tag);
+            let got = store.get(&path).await.unwrap();
+            assert_eq!(got.meta.e_tag, read.e_tag);
+            assert_eq!(got.bytes().await.unwrap().as_ref(), value.as_bytes());
+        }
+        let listed: Vec<_> = futures::TryStreamExt::try_collect(store.list(None)).await.unwrap();
+        assert_eq!(listed.iter().map(|meta| meta.location.clone()).collect::<Vec<_>>(), vec![path]);
+    }
 
-    impl std::fmt::Display for SlowPuts {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "SlowPuts({})", self.0)
+    /// Called by a gated update after its ETag check: it creates `checked` in
+    /// `gate`, then waits until `release` exists there or `gate` is gone. A test
+    /// that fails drops its gate directory, so its runtime can still shut down.
+    pub(super) fn wait_at_gate(gate: &std::path::Path) {
+        let _ = std::fs::write(gate.join("checked"), b"");
+        while gate.is_dir() && !gate.join("release").exists() {
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
-    #[async_trait::async_trait]
-    impl ObjectStore for SlowPuts {
-        async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> slatedb::object_store::Result<PutResult> {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            self.0.put_opts(location, payload, opts).await
-        }
-        async fn put_multipart_opts(
-            &self,
-            location: &Path,
-            opts: PutMultipartOptions,
-        ) -> slatedb::object_store::Result<Box<dyn MultipartUpload>> {
-            self.0.put_multipart_opts(location, opts).await
-        }
-        async fn get_opts(&self, location: &Path, options: GetOptions) -> slatedb::object_store::Result<GetResult> {
-            self.0.get_opts(location, options).await
-        }
-        fn delete_stream(
-            &self,
-            locations: BoxStream<'static, slatedb::object_store::Result<Path>>,
-        ) -> BoxStream<'static, slatedb::object_store::Result<Path>> {
-            self.0.delete_stream(locations)
-        }
-        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, slatedb::object_store::Result<ObjectMeta>> {
-            self.0.list(prefix)
-        }
-        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> slatedb::object_store::Result<ListResult> {
-            self.0.list_with_delimiter(prefix).await
-        }
-        async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> slatedb::object_store::Result<()> {
-            self.0.copy_opts(from, to, options).await
+    fn gated(dir: &std::path::Path, gate: &std::path::Path) -> super::LocalConditionalStore {
+        let local = Arc::new(LocalFileSystem::new_with_prefix(dir).unwrap()) as Arc<dyn ObjectStore>;
+        let mut store = super::LocalConditionalStore::new(local, dir);
+        store.write_gate = Some(gate.to_path_buf());
+        store
+    }
+
+    async fn exists(path: std::path::PathBuf) {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 
@@ -316,23 +393,157 @@ mod tests {
     /// lands, and the second sees the new ETag.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cancelled_update_keeps_its_locks_until_the_write_lands() {
-        let dir = tempfile::tempdir().unwrap();
-        let local = Arc::new(LocalFileSystem::new_with_prefix(dir.path()).unwrap()) as Arc<dyn ObjectStore>;
-        let store = super::LocalConditionalStore::new(Arc::new(SlowPuts(local)), dir.path());
+        let (dir, gate) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = Arc::new(gated(dir.path(), gate.path()));
         let path = Path::from("record");
         store.put(&path, PutPayload::from("41")).await.unwrap();
-        let read = version(&store, &path).await;
+        let read = version(store.as_ref(), &path).await;
 
-        let cancelled = tokio::time::timeout(
-            Duration::from_millis(100),
-            store.put_opts(&path, PutPayload::from("42"), update(read.clone())),
-        )
-        .await;
-        assert!(cancelled.is_err(), "the first update should still be writing");
+        tokio::select! {
+            result = store.put_opts(&path, PutPayload::from("42"), update(read.clone())) => {
+                panic!("the gated update finished: {result:?}")
+            }
+            () = exists(gate.path().join("checked")) => {}
+        }
 
-        let second = store.put_opts(&path, PutPayload::from("release"), update(read)).await;
+        let second = tokio::spawn({
+            let (store, path) = (Arc::clone(&store), path.clone());
+            async move { store.put_opts(&path, PutPayload::from("release"), update(read)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!second.is_finished(), "the second update ran while the first was still writing");
+        std::fs::write(gate.path().join("release"), b"").unwrap();
+        let second = second.await.unwrap();
         assert!(matches!(second, Err(Error::Precondition { .. })), "{second:?}");
         assert_eq!(store.get(&path).await.unwrap().bytes().await.unwrap().as_ref(), b"42");
+    }
+
+    const SHUTDOWN_CHILD_STORE: &str = "LOCAL_STORE_SHUTDOWN_CHILD_STORE";
+    const SHUTDOWN_CHILD_GATE: &str = "LOCAL_STORE_SHUTDOWN_CHILD_GATE";
+    const SHUTDOWN_CHILD_TEST: &str = "engine::local_store::tests::shutdown_child_process";
+
+    /// The child half of
+    /// [`an_update_survives_the_shutdown_of_its_runtime_in_another_process`].
+    /// It does nothing unless that test started it.
+    #[test]
+    #[ignore = "started by an_update_survives_the_shutdown_of_its_runtime_in_another_process"]
+    fn shutdown_child_process() {
+        let (Some(dir), Some(gate)) = (std::env::var_os(SHUTDOWN_CHILD_STORE), std::env::var_os(SHUTDOWN_CHILD_GATE)) else {
+            return;
+        };
+        let (dir, gate) = (std::path::PathBuf::from(dir), std::path::PathBuf::from(gate));
+        let path = Path::from("lease");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let store = gated(&dir, &gate);
+            let read = version(&store, &path).await;
+            // The caller gives up as soon as the update has passed its ETag check.
+            tokio::select! {
+                result = store.put_opts(&path, PutPayload::from("child"), update(read)) => {
+                    panic!("the gated update finished: {result:?}")
+                }
+                () = exists(gate.join("checked")) => {}
+            }
+        });
+        println!("child: dropping the runtime");
+        // As `#[tokio::main]` does when `main` returns: the runtime drops its
+        // async tasks, then waits for its blocking tasks.
+        drop(runtime);
+    }
+
+    /// A process shuts its runtime down while its update is still writing.
+    /// Another process that updates the same version must not pass the ETag
+    /// check before that write lands, or the first write would later replace
+    /// an update that was acknowledged. The child's write stays gated until the
+    /// parent has checked that the directory lock is still held and that its
+    /// own update waits.
+    #[test]
+    fn an_update_survives_the_shutdown_of_its_runtime_in_another_process() {
+        use std::io::BufRead;
+
+        let (dir, gate) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let path = Path::from("lease");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let store = local_object_store(dir.path()).unwrap();
+        let read = runtime.block_on(async {
+            store.put(&path, PutPayload::from("0")).await.unwrap();
+            version(store.as_ref(), &path).await
+        });
+
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([SHUTDOWN_CHILD_TEST, "--exact", "--ignored", "--nocapture", "--test-threads=1"])
+            .env(SHUTDOWN_CHILD_STORE, dir.path())
+            .env(SHUTDOWN_CHILD_GATE, gate.path())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Opens the gate and reaps the child, also when an assertion fails.
+        // It is dropped before the gate directory is removed.
+        struct Child<'a> {
+            process: std::process::Child,
+            gate: &'a std::path::Path,
+        }
+        impl Child<'_> {
+            fn finish(&mut self) -> std::process::ExitStatus {
+                let _ = std::fs::write(self.gate.join("release"), b"");
+                for _ in 0..500 {
+                    if let Some(status) = self.process.try_wait().unwrap() {
+                        return status;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let _ = self.process.kill();
+                self.process.wait().unwrap()
+            }
+        }
+        impl Drop for Child<'_> {
+            fn drop(&mut self) {
+                self.finish();
+            }
+        }
+        let mut child = Child {
+            process: child,
+            gate: gate.path(),
+        };
+        let mut lines = std::io::BufReader::new(child.process.stdout.take().unwrap()).lines();
+        let shutting_down = lines
+            .by_ref()
+            .map_while(Result::ok)
+            .any(|line| line.contains("child: dropping the runtime"));
+        assert!(shutting_down, "the child process did not reach its runtime shutdown");
+
+        // The child's runtime is shutting down and its write is gated. The
+        // directory must stay locked the whole time.
+        let directory = std::fs::File::open(dir.path()).unwrap();
+        for _ in 0..50 {
+            assert!(
+                directory.try_lock().is_err(),
+                "the child released the directory lock before its rename"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let second = runtime.spawn({
+            let (store, path) = (Arc::clone(&store), path.clone());
+            async move { store.put_opts(&path, PutPayload::from("parent"), update(read)).await }
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!second.is_finished(), "the parent's update ran while the child was still writing");
+
+        std::fs::write(gate.path().join("release"), b"").unwrap();
+        let second = runtime.block_on(second).unwrap();
+        lines.for_each(drop);
+        assert!(child.finish().success());
+        let stored = runtime.block_on(async { store.get(&path).await.unwrap().bytes().await.unwrap() });
+        assert!(matches!(second, Err(Error::Precondition { .. })), "{second:?}");
+        assert_eq!(stored.as_ref(), b"child");
     }
 
     /// Two store instances on one directory stand in for two processes: they
