@@ -161,6 +161,16 @@ pub(crate) struct SparseTraversalCount {
     pub backend: SparseKernelBackend,
 }
 
+/// A hop range containing zero includes each supplied start once, even if
+/// it has no edges or is not present in the compiled topology.
+pub(crate) fn zero_hop_starts(starts: impl IntoIterator<Item = VertexId>, min_hops: u8) -> BTreeSet<VertexId> {
+    if min_hops == 0 {
+        starts.into_iter().collect()
+    } else {
+        BTreeSet::new()
+    }
+}
+
 /// Resolves the configured kernel for a shard. The policy field is the single
 /// authority; see [`env_default_kernel`] for where that field's default is from.
 pub(crate) fn default_matrix_kernel(policy: &GraphCachePolicy) -> SparseKernelBackend {
