@@ -43,7 +43,7 @@ pub fn lower_cypher_ast(document: &Document) -> GraphPlanResult<GraphLogicalPlan
         };
     }
     if returned.quantifier.is_some()
-        || !returned.group_by.is_empty()
+        || returned.group_by.is_some()
         || !returned.order_by.is_empty()
         || returned.skip.is_some()
         || returned.limit.is_some()

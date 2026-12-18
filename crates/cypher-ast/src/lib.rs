@@ -26,7 +26,7 @@ pub use failure::QueryFailureReason;
 pub use path_factor::{PathFactor, SimplifiedPath};
 pub use query::{
     CallClause, Clause, CreateClause, DeleteClause, Direction, Document, EffectClassification, FilterClause, ForPosition, ForeachClause,
-    IterationNodes, LabelExpression, LetClause, MatchClause, MatchMode, MergeClause, MutationClause, NodePattern, NullOrdering,
+    GroupBy, IterationNodes, LabelExpression, LetClause, MatchClause, MatchMode, MergeClause, MutationClause, NodePattern, NullOrdering,
     OrderByAndPageClause, OrderDirection, PathAlternatives, PathLength, PathMode, PathOperand, PathPattern, PathPrefix, PathSearch,
     PathSearchKind, PatternElement, Projection, ProjectionItems, PropertiesUpdate, Query, QueryConjunction, RelationshipPattern,
     RemoveClause, RemoveItem, ReturnClause, SetClause, SetItem, SetQuantifier, SortItem, Statement, UnionArm, UnwindClause, WithClause,

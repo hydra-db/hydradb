@@ -141,6 +141,7 @@ where Cypher 25 imports none: an inner `MATCH (n)` then joins on an outer
 | L24 | `LET` and `PATH[...]` | An aggregate or a subquery inside `LET ... IN ... END` is refused (`0A000`): a subquery is computed before the `LET`, so could not see its names; `PATH[...]` builds a path only from nodes and edges the record binds, and refuses (`0A000`) one it holds only as a reference, such as a collected node | GE03, GE06 |
 | L25 | Inline procedure calls | Refused (`0A000`): a call whose query ends in `FINISH` or returns `*`, and Cypher's `IN TRANSACTIONS` | GP01 |
 | L26 | Value variable definitions | A declared type, `VALUE x :: INT = 1`, is refused (`0A000`); a definition block before the arms of a composite query is the body's, not an arm's | GP05 |
+| L27 | The empty grouping set | `GROUP BY ()` runs when every item aggregates; a constant item beside it, or no aggregate at all, is refused (`0A000`): grouped implicitly, a table with no rows would give no row where the empty grouping set gives one | GQ15 |
 
 ### Grammar
 
