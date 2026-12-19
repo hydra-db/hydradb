@@ -852,6 +852,7 @@ fn graph_options(
                 max_traversal_hops: max_hop,
                 max_artifact_build_edges: edges.saturating_add(1),
                 max_query_result_vertices: usize::try_from(query_rows).unwrap_or(usize::MAX),
+                max_query_result_rows: usize::try_from(query_rows).unwrap_or(usize::MAX),
                 max_query_intermediate_rows: usize::try_from(query_rows).unwrap_or(usize::MAX),
                 max_query_index_candidates: usize::try_from(query_rows).unwrap_or(usize::MAX),
                 max_query_scan_edges: edges.saturating_mul(u64::from(max_hop).max(1)).max(1),

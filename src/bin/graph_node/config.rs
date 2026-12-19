@@ -118,6 +118,7 @@ pub struct RuntimeConfig {
     pub max_query_scan_edges: u64,
     pub max_artifact_build_edges: u64,
     pub max_query_result_vertices: usize,
+    pub max_query_result_rows: usize,
     pub write_back_chunk: usize,
     pub write_back_sweep_grace_ms: u64,
     pub max_query_runtime_ms: u64,
@@ -193,6 +194,15 @@ impl RuntimeConfig {
         if wal_flush_interval_ms > MAX_WAL_FLUSH_INTERVAL_MS {
             return invalid(format!("GRAPH_WAL_FLUSH_INTERVAL_MS must be at most {MAX_WAL_FLUSH_INTERVAL_MS}"));
         }
+        let max_query_result_vertices = parse_usize(
+            &values,
+            "GRAPH_MAX_QUERY_RESULT_VERTICES",
+            GraphLimits::default().max_query_result_vertices,
+        )?;
+        // Row results were bounded by the vertex cap until the two were split,
+        // so an unset row cap follows it and a node tuned before the split
+        // keeps the bound it had.
+        let max_query_result_rows = parse_usize(&values, "GRAPH_MAX_QUERY_RESULT_ROWS", max_query_result_vertices)?;
         // Change 3 of the cell-affine read routing design. The
         // causal-consistency wait is a *part* of a query, so a budget at or
         // past the whole query's is no budget at all: it is what the wait
@@ -350,11 +360,8 @@ impl RuntimeConfig {
                 "GRAPH_MAX_ARTIFACT_BUILD_EDGES",
                 GraphLimits::default().max_artifact_build_edges,
             )?,
-            max_query_result_vertices: parse_usize(
-                &values,
-                "GRAPH_MAX_QUERY_RESULT_VERTICES",
-                GraphLimits::default().max_query_result_vertices,
-            )?,
+            max_query_result_vertices,
+            max_query_result_rows,
             write_back_chunk: parse_usize(&values, "GRAPH_WRITE_BACK_CHUNK", GraphLimits::default().write_back_chunk)?,
             write_back_sweep_grace_ms: parse_u64_allow_zero(
                 &values,
@@ -390,6 +397,7 @@ impl RuntimeConfig {
                 max_query_scan_edges: self.max_query_scan_edges,
                 max_artifact_build_edges: self.max_artifact_build_edges,
                 max_query_result_vertices: self.max_query_result_vertices,
+                max_query_result_rows: self.max_query_result_rows,
                 write_back_chunk: self.write_back_chunk,
                 write_back_sweep_grace_ms: self.write_back_sweep_grace_ms,
                 max_query_runtime_ms: Some(self.max_query_runtime_ms),
