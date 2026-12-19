@@ -10,15 +10,44 @@ use std::time::Instant;
 use tracing::Instrument as _;
 
 #[cfg(feature = "opencypher")]
+mod neighbor_page;
+
+#[cfg(feature = "opencypher")]
 use crate::core::metrics::CypherRoute;
 #[cfg(feature = "opencypher")]
 use crate::query::opencypher::RowInList;
+#[cfg(feature = "opencypher")]
+use hydradb_graph_types::{CypherValue, NodeEntity, NodeId, RelationshipEntity, RelationshipRef};
+
+enum CompiledGenerationSnapshot {
+    Ready(Arc<crate::sparse_kernel::CompiledGraphBlasMatrix>, Option<GraphTopologyOverlay>),
+    RefreshGeneration,
+    Unavailable,
+}
+
+impl CompiledGenerationSnapshot {
+    fn into_query_snapshot(
+        self,
+    ) -> Option<(
+        Arc<crate::sparse_kernel::CompiledGraphBlasMatrix>,
+        Option<GraphTopologyOverlay>,
+        bool,
+    )> {
+        match self {
+            Self::Ready(matrix, overlay) => Some((matrix, overlay, false)),
+            Self::RefreshGeneration | Self::Unavailable => None,
+        }
+    }
+}
 
 /// Carries one scan allowance across outgoing readers and frontier vertices.
 pub(super) struct StorageNeighborScanBudget<'a> {
     pub query: &'a QueryBudget,
     pub scanned_records: &'a mut u64,
     pub operation: &'static str,
+    /// Also cap the raw adjacency rows held. Callers that filter neighbors
+    /// and enforce their own frontier limits charge records only.
+    pub limit_rows: bool,
 }
 
 impl StorageNeighborScanBudget<'_> {
@@ -263,11 +292,11 @@ impl GraphShard {
     }
 
     async fn ensure_cypher_layout(&self, context: &QueryContext) -> Result<()> {
-        if self.uses_id_properties().await? && context.cypher_engine != CypherEngineMode::Experimental {
+        if self.uses_id_properties().await? && context.cypher_engine == CypherEngineMode::Legacy {
             return Err(GraphError::UnsupportedQuery {
                 reason: QueryFailureReason::InvalidRequest,
                 dialect: "Cypher",
-                feature: "BYOG collections require the experimental Cypher engine for property id semantics".to_owned(),
+                feature: "BYOG collections require a property-id Cypher engine".to_owned(),
             });
         }
         Ok(())
@@ -339,7 +368,7 @@ impl GraphShard {
         src: VertexId,
         topology_sequence: StorageSequence,
     ) -> Result<Vec<VertexId>> {
-        self.out_neighbors_in_storage_snapshot_inner(snapshot, cell_id, edge_type, src, topology_sequence, None)
+        self.out_neighbors_in_storage_snapshot_inner(snapshot, cell_id, edge_type, src, topology_sequence, None, None)
             .await
     }
 
@@ -365,71 +394,14 @@ impl GraphShard {
                 query: budget,
                 scanned_records: &mut scanned_records,
                 operation: "query_out_neighbors_storage_records",
+                limit_rows: true,
             }),
+            None,
         )
         .await
     }
 
-    /// The canonical adjacency keys end in zero-padded numeric target order,
-    /// including in existing SSTs. Segment-backed sources also have destinations
-    /// outside this range and must use the ordinary segment/tombstone merge.
-    #[cfg(feature = "experimental-cypher-engine")]
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn out_neighbor_page(
-        &self,
-        snapshot: &GraphStorageSnapshot,
-        cell_id: &str,
-        edge_type: &str,
-        src: VertexId,
-        after: Option<VertexId>,
-        size: usize,
-        budget: &QueryBudget,
-    ) -> Result<Option<Vec<VertexId>>> {
-        validate_component("cell_id", cell_id)?;
-        validate_component("edge_type", edge_type)?;
-        budget
-            .read_only_io("query_out_neighbor_page", async {
-                if after.is_none() {
-                    let prefix = keys::out_segment_src_prefix(cell_id, edge_type, src);
-                    let mut segments = snapshot
-                        .scan_prefix_with_options(prefix.as_bytes(), .., &remote_scan_options_for_expected_items(1))
-                        .await?;
-                    if segments.next().await?.is_some() {
-                        return Ok(None);
-                    }
-                }
-                // A selective predicate can exhaust a hub across many small pages.
-                // Use the same cache admission as the full outgoing adjacency scan.
-                let options = remote_scan_options_for_expected_items(
-                    self.degree_for_cache_admission(snapshot, &keys::degree_out(cell_id, edge_type, src))
-                        .await?,
-                );
-                let prefix = keys::out_prefix(cell_id, edge_type, src);
-                let start = after
-                    .map(|id| std::ops::Bound::Excluded(format!("{id:020}").into_bytes()))
-                    .unwrap_or(std::ops::Bound::Unbounded);
-                let mut edges = snapshot
-                    .scan_prefix_with_options(prefix.as_bytes(), (start, std::ops::Bound::Unbounded), &options)
-                    .await?;
-                let mut page = Vec::new();
-                while page.len() < size {
-                    budget.check("query_out_neighbor_page")?;
-                    let Some(kv) = edges.next().await? else { break };
-                    let key = String::from_utf8_lossy(&kv.key);
-                    let dst = decode_edge_record(&key, &kv.value)?.dst;
-                    if !key.strip_prefix(&prefix).is_some_and(|suffix| suffix == format!("{dst:020}")) {
-                        return Err(GraphError::CorruptValue {
-                            key: key.into_owned(),
-                            reason: "outgoing adjacency key and target disagree".to_owned(),
-                        });
-                    }
-                    page.push(dst);
-                }
-                Ok(Some(page))
-            })
-            .await
-    }
-
     pub(super) async fn out_neighbors_in_storage_snapshot_inner(
         &self,
         snapshot: &GraphStorageSnapshot,
@@ -438,8 +410,10 @@ impl GraphShard {
         src: VertexId,
         topology_sequence: StorageSequence,
         scan_budget: Option<StorageNeighborScanBudget<'_>>,
+        canonical_limit: Option<usize>,
     ) -> Result<Vec<VertexId>> {
         let budget = scan_budget.as_ref().map(|scan| scan.query);
+        let row_budget = scan_budget.as_ref().filter(|scan| scan.limit_rows).map(|scan| scan.query);
         validate_component("cell_id", cell_id)?;
         validate_component("edge_type", edge_type)?;
         check_optional_query_budget(budget, "query_out_neighbors_storage_scan")?;
@@ -464,7 +438,7 @@ impl GraphShard {
             let prefix = keys::out_prefix(cell_id, edge_type, src);
             let mut iter = snapshot.scan_prefix_with_options(prefix.as_bytes(), .., &scan_options).await?;
             let mut neighbors = BTreeSet::new();
-            loop {
+            while canonical_limit.is_none_or(|limit| neighbors.len() < limit) {
                 check_optional_query_budget(budget, "query_out_neighbors_edge_scan")?;
                 let Some(kv) = iter.next().await? else {
                     break;
@@ -472,8 +446,15 @@ impl GraphShard {
                 check_optional_query_budget(budget, "query_out_neighbors_edge_scan")?;
                 charge()?;
                 let key = String::from_utf8_lossy(&kv.key).into_owned();
-                neighbors.insert(decode_edge_record(&key, &kv.value)?.dst);
-                self.ensure_optional_query_intermediate_limit(budget, "query_out_neighbors_vertices", neighbors.len())?;
+                let dst = decode_edge_record(&key, &kv.value)?.dst;
+                if canonical_limit.is_some() && !key.strip_prefix(&prefix).is_some_and(|suffix| suffix == format!("{dst:020}")) {
+                    return Err(GraphError::CorruptValue {
+                        key,
+                        reason: "adjacency key and neighbor disagree".into(),
+                    });
+                }
+                neighbors.insert(dst);
+                self.ensure_optional_query_intermediate_limit(row_budget, "query_out_neighbors_vertices", neighbors.len())?;
             }
             Ok::<_, GraphError>(neighbors)
         };
@@ -501,7 +482,7 @@ impl GraphShard {
                 let epoch = decode_u64(&key, &kv.value)?;
                 if epoch <= topology_sequence {
                     tombstones.insert(dst, epoch);
-                    self.ensure_optional_query_intermediate_limit(budget, "query_out_neighbors_tombstones", tombstones.len())?;
+                    self.ensure_optional_query_intermediate_limit(row_budget, "query_out_neighbors_tombstones", tombstones.len())?;
                 }
             }
             Ok::<_, GraphError>(tombstones)
@@ -540,11 +521,22 @@ impl GraphShard {
             }
             Ok::<_, GraphError>(newest)
         };
-        let (mut neighbors, tombstones, segment_destinations) = futures::try_join!(edges, tombstones, segments)?;
+        // Canonical edges are visible independently of segment tombstones. A
+        // prefix of those edges plus all visible segment edges covers the
+        // corresponding prefix of their sorted union. Open each range once.
+        let (mut neighbors, tombstones, segment_destinations) = if canonical_limit.is_some() {
+            let (canonical, destinations) = futures::try_join!(edges, segments)?;
+            if destinations.is_empty() {
+                return Ok(canonical.into_iter().collect());
+            }
+            (canonical, tombstones.await?, destinations)
+        } else {
+            futures::try_join!(edges, tombstones, segments)?
+        };
         for (dst, sequence) in segment_destinations {
             if segment_edge_visible(sequence, tombstones.get(&dst).copied()) {
                 neighbors.insert(dst);
-                self.ensure_optional_query_intermediate_limit(budget, "query_out_neighbors_vertices", neighbors.len())?;
+                self.ensure_optional_query_intermediate_limit(row_budget, "query_out_neighbors_vertices", neighbors.len())?;
             }
         }
         Ok(neighbors.into_iter().collect())
@@ -568,7 +560,7 @@ impl GraphShard {
         validate_component("edge_type", edge_type)?;
         let key = keys::degree_out(cell_id, edge_type, src);
         match snapshot.get_with_options(key.as_bytes(), &remote_read_options()).await? {
-            Some(value) => decode_u64(&key, &value),
+            Some(value) => hydradb_graph_slate::counter::decode_counter(&key, &value),
             None => Ok(0),
         }
     }
@@ -585,7 +577,7 @@ impl GraphShard {
         validate_component("edge_type", edge_type)?;
         let key = keys::degree_in(cell_id, edge_type, dst);
         match snapshot.get_with_options(key.as_bytes(), &remote_read_options()).await? {
-            Some(value) => decode_u64(&key, &value),
+            Some(value) => hydradb_graph_slate::counter::decode_counter(&key, &value),
             None => Ok(0),
         }
     }
@@ -615,7 +607,7 @@ impl GraphShard {
 
     async fn degree_for_cache_admission(&self, snapshot: &GraphStorageSnapshot, key: &str) -> Result<u64> {
         match snapshot.get_with_options(key.as_bytes(), &remote_read_options()).await? {
-            Some(value) => decode_u64(key, &value),
+            Some(value) => hydradb_graph_slate::counter::decode_counter(key, &value),
             // Missing counters must fail closed for cache admission. The scan
             // remains correct; it simply cannot displace known hot blocks.
             None => Ok(u64::MAX),
@@ -633,7 +625,7 @@ impl GraphShard {
             #[cfg(feature = "opencypher")]
             {
                 if let Some(procedure) =
-                    crate::query::path_procedure::parse_native_procedure(query, &context.parameters, self.limits.max_traversal_hops)?
+                    crate::query::native_procedure::parse_native_procedure(query, &context.parameters, self.limits.max_traversal_hops)?
                 {
                     self.ensure_managed_cypher_layout().await?;
                     self.operation_metrics.record_cypher_route(CypherRoute::NativePathFallback);
@@ -665,7 +657,7 @@ impl GraphShard {
             #[cfg(feature = "opencypher")]
             {
                 if let Some(procedure) =
-                    crate::query::path_procedure::parse_native_procedure(query, &context.parameters, self.limits.max_traversal_hops)?
+                    crate::query::native_procedure::parse_native_procedure(query, &context.parameters, self.limits.max_traversal_hops)?
                 {
                     self.ensure_managed_cypher_layout().await?;
                     self.operation_metrics.record_cypher_route(CypherRoute::NativePathFallback);
@@ -713,7 +705,7 @@ impl GraphShard {
             #[cfg(feature = "opencypher")]
             {
                 if let Some(procedure) =
-                    crate::query::path_procedure::parse_native_procedure(query, &context.parameters, self.limits.max_traversal_hops)?
+                    crate::query::native_procedure::parse_native_procedure(query, &context.parameters, self.limits.max_traversal_hops)?
                 {
                     self.ensure_managed_cypher_layout().await?;
                     self.operation_metrics.record_cypher_route(CypherRoute::NativePathFallback);
@@ -726,7 +718,7 @@ impl GraphShard {
                     self.operation_metrics.record_cypher_route(CypherRoute::MutationFallback);
                     let mutation = Box::pin(self.execute_parsed_opencypher_mutation_with_receipt(context, query, parsed)).await?;
                     let rows = mutation.into_result_set();
-                    return Ok(QueryResultPage::new(rows.columns, rows.rows, None));
+                    return Ok(rows.into());
                 }
             }
             return Err(GraphError::UnsupportedQuery {
@@ -751,7 +743,7 @@ impl GraphShard {
         #[cfg(feature = "opencypher")]
         {
             if let Some(procedure) =
-                crate::query::path_procedure::parse_native_procedure(query, &context.parameters, self.limits.max_traversal_hops)?
+                crate::query::native_procedure::parse_native_procedure(query, &context.parameters, self.limits.max_traversal_hops)?
             {
                 return Box::pin(self.execute_native_procedure_rows(context, procedure))
                     .await
@@ -787,7 +779,7 @@ impl GraphShard {
         #[cfg(feature = "opencypher")]
         {
             if let Some(procedure) =
-                crate::query::path_procedure::parse_native_procedure(query, &context.parameters, self.limits.max_traversal_hops)?
+                crate::query::native_procedure::parse_native_procedure(query, &context.parameters, self.limits.max_traversal_hops)?
             {
                 return Box::pin(self.execute_native_procedure_rows(context, procedure)).await;
             }
@@ -820,7 +812,7 @@ impl GraphShard {
         #[cfg(feature = "opencypher")]
         {
             if let Some(procedure) =
-                crate::query::path_procedure::parse_native_procedure(query, &context.parameters, self.limits.max_traversal_hops)?
+                crate::query::native_procedure::parse_native_procedure(query, &context.parameters, self.limits.max_traversal_hops)?
             {
                 return Box::pin(self.execute_native_path_rows_page(context, query, procedure, cursor, page_size)).await;
             }
@@ -2119,7 +2111,8 @@ impl GraphShard {
         let budget = QueryBudget::new(
             context.max_runtime_ms.or(self.limits.max_query_runtime_ms),
             context.cancellation_token.clone(),
-        );
+        )
+        .with_step_tracking();
         budget.check("cypher_mutation")?;
 
         if query.patterns.is_empty() {
@@ -2137,6 +2130,7 @@ impl GraphShard {
         for _attempt in 0..STATEMENT_RACE_ATTEMPTS {
             let snapshot = crate::core::stage_watch::watched("mutation_snapshot", self.storage.snapshot()).await?;
             let read_epoch = snapshot.seq();
+
             // Match through the same planner as reads, so a `WHERE` equality,
             // prefix or relationship-property predicate becomes an index seek
             // instead of a filter over every vertex the label matches. `WITH ...
@@ -2147,10 +2141,14 @@ impl GraphShard {
                 predicate: query.predicate.clone(),
                 optional: false,
             };
-            let mut bindings = crate::core::stage_watch::watched(
+            let mut bindings = crate::core::stage_watch::watched_with_progress(
                 "mutation_match",
+                budget.steps(),
                 SlateGraphStore::scope_snapshot(snapshot, async {
-                    self.ensure_cell_readable(&context.cell_id, "cypher_mutation").await?;
+                    {
+                        let _pending = budget.enter("cypher_mutation_cell_readable");
+                        self.ensure_cell_readable(&context.cell_id, "cypher_mutation").await?;
+                    }
                     self.match_row_pattern_groups_limited(
                         &context.cell_id,
                         std::slice::from_ref(&group),
@@ -2174,10 +2172,23 @@ impl GraphShard {
                 ..QueryMutationResult::default()
             };
             let mut effects = StatementEffects::default();
-            crate::core::stage_watch::watched(
-                "mutation_effects",
-                self.collect_statement_effects(&context.cell_id, read_epoch, &query.actions, &bindings, &budget, &mut effects),
-            )
+            // Without this a stuck effects stage would report matching's last
+            // read, should collection make no check before it parks.
+            budget.mark("cypher_mutation_effects");
+            crate::core::stage_watch::watched_with_progress("mutation_effects", budget.steps(), async {
+                for clause in &query.action_clauses {
+                    self.collect_statement_effects(
+                        &context.cell_id,
+                        read_epoch,
+                        &query.actions[clause.clone()],
+                        &bindings,
+                        &budget,
+                        &mut effects,
+                    )
+                    .await?;
+                }
+                Ok::<_, GraphError>(())
+            })
             .await?;
             effects.drop_noops(&mut result);
 
@@ -2222,7 +2233,8 @@ impl GraphShard {
         let budget = QueryBudget::new(
             context.max_runtime_ms.or(self.limits.max_query_runtime_ms),
             context.cancellation_token.clone(),
-        );
+        )
+        .with_step_tracking();
         budget.check("cypher_unwind_mutation")?;
         if rows
             .iter()
@@ -2240,25 +2252,45 @@ impl GraphShard {
         for _attempt in 0..STATEMENT_RACE_ATTEMPTS {
             let snapshot = crate::core::stage_watch::watched("mutation_snapshot", self.storage.snapshot()).await?;
             let read_epoch = snapshot.seq();
+
             let mut result = QueryMutationResult::default();
             let mut effects = StatementEffects::default();
-            crate::core::stage_watch::watched(
+            crate::core::stage_watch::watched_with_progress(
                 "mutation_match",
+                budget.steps(),
                 SlateGraphStore::scope_snapshot(snapshot, async {
-                    self.ensure_cell_readable(&context.cell_id, "cypher_unwind_mutation").await?;
-                    for row in &rows {
-                        budget.check("cypher_unwind_mutation_row")?;
-                        let group = RowMatchGroup {
-                            patterns: row.patterns.clone(),
-                            predicate: row.predicate.clone(),
-                            optional: false,
-                        };
-                        let bindings = self
-                            .match_row_pattern_groups(&context.cell_id, std::slice::from_ref(&group), read_epoch, &budget)
+                    {
+                        let _pending = budget.enter("cypher_unwind_mutation_cell_readable");
+                        self.ensure_cell_readable(&context.cell_id, "cypher_unwind_mutation").await?;
+                    }
+                    for clause_index in 0..rows.iter().map(|row| row.action_clauses.len()).max().unwrap_or(0) {
+                        for row in &rows {
+                            let Some(clause) = row.action_clauses.get(clause_index) else {
+                                continue;
+                            };
+                            budget.check("cypher_unwind_mutation_row")?;
+                            let group = RowMatchGroup {
+                                patterns: row.patterns.clone(),
+                                predicate: row.predicate.clone(),
+                                optional: false,
+                            };
+                            let bindings = self
+                                .match_row_pattern_groups(&context.cell_id, std::slice::from_ref(&group), read_epoch, &budget)
+                                .await?;
+                            if clause_index == 0 {
+                                result.matched_rows = result.matched_rows.saturating_add(bindings.len() as u64);
+                            }
+                            budget.mark("cypher_unwind_mutation_effects");
+                            self.collect_statement_effects(
+                                &context.cell_id,
+                                read_epoch,
+                                &row.actions[clause.clone()],
+                                &bindings,
+                                &budget,
+                                &mut effects,
+                            )
                             .await?;
-                        result.matched_rows = result.matched_rows.saturating_add(bindings.len() as u64);
-                        self.collect_statement_effects(&context.cell_id, read_epoch, &row.actions, &bindings, &budget, &mut effects)
-                            .await?;
+                        }
                     }
                     Ok::<_, GraphError>(())
                 }),
@@ -2279,8 +2311,7 @@ impl GraphShard {
     }
 
     /// Add the writes `actions` make on every matched row to `effects`,
-    /// before any of them is applied. A statement calls this once; an `UNWIND`
-    /// batch calls it once per input row, so later rows build on earlier ones.
+    /// before any of them is applied. Each call collects one mutation clause.
     #[cfg(feature = "opencypher")]
     async fn collect_statement_effects(
         &self,
@@ -2291,11 +2322,11 @@ impl GraphShard {
         budget: &QueryBudget,
         effects: &mut StatementEffects,
     ) -> Result<()> {
-        for action in actions {
-            budget.check("cypher_mutation_action")?;
-            match action {
-                RowMutationAction::DeleteBinding { binding, detach } => {
-                    for row in bindings {
+        for row in bindings {
+            for action in actions {
+                budget.check("cypher_mutation_action")?;
+                match action {
+                    RowMutationAction::DeleteBinding { binding, detach } => {
                         if let Some(relationship) = row.relationships.get(binding) {
                             effects.deleted_relationships.insert(relationship.clone());
                         } else {
@@ -2303,9 +2334,7 @@ impl GraphShard {
                             *deletes |= *detach;
                         }
                     }
-                }
-                RowMutationAction::DeleteRelationship { binding, .. } => {
-                    for row in bindings {
+                    RowMutationAction::DeleteRelationship { binding, .. } => {
                         let Some(relationship) = row.relationships.get(binding) else {
                             return Err(GraphError::UnsupportedQuery {
                                 reason: QueryFailureReason::Mutation,
@@ -2315,30 +2344,29 @@ impl GraphShard {
                         };
                         effects.deleted_relationships.insert(relationship.clone());
                     }
-                }
-                RowMutationAction::SetProperty { .. }
-                | RowMutationAction::SetLabels { .. }
-                | RowMutationAction::RemoveProperty { .. }
-                | RowMutationAction::RemoveLabels { .. } => {
-                    let mut state = VertexMutationApplyState {
-                        cell_id,
-                        read_epoch,
-                        pending_metadata: &mut effects.vertex_metadata,
-                        original_metadata: &mut effects.original_metadata,
-                        pending_edge_metadata: &mut effects.relationship_metadata,
-                        original_edge_metadata: &mut effects.original_edge_metadata,
-                        budget,
-                    };
-                    for row in bindings {
+                    RowMutationAction::SetProperty { .. }
+                    | RowMutationAction::SetPropertyExpression { .. }
+                    | RowMutationAction::SetLabels { .. }
+                    | RowMutationAction::RemoveProperty { .. }
+                    | RowMutationAction::RemoveLabels { .. } => {
+                        let mut state = VertexMutationApplyState {
+                            cell_id,
+                            read_epoch,
+                            pending_metadata: &mut effects.vertex_metadata,
+                            original_metadata: &mut effects.original_metadata,
+                            pending_edge_metadata: &mut effects.relationship_metadata,
+                            original_edge_metadata: &mut effects.original_edge_metadata,
+                            budget,
+                        };
                         self.apply_vertex_mutation_action(row, action, &mut state).await?;
                     }
-                }
-                RowMutationAction::CreateVertex { .. } | RowMutationAction::CreateEdge { .. } | RowMutationAction::MergeEdge { .. } => {
-                    return Err(GraphError::UnsupportedQuery {
-                        reason: QueryFailureReason::Mutation,
-                        dialect: "OpenCypher",
-                        feature: "CREATE and MERGE are executable only as standalone clauses".to_string(),
-                    });
+                    RowMutationAction::CreateVertex { .. } | RowMutationAction::CreateEdge { .. } | RowMutationAction::MergeEdge { .. } => {
+                        return Err(GraphError::UnsupportedQuery {
+                            reason: QueryFailureReason::Mutation,
+                            dialect: "OpenCypher",
+                            feature: "CREATE and MERGE are executable only as standalone clauses".to_string(),
+                        });
+                    }
                 }
             }
         }
@@ -2348,10 +2376,11 @@ impl GraphShard {
 
     /// Apply a statement's effects as one batch transaction per kind of
     /// effect: property updates (vertices, then relationships) and deletes
-    /// (relationships, then vertices), in the order `apply_statement_effect_batches`
-    /// gives. A statement that makes one kind of
-    /// change -- every `MATCH ... DELETE`, `DETACH DELETE`, `SET` or `REMOVE`
-    /// -- commits all of it or none of it, with one durable WAL commit.
+    /// (every delete in one transaction when a vertex is deleted), in the
+    /// order `apply_statement_effect_batches` gives. A statement that makes
+    /// one kind of change -- every `MATCH ... DELETE`, `DETACH DELETE`, `SET`
+    /// or `REMOVE` -- commits all of it or none of it, with one durable WAL
+    /// commit.
     #[cfg(feature = "opencypher")]
     async fn apply_statement_effects(
         &self,
@@ -2396,8 +2425,8 @@ impl GraphShard {
             original_edge_metadata,
         };
         // A plain `DELETE` of a connected vertex is refused, and a refused
-        // statement must leave nothing written: its deletes go first, as
-        // they always did, and a lost race after them is returned, since a
+        // statement must leave nothing written: its deletes go first, in one
+        // transaction, and a lost race after them is returned, since a
         // re-run would not find what they deleted. Every other statement
         // updates first, so a lost race is found before anything is written
         // and the statement re-runs. Updates of anything this statement
@@ -2478,6 +2507,11 @@ impl GraphShard {
     }
 
     /// Apply the relationship and vertex deletes; true when any wrote.
+    ///
+    /// A statement that deletes a vertex commits every delete in one
+    /// transaction: `DELETE n` refuses a vertex still connected after the
+    /// statement's relationship deletes and `DETACH DELETE`s, and a refusal
+    /// must leave those unwritten too.
     #[cfg(feature = "opencypher")]
     async fn apply_statement_deletes(
         &self,
@@ -2486,43 +2520,53 @@ impl GraphShard {
         deleted_vertices: &BTreeMap<VertexId, bool>,
         result: &mut QueryMutationResult,
     ) -> Result<bool> {
-        let unbounded = QueryBudget::new(None, None);
         let mut written = false;
-        if !deleted_relationships.is_empty() {
-            let deleted = self
-                .delete_bound_relationships_batch(context, deleted_relationships, Vec::new(), &unbounded)
-                .await?;
-            written |= deleted.deleted > 0;
-            result.deleted_edges = result.deleted_edges.saturating_add(deleted.deleted);
-            result.noops = result.noops.saturating_add(deleted.already_deleted);
-            result.topology_sequence = result.topology_sequence.max(deleted.topology_sequence);
+        if deleted_vertices.is_empty() {
+            if !deleted_relationships.is_empty() {
+                let unbounded = QueryBudget::new(None, None);
+                let deleted = self
+                    .delete_bound_relationships_batch(context, deleted_relationships, Vec::new(), &unbounded)
+                    .await?;
+                written |= deleted.deleted > 0;
+                result.deleted_edges = result.deleted_edges.saturating_add(deleted.deleted);
+                result.noops = result.noops.saturating_add(deleted.already_deleted);
+                result.topology_sequence = result.topology_sequence.max(deleted.topology_sequence);
+            }
+            return Ok(written);
         }
 
-        // One batch per DETACH mode: `DELETE n` must still refuse a connected
-        // vertex while `DETACH DELETE m` in the same statement removes its edges.
-        for detach in [true, false] {
-            let deletions = deleted_vertices
-                .iter()
-                .filter(|(_, vertex_detach)| **vertex_detach == detach)
-                .map(|(vertex_id, _)| {
-                    let operation = if detach { "detach-delete-node" } else { "delete-node" };
-                    (*vertex_id, format!("{}.{operation}.{vertex_id}", context.idempotency_key))
-                })
-                .collect::<Vec<_>>();
-            if deletions.is_empty() {
-                continue;
+        let mut relationships = StatementRelationshipDeletes::default();
+        for relationship in &deleted_relationships {
+            let mutation = bound_relationship_delete_mutation(context, relationship);
+            match relationship.relationship_id {
+                Some(relationship_id) => relationships.identified.push((mutation, relationship_id)),
+                None => relationships.structural.push(mutation),
             }
-            for delete in self.delete_vertex_mutations_batch(&context.cell_id, deletions, detach).await? {
-                written |= delete.vertex_deleted || delete.incident_edges_deleted > 0 || delete.relationships_deleted > 0;
-                result.deleted_edges = result.deleted_edges.saturating_add(delete.incident_edges_deleted);
-                if delete.incident_edges_deleted > 0 {
-                    result.topology_sequence = result.topology_sequence.max(Some(delete.epoch));
-                }
-                if delete.vertex_deleted {
-                    result.updated_vertices = result.updated_vertices.saturating_add(1);
-                } else if delete.incident_edges_deleted == 0 && delete.relationships_deleted == 0 {
-                    result.noops = result.noops.saturating_add(1);
-                }
+        }
+        let deletions = deleted_vertices
+            .iter()
+            .map(|(vertex_id, detach)| {
+                let operation = if *detach { "detach-delete-node" } else { "delete-node" };
+                (*vertex_id, format!("{}.{operation}.{vertex_id}", context.idempotency_key), *detach)
+            })
+            .collect::<Vec<_>>();
+        let (vertex_deletes, deleted) = self
+            .delete_statement_vertices_and_relationships(&context.cell_id, deletions, relationships)
+            .await?;
+        written |= deleted.deleted > 0;
+        result.deleted_edges = result.deleted_edges.saturating_add(deleted.deleted);
+        result.noops = result.noops.saturating_add(deleted.already_deleted);
+        result.topology_sequence = result.topology_sequence.max(deleted.topology_sequence);
+        for delete in vertex_deletes {
+            written |= delete.vertex_deleted || delete.incident_edges_deleted > 0 || delete.relationships_deleted > 0;
+            result.deleted_edges = result.deleted_edges.saturating_add(delete.incident_edges_deleted);
+            if delete.incident_edges_deleted > 0 {
+                result.topology_sequence = result.topology_sequence.max(Some(delete.epoch));
+            }
+            if delete.vertex_deleted {
+                result.deleted_vertices = result.deleted_vertices.saturating_add(1);
+            } else if delete.incident_edges_deleted == 0 && delete.relationships_deleted == 0 {
+                result.noops = result.noops.saturating_add(1);
             }
         }
         Ok(written)
@@ -2927,6 +2971,45 @@ impl GraphShard {
         action: &RowMutationAction,
         state: &mut VertexMutationApplyState<'_>,
     ) -> Result<()> {
+        let evaluated;
+        let action = if let RowMutationAction::SetPropertyExpression {
+            binding,
+            property,
+            expression,
+        } = action
+        {
+            evaluated = match expression.evaluate(&mut |expression| {
+                if let RowExpression::Property { binding, property } = expression {
+                    if let Some(metadata) = row.values.get(binding).and_then(|vertex| state.pending_metadata.get(vertex)) {
+                        return Ok(metadata.properties.get(property).cloned());
+                    }
+                    if let Some(metadata) = row
+                        .relationships
+                        .get(binding)
+                        .and_then(|relationship| state.pending_edge_metadata.get(relationship))
+                    {
+                        return Ok(metadata.properties.get(property).cloned());
+                    }
+                }
+                Ok(match eval_row_expression(row, expression)? {
+                    RowScalarValue::Value(value) => Some(value),
+                    RowScalarValue::Missing => None,
+                })
+            })? {
+                Some(value) => RowMutationAction::SetProperty {
+                    binding: binding.clone(),
+                    property: property.clone(),
+                    value,
+                },
+                None => RowMutationAction::RemoveProperty {
+                    binding: binding.clone(),
+                    property: property.clone(),
+                },
+            };
+            &evaluated
+        } else {
+            action
+        };
         let binding = match action {
             RowMutationAction::SetProperty { binding, .. }
             | RowMutationAction::SetLabels { binding, .. }
@@ -3808,13 +3891,9 @@ impl GraphShard {
     /// matcher as a plain id seek, the same plan an inline `(n {id: ...})`
     /// already gets, and the group predicate filters what comes back.
     ///
-    /// An id in the list that names no stored vertex binds the same way an
-    /// inline `(n {id: <unstored>})` does today. That is deliberate: a vertex
-    /// here has no existence separate from what constrains it — an id can be an
-    /// edge endpoint with no metadata record of its own — so a bare `(n)` with
-    /// no labels and no properties has nothing to reject the binding with, by
-    /// either spelling. Changing that is a change to node-pattern semantics,
-    /// not to this seed.
+    /// These bindings are only candidates. `match_node_row_candidates` reads
+    /// their canonical records and rejects absent vertices, including for a
+    /// bare `(n)`, just as it does for an inline `(n {id: ...})`.
     #[cfg(feature = "opencypher")]
     fn node_id_predicate_seed_rows(
         &self,
@@ -4816,6 +4895,7 @@ impl GraphShard {
             return Ok(());
         }
         let relationships = if let Some((property, value)) = first_indexable_property(&edge.properties) {
+            let _pending = state.budget.enter("cypher_edge_relationship_property_rows");
             self.relationships_for_edge_property_at(RelationshipPropertyLookup {
                 cell_id: state.cell_id,
                 edge_type: &edge.edge_type,
@@ -4828,6 +4908,7 @@ impl GraphShard {
             })
             .await?
         } else {
+            let _pending = state.budget.enter("cypher_edge_relationship_rows");
             self.relationships_for_edge_at(state.cell_id, &edge.edge_type, src, dst, state.read_epoch, state.budget)
                 .await?
         };
@@ -4860,8 +4941,11 @@ impl GraphShard {
         let pending = std::mem::take(&mut state.pending);
 
         let wanted = pending.iter().flat_map(|row| row.values.values().copied()).collect::<Vec<_>>();
+        let budget = state.budget;
+        let hydrating = budget.enter("cypher_edge_row_hydration");
         self.hydrate_vertex_metadata_cache_at(state.cell_id, &wanted, state.read_epoch, state.metadata_cache, state.budget)
             .await?;
+        drop(hydrating);
 
         for mut row in pending {
             // A bounded traversal keeps no more than it wants. The rest of
@@ -6608,13 +6692,22 @@ impl GraphShard {
             dst,
             budget,
         } = lookup;
+        // A write has waited in this open until the query's runtime limit,
+        // using no CPU and making no object-store requests, and nothing said
+        // which SST read it was waiting on. A write's scan is traced so its
+        // trace names that read. Writes only, as step tracking is
+        // ([`QueryBudget::with_step_tracking`]): a read reaches this scan once
+        // for every pair it expands and would pay the spans each time.
+        const OPEN: &str = "cypher_relationship_property_index_edge_open";
+        let prefix = keys::relationship_property_index_edge_prefix(cell_id, edge_type, property, encoded, src, dst);
         let mut iter = budget
-            .read_only_io(
-                "cypher_relationship_property_index_edge_open",
-                self.scan_remote_prefix(&keys::relationship_property_index_edge_prefix(
-                    cell_id, edge_type, property, encoded, src, dst,
-                )),
-            )
+            .read_only_io(OPEN, async {
+                if budget.steps().is_some() {
+                    self.scan_remote_prefix_traced(&prefix, OPEN).await
+                } else {
+                    self.scan_remote_prefix(&prefix).await
+                }
+            })
             .await?;
         let mut relationships = Vec::new();
         while let Some(kv) = budget
@@ -6808,6 +6901,7 @@ impl GraphShard {
                     refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return Ok(None);
                 }
+
                 budget.check("cypher_vertex_property_seed_probe")?;
                 let key = String::from_utf8_lossy(&kv.key).into_owned();
                 vertices.insert(decode_u64(&key, &kv.value)?);
@@ -7673,8 +7767,71 @@ impl GraphShard {
             if storage_snapshot.seq() != read_epoch {
                 return Ok(None);
             }
+            let selected = self
+                .compiled_generation_snapshot(&generation, storage_snapshot.as_ref(), read_epoch, budget)
+                .await?;
+            if !matches!(selected, CompiledGenerationSnapshot::RefreshGeneration) {
+                return Ok(selected.into_query_snapshot());
+            }
+            let Some(newer) = self
+                .discover_graph_index(cell_id, edge_type)
+                .await?
+                .filter(|newer| generation.base_sequence < newer.base_sequence && newer.base_sequence <= read_epoch)
+            else {
+                return Ok(None);
+            };
+            return Ok(self
+                .compiled_generation_snapshot(&newer, storage_snapshot.as_ref(), read_epoch, budget)
+                .await?
+                .into_query_snapshot());
+        }
+        if base_epoch < read_epoch {
+            budget.check("cypher_graphblas_adjacency_generation")?;
+            let adjacency_generation = self.read_counter(&keys::adjacency_generation(cell_id, edge_type)).await?;
+            if adjacency_generation == 0 || adjacency_generation > base_epoch {
+                return Ok(None);
+            }
+        }
+        Ok(self
+            .cached_graphblas_matrix(cell_id, edge_type, base_epoch)
+            .await?
+            .map(|compiled| (compiled, None, false)))
+    }
+
+    #[cfg(feature = "experimental-cypher-engine")]
+    pub(crate) async fn compiled_graphblas_query_snapshot_at(
+        &self,
+        cell_id: &str,
+        edge_type: &str,
+        base_epoch: StorageSequence,
+        storage_snapshot: &GraphStorageSnapshot,
+        budget: &QueryBudget,
+        reverse_overlay: bool,
+    ) -> Result<
+        Option<(
+            Arc<crate::sparse_kernel::CompiledGraphBlasMatrix>,
+            Option<GraphTopologyOverlay>,
+            bool,
+        )>,
+    > {
+        let read_epoch = storage_snapshot.seq();
+        if let Some(generation) = self.graph_index_generation_at(cell_id, edge_type, base_epoch).await? {
             let mut generation = generation;
             for refresh_attempt in 0..=1 {
+                tracing::Span::current().record("hydradb.base_sequence", generation.base_sequence);
+                tracing::Span::current().record("hydradb.generation", &generation.generation);
+                if generation.base_sequence > read_epoch {
+                    tracing::Span::current().record("hydradb.fallback.reason", "generation_after_snapshot");
+                    tracing::debug!(
+                        cell_id,
+                        edge_type,
+                        base_sequence = generation.base_sequence,
+                        read_epoch,
+                        hydradb.fallback.reason = "generation_after_snapshot",
+                        "CSC generation cannot serve the pinned read"
+                    );
+                    return Ok(None);
+                }
                 let Some(compiled) = self.cached_graphblas_matrix(cell_id, edge_type, generation.base_sequence).await? else {
                     if refresh_attempt == 0 {
                         if let Some(latest) = self.discover_graph_index(cell_id, edge_type).await? {
@@ -7684,9 +7841,18 @@ impl GraphShard {
                             }
                         }
                     }
+                    tracing::Span::current().record("hydradb.fallback.reason", "matrix_unavailable");
+                    tracing::debug!(
+                        cell_id,
+                        edge_type,
+                        base_sequence = generation.base_sequence,
+                        read_epoch,
+                        hydradb.fallback.reason = "matrix_unavailable",
+                        "CSC matrix is unavailable for the pinned read"
+                    );
                     return Ok(None);
                 };
-                if generation.base_sequence >= read_epoch {
+                if generation.base_sequence == read_epoch {
                     return Ok(Some((compiled, None, false)));
                 }
                 // The gap between the compiled generation and the read epoch,
@@ -7700,11 +7866,15 @@ impl GraphShard {
                     hydradb.read_epoch = read_epoch,
                     hydradb.base_sequence = generation.base_sequence,
                     hydradb.outcome = tracing::field::Empty,
+                    hydradb.affected_edges = tracing::field::Empty,
+                    hydradb.overlay_edge_limit = tracing::field::Empty,
+                    hydradb.wal_tail.mode = tracing::field::Empty,
+                    hydradb.fallback.reason = tracing::field::Empty,
                     error.class = tracing::field::Empty,
                     hydradb.sampling.tail_keep = tracing::field::Empty,
                 );
                 let tail = self
-                    .topology_tail_since(&generation, storage_snapshot.as_ref(), read_epoch, budget)
+                    .topology_tail_since_for_query(&generation, storage_snapshot, read_epoch, budget, reverse_overlay)
                     .instrument(tail_span.clone())
                     .await;
                 match &tail {
@@ -7714,7 +7884,23 @@ impl GraphShard {
                     Ok(GraphTopologyTail::Unavailable) => {
                         tail_span.record("hydradb.outcome", "unavailable");
                     }
+                    Ok(GraphTopologyTail::Oversized { affected_edges, limit }) => {
+                        tail_span.record("hydradb.outcome", "oversized");
+                        tail_span.record("hydradb.affected_edges", *affected_edges);
+                        tail_span.record("hydradb.overlay_edge_limit", *limit);
+                        tail_span.record("hydradb.fallback.reason", "overlay_limit");
+                    }
                     Err(err) => {
+                        if super::topology_tail::is_graph_index_wal_overlay_limit(err) {
+                            let reason = match err {
+                                GraphError::AdmissionRejected {
+                                    operation: "graph_index_wal_files",
+                                    ..
+                                } => "wal_file_limit",
+                                _ => "overlay_limit",
+                            };
+                            tail_span.record("hydradb.fallback.reason", reason);
+                        }
                         tail_span.record("error.class", err.class());
                         tail_span.record("hydradb.sampling.tail_keep", "error");
                     }
@@ -7724,16 +7910,18 @@ impl GraphShard {
                         return Ok(Some((compiled, Some(overlay), false)));
                     }
                     Ok(GraphTopologyTail::Unavailable) => return Ok(None),
-                    Err(err)
-                        if refresh_attempt == 0
-                            && matches!(
-                                &err,
-                                GraphError::AdmissionRejected {
-                                    operation: "graph_index_wal_affected_edges",
-                                    ..
+                    Ok(GraphTopologyTail::Oversized { .. }) => {
+                        if refresh_attempt == 0 {
+                            if let Some(latest) = self.discover_graph_index(cell_id, edge_type).await? {
+                                if latest.base_sequence > generation.base_sequence && latest.base_sequence <= read_epoch {
+                                    generation = latest;
+                                    continue;
                                 }
-                            ) =>
-                    {
+                            }
+                        }
+                        return Ok(None);
+                    }
+                    Err(err) if refresh_attempt == 0 && super::topology_tail::is_graph_index_wal_overlay_limit(&err) => {
                         let Some(latest) = self.discover_graph_index(cell_id, edge_type).await? else {
                             return Err(err);
                         };
@@ -7747,17 +7935,72 @@ impl GraphShard {
             }
             unreachable!("graph index tail refresh loop returns on its second attempt");
         }
-        if base_epoch < read_epoch {
-            budget.check("cypher_graphblas_adjacency_generation")?;
-            let adjacency_generation = self.read_counter(&keys::adjacency_generation(cell_id, edge_type)).await?;
-            if adjacency_generation == 0 || adjacency_generation > base_epoch {
-                return Ok(None);
+        tracing::Span::current().record("hydradb.fallback.reason", "generation_unavailable");
+        tracing::debug!(
+            cell_id,
+            edge_type,
+            base_sequence = base_epoch,
+            read_epoch,
+            hydradb.fallback.reason = "generation_unavailable",
+            "CSC generation is unavailable for the pinned read"
+        );
+        Ok(None)
+    }
+
+    async fn compiled_generation_snapshot(
+        &self,
+        generation: &GraphIndexGeneration,
+        snapshot: &GraphStorageSnapshot,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+    ) -> Result<CompiledGenerationSnapshot> {
+        let Some(compiled) = self
+            .cached_graphblas_matrix(&generation.cell_id, &generation.edge_type, generation.base_sequence)
+            .await?
+        else {
+            return Ok(CompiledGenerationSnapshot::RefreshGeneration);
+        };
+        if generation.base_sequence >= read_epoch {
+            return Ok(CompiledGenerationSnapshot::Ready(compiled, None));
+        }
+        // Both ends of the replay window join this read to its index generation.
+        let tail_span = tracing::info_span!(
+            "storage.wal_tail",
+            hydradb.cell_id = %generation.cell_id,
+            hydradb.edge_type = %generation.edge_type,
+            hydradb.read_epoch = read_epoch,
+            hydradb.base_sequence = generation.base_sequence,
+            hydradb.outcome = tracing::field::Empty,
+            hydradb.affected_edges = tracing::field::Empty,
+            hydradb.overlay_edge_limit = tracing::field::Empty,
+            error.class = tracing::field::Empty,
+            hydradb.sampling.tail_keep = tracing::field::Empty,
+        );
+        match self
+            .topology_tail_since(generation, snapshot, read_epoch, budget)
+            .instrument(tail_span.clone())
+            .await
+        {
+            Ok(GraphTopologyTail::Complete(overlay)) => {
+                tail_span.record("hydradb.outcome", "complete");
+                Ok(CompiledGenerationSnapshot::Ready(compiled, Some(overlay)))
+            }
+            Ok(GraphTopologyTail::Unavailable) => {
+                tail_span.record("hydradb.outcome", "unavailable");
+                Ok(CompiledGenerationSnapshot::Unavailable)
+            }
+            Ok(GraphTopologyTail::Oversized { affected_edges, limit }) => {
+                tail_span.record("hydradb.outcome", "oversized");
+                tail_span.record("hydradb.affected_edges", affected_edges);
+                tail_span.record("hydradb.overlay_edge_limit", limit);
+                Ok(CompiledGenerationSnapshot::RefreshGeneration)
+            }
+            Err(error) => {
+                tail_span.record("error.class", error.class());
+                tail_span.record("hydradb.sampling.tail_keep", "error");
+                Err(error)
             }
         }
-        Ok(self
-            .cached_graphblas_matrix(cell_id, edge_type, base_epoch)
-            .await?
-            .map(|compiled| (compiled, None, false)))
     }
 
     /// The compiled matrix of the newest index generation published at or
@@ -8113,86 +8356,18 @@ impl GraphShard {
     ) -> Result<Vec<VertexId>> {
         validate_component("cell_id", cell_id)?;
         validate_component("edge_type", edge_type)?;
+        // Built without `opencypher` too, where the budget has no tracker.
+        #[cfg(feature = "opencypher")]
+        let reading = budget.enter("query_out_neighbors_read");
         let snapshot = self.snapshot_at(cell_id, read_epoch).await?;
         let mut neighbors = snapshot.out_neighbors(edge_type, src).await?;
+        #[cfg(feature = "opencypher")]
+        drop(reading);
         for _ in &neighbors {
             budget.check("query_out_neighbors_scan")?;
         }
         neighbors.sort_unstable();
         Ok(neighbors)
-    }
-
-    pub(crate) async fn out_segment_edge_record_at(
-        &self,
-        cell_id: &str,
-        edge_type: &str,
-        src: VertexId,
-        dst: VertexId,
-        read_epoch: StorageSequence,
-    ) -> Result<Option<(StorageSequence, EdgeRecord)>> {
-        let tombstone_epoch = self
-            .out_segment_tombstone_epoch_at(cell_id, edge_type, src, dst, read_epoch)
-            .await?;
-        let mut latest = None;
-        for (sequence, edge) in self.scan_out_segments_for_src_at(cell_id, edge_type, src, read_epoch, None).await? {
-            if edge.dst == dst && segment_edge_visible(sequence, tombstone_epoch) {
-                latest = Some((sequence, edge));
-            }
-        }
-        Ok(latest)
-    }
-
-    async fn scan_out_segments_for_src_at(
-        &self,
-        cell_id: &str,
-        edge_type: &str,
-        src: VertexId,
-        read_epoch: StorageSequence,
-        budget: Option<&QueryBudget>,
-    ) -> Result<Vec<(StorageSequence, EdgeRecord)>> {
-        let prefix = keys::out_segment_src_prefix(cell_id, edge_type, src);
-        let mut iter = self.scan_remote_prefix(&prefix).await?;
-        let mut edges = Vec::new();
-        while let Some(kv) = iter.next().await? {
-            check_optional_query_budget(budget, "query_out_segment_scan")?;
-            let key = String::from_utf8_lossy(&kv.key).into_owned();
-            let segment = decode_out_edge_segment(&key, &kv.value)?;
-            if segment.storage_sequence > read_epoch {
-                break;
-            }
-            for dst in segment.destinations.iter().copied() {
-                check_optional_query_budget(budget, "query_out_segment_edge_scan")?;
-                edges.push((
-                    segment.storage_sequence,
-                    EdgeRecord {
-                        cell_id: segment.cell_id.clone(),
-                        edge_type: segment.edge_type.clone(),
-                        src: segment.src,
-                        dst,
-                    },
-                ));
-                if budget.is_some() {
-                    ensure_limit("query_out_segment_records", edges.len() as u64, self.limits.max_query_scan_edges)?;
-                }
-            }
-        }
-        Ok(edges)
-    }
-
-    async fn out_segment_tombstone_epoch_at(
-        &self,
-        cell_id: &str,
-        edge_type: &str,
-        src: VertexId,
-        dst: VertexId,
-        read_epoch: StorageSequence,
-    ) -> Result<Option<StorageSequence>> {
-        let key = keys::out_segment_tombstone(cell_id, edge_type, src, dst);
-        let Some(value) = self.read_remote(&key).await? else {
-            return Ok(None);
-        };
-        let epoch = decode_u64(&key, &value)?;
-        Ok((epoch <= read_epoch).then_some(epoch))
     }
 
     async fn out_segment_tombstones_at(
@@ -8534,11 +8709,20 @@ pub(crate) struct QueryBudget {
     /// read the whole index and never reach the limit.
     #[cfg(feature = "experimental-cypher-engine")]
     scanned_index_candidates: Arc<AtomicU64>,
+
     /// The write-back pending markers this query has read, shared across
     /// clones, so the query reads each property's once however many
     /// vertices or seeds touch it.
     #[cfg(feature = "opencypher")]
     write_back_pending: Arc<WriteBackPendingReads>,
+    /// The reads this query has pending and the last step it entered, shared
+    /// across clones, so a write stuck past its stage watch's first report
+    /// says which read it is parked on
+    /// ([`crate::core::stage_watch::watched_with_progress`]). Writes only
+    /// ([`Self::with_step_tracking`]): every other query leaves it `None` and
+    /// pays one branch per check for it.
+    #[cfg(feature = "opencypher")]
+    steps: Option<Arc<crate::core::stage_watch::StepTracker>>,
 }
 
 /// The pending markers ([`keys::vertex_write_back_pending`]) one query has
@@ -8635,6 +8819,9 @@ impl QueryBudget {
     #[cfg(feature = "opencypher")]
     pub(crate) async fn until_deadline<T>(&self, operation: &'static str, wait: impl std::future::Future<Output = T>) -> Result<T> {
         self.check(operation)?;
+        // Pending from here until this returns, by finishing, failing, or
+        // being dropped: a sibling read that finished first is not reported.
+        let _pending = self.enter(operation);
         let cancelled = async {
             match &self.cancellation_token {
                 Some(token) => token.cancelled().await,
@@ -8676,9 +8863,43 @@ impl QueryBudget {
             scanned_edges: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "experimental-cypher-engine")]
             scanned_index_candidates: Arc::new(AtomicU64::new(0)),
+
             #[cfg(feature = "opencypher")]
             write_back_pending: Arc::default(),
+            #[cfg(feature = "opencypher")]
+            steps: None,
         }
+    }
+
+    /// Track this query's pending reads and steps, for a write whose stages
+    /// are watched with progress. Shared by every clone made after this.
+    #[cfg(feature = "opencypher")]
+    pub(crate) fn with_step_tracking(mut self) -> Self {
+        self.steps = Some(Arc::default());
+        self
+    }
+
+    /// Record entering `step` without checking the deadline: a stage boundary
+    /// rather than a read, which [`Self::enter`] names.
+    #[cfg(feature = "opencypher")]
+    pub(crate) fn mark(&self, step: &'static str) {
+        if let Some(steps) = &self.steps {
+            steps.mark(step);
+        }
+    }
+
+    /// Hold `step` as a pending read until the guard drops: for a read with no
+    /// [`Self::read_only_io`] around it, so a stuck write's report can name it.
+    #[cfg(feature = "opencypher")]
+    pub(crate) fn enter(&self, step: &'static str) -> Option<crate::core::stage_watch::PendingRead<'_>> {
+        self.steps.as_deref().map(|steps| steps.enter(step))
+    }
+
+    /// The steps this query has entered, for a stage watch to report; `None`
+    /// unless the query tracks them ([`Self::with_step_tracking`]).
+    #[cfg(feature = "opencypher")]
+    pub(crate) fn steps(&self) -> Option<&crate::core::stage_watch::StepTracker> {
+        self.steps.as_deref()
     }
 
     #[cfg(feature = "opencypher")]
@@ -8719,6 +8940,10 @@ impl QueryBudget {
     }
 
     pub(crate) fn check(&self, operation: &'static str) -> Result<()> {
+        // Every `read_only_io` and `until_deadline` checks first, so this
+        // names each read they wrap as well as each loop step.
+        #[cfg(feature = "opencypher")]
+        self.mark(operation);
         if let Some(token) = &self.cancellation_token {
             if !token.is_cancelled() {
                 return self.check_runtime_limit(operation);
@@ -9614,21 +9839,23 @@ struct StatementEffects {
 
 #[cfg(feature = "opencypher")]
 impl StatementEffects {
-    /// How many batch transactions applying these effects takes: identified
-    /// and structural relationship deletes, `DETACH` and plain vertex deletes,
-    /// vertex updates and relationship updates each commit separately.
+    /// How many batch transactions applying these effects takes. Vertex
+    /// deletes commit with every relationship delete in one; without a vertex
+    /// delete, identified and structural relationship deletes commit
+    /// separately. Vertex updates and relationship updates each commit
+    /// separately.
     fn batch_transactions(&self) -> usize {
         let relationship_deletes = |identified: bool| {
-            self.deleted_relationships
-                .iter()
-                .any(|relationship| relationship.relationship_id.is_some() == identified)
+            self.deleted_vertices.is_empty()
+                && self
+                    .deleted_relationships
+                    .iter()
+                    .any(|relationship| relationship.relationship_id.is_some() == identified)
         };
-        let vertex_deletes = |detach: bool| self.deleted_vertices.values().any(|vertex_detach| *vertex_detach == detach);
         [
             relationship_deletes(true),
             relationship_deletes(false),
-            vertex_deletes(true),
-            vertex_deletes(false),
+            !self.deleted_vertices.is_empty(),
             !self.vertex_metadata.is_empty(),
             !self.relationship_metadata.is_empty(),
         ]
@@ -10294,8 +10521,8 @@ enum RowScalarValue {
 enum AggregateAccumulator {
     CountAll(u64),
     CountExpression(u64),
-    Sum(u128),
-    Avg { sum: u128, count: u64 },
+    Sum(i128),
+    Avg { sum: i128, count: u64 },
     Collect(Vec<QueryValue>),
 }
 
@@ -10494,43 +10721,49 @@ fn vertex_metadata_matches(metadata: &VertexMetadata, node: &RowNodePattern) -> 
 
 #[cfg(feature = "opencypher")]
 fn row_predicate_matches(row: &BindingRow, predicate: &RowPredicate) -> Result<bool> {
-    Ok(eval_row_predicate(row, predicate)? == Some(true))
+    Ok(eval_row_predicate(row, predicate)? == Truth::True)
 }
 
-/// None is Cypher's unknown truth value. Collapse it only at WHERE, never
-/// inside a boolean expression: NOT unknown must remain unknown.
 #[cfg(feature = "opencypher")]
-fn eval_row_predicate(row: &BindingRow, predicate: &RowPredicate) -> Result<Option<bool>> {
+mod predicate_truth;
+#[cfg(feature = "opencypher")]
+use predicate_truth::Truth;
+
+#[cfg(feature = "opencypher")]
+fn eval_row_predicate(row: &BindingRow, predicate: &RowPredicate) -> Result<Truth> {
     Ok(match predicate {
         RowPredicate::Compare { left, op, right } => {
-            compare_row_values(eval_row_expression(row, left)?, *op, eval_row_expression(row, right)?)?
+            compare_row_values(eval_row_expression(row, left)?, *op, eval_row_expression(row, right)?)
         }
         RowPredicate::StartsWith { expression, prefix } => match eval_row_expression(row, expression)? {
-            RowScalarValue::Value(VertexPropertyValue::String(value)) => Some(value.starts_with(prefix)),
-            RowScalarValue::Value(_) => Some(false),
-            RowScalarValue::Missing => None,
+            RowScalarValue::Value(VertexPropertyValue::String(value)) => value.starts_with(prefix).into(),
+            RowScalarValue::Value(_) => Truth::False,
+            RowScalarValue::Missing => Truth::Unknown,
         },
         RowPredicate::In {
             list: RowInList::Values(values),
             ..
-        } if values.is_empty() => Some(false),
+        } if values.is_empty() => Truth::False,
         RowPredicate::In {
             expression,
             list: RowInList::Values(values),
         } => match eval_row_expression(row, expression)? {
-            RowScalarValue::Value(value) => Some(values.iter().any(|candidate| vertex_property_values_equal(candidate, &value))),
-            RowScalarValue::Missing => None,
+            RowScalarValue::Value(value) => values
+                .iter()
+                .any(|candidate| vertex_property_values_equal(candidate, &value))
+                .into(),
+            RowScalarValue::Missing => Truth::Unknown,
         },
         RowPredicate::In {
             expression,
             list: RowInList::Expression(list),
         } => match eval_row_expression(row, list)? {
-            RowScalarValue::Value(VertexPropertyValue::List(values)) if values.is_empty() => Some(false),
+            RowScalarValue::Value(VertexPropertyValue::List(values)) if values.is_empty() => Truth::False,
             RowScalarValue::Value(VertexPropertyValue::List(values)) => match eval_row_expression(row, expression)? {
-                RowScalarValue::Value(value) => Some(property_list_contains(&values, &value)),
-                RowScalarValue::Missing => None,
+                RowScalarValue::Value(value) => property_list_contains(&values, &value).into(),
+                RowScalarValue::Missing => Truth::Unknown,
             },
-            RowScalarValue::Missing => None,
+            RowScalarValue::Missing => Truth::Unknown,
             RowScalarValue::Value(_) => {
                 return Err(GraphError::UnsupportedQuery {
                     reason: QueryFailureReason::Evaluation,
@@ -10540,26 +10773,24 @@ fn eval_row_predicate(row: &BindingRow, predicate: &RowPredicate) -> Result<Opti
             }
         },
         RowPredicate::And(left, right) => match eval_row_predicate(row, left)? {
-            Some(false) => Some(false),
-            Some(true) => eval_row_predicate(row, right)?,
-            None => match eval_row_predicate(row, right)? {
-                Some(false) => Some(false),
-                _ => None,
+            Truth::False => Truth::False,
+            Truth::True => eval_row_predicate(row, right)?,
+            Truth::Unknown => match eval_row_predicate(row, right)? {
+                Truth::False => Truth::False,
+                Truth::True | Truth::Unknown => Truth::Unknown,
             },
         },
         RowPredicate::Or(left, right) => match eval_row_predicate(row, left)? {
-            Some(true) => Some(true),
-            Some(false) => eval_row_predicate(row, right)?,
-            None => match eval_row_predicate(row, right)? {
-                Some(true) => Some(true),
-                _ => None,
+            Truth::True => Truth::True,
+            Truth::False => eval_row_predicate(row, right)?,
+            Truth::Unknown => match eval_row_predicate(row, right)? {
+                Truth::True => Truth::True,
+                Truth::False | Truth::Unknown => Truth::Unknown,
             },
         },
-        RowPredicate::Not(inner) => eval_row_predicate(row, inner)?.map(|value| !value),
-        // The test for unknown is itself never unknown: a missing property is
-        // the only null a row holds.
+        RowPredicate::Not(inner) => !eval_row_predicate(row, inner)?,
         RowPredicate::IsNull { expression, negated } => {
-            Some(matches!(eval_row_expression(row, expression)?, RowScalarValue::Missing) != *negated)
+            (matches!(eval_row_expression(row, expression)?, RowScalarValue::Missing) != *negated).into()
         }
         // The binding itself: null exactly when nothing is bound to it, which
         // an OPTIONAL MATCH that did not match records explicitly. A name the
@@ -10568,7 +10799,7 @@ fn eval_row_predicate(row: &BindingRow, predicate: &RowPredicate) -> Result<Opti
             let bound = !row.null_values.contains(binding)
                 && !row.null_relationships.contains(binding)
                 && (row.values.contains_key(binding) || row.relationships.contains_key(binding));
-            Some(!bound != *negated)
+            (!bound != *negated).into()
         }
     })
 }
@@ -10931,11 +11162,8 @@ fn vertex_id_literal(value: &VertexPropertyValue) -> Option<VertexId> {
     match value {
         VertexPropertyValue::Integer(value) => Some(*value),
         VertexPropertyValue::SignedInteger(value) => VertexId::try_from(*value).ok(),
-        VertexPropertyValue::Float(_)
-        | VertexPropertyValue::Bool(_)
-        | VertexPropertyValue::String(_)
-        | VertexPropertyValue::Date(_)
-        | VertexPropertyValue::List(_) => None,
+        VertexPropertyValue::Float(value) => VertexPropertyValue::exact_u64_from_f64(value.0),
+        VertexPropertyValue::Bool(_) | VertexPropertyValue::String(_) | VertexPropertyValue::Date(_) | VertexPropertyValue::List(_) => None,
     }
 }
 
@@ -11011,50 +11239,53 @@ fn eval_row_expression(row: &BindingRow, expression: &RowExpression) -> Result<R
 }
 
 #[cfg(feature = "opencypher")]
-fn compare_row_values(left: RowScalarValue, op: RowComparisonOp, right: RowScalarValue) -> Result<Option<bool>> {
+fn compare_row_values(left: RowScalarValue, op: RowComparisonOp, right: RowScalarValue) -> Truth {
     let (RowScalarValue::Value(left), RowScalarValue::Value(right)) = (left, right) else {
-        return Ok(None);
+        return Truth::Unknown;
     };
-    compare_vertex_property_values(&left, op, &right).map(Some)
+    compare_vertex_property_values(&left, op, &right)
 }
 
 #[cfg(feature = "opencypher")]
-fn compare_vertex_property_values(left: &VertexPropertyValue, op: RowComparisonOp, right: &VertexPropertyValue) -> Result<bool> {
-    Ok(match op {
-        RowComparisonOp::Eq => semantic_property_order(left, right)
-            .map(|ordering| compare_ordering(ordering, op))
-            .unwrap_or(left == right),
-        RowComparisonOp::Ne => semantic_property_order(left, right)
-            .map(|ordering| compare_ordering(ordering, op))
-            .unwrap_or(left != right),
+fn compare_vertex_property_values(left: &VertexPropertyValue, op: RowComparisonOp, right: &VertexPropertyValue) -> Truth {
+    match op {
+        RowComparisonOp::Eq => vertex_property_values_equal(left, right).into(),
+        RowComparisonOp::Ne => (!vertex_property_values_equal(left, right)).into(),
         RowComparisonOp::Lt | RowComparisonOp::Gt | RowComparisonOp::Lte | RowComparisonOp::Gte => {
             match semantic_property_order(left, right) {
-                Some(ordering) => compare_ordering(ordering, op),
-                None => {
-                    return Err(GraphError::UnsupportedQuery {
-                        reason: QueryFailureReason::Evaluation,
-                        dialect: "OpenCypher",
-                        feature: "ordered comparisons require numeric or matching string, date, or list values".to_string(),
-                    });
-                }
+                Some(ordering) => compare_ordering(ordering, op).into(),
+                None => Truth::Unknown,
             }
         }
-    })
+    }
 }
 
 #[cfg(feature = "opencypher")]
 fn semantic_property_order(left: &VertexPropertyValue, right: &VertexPropertyValue) -> Option<std::cmp::Ordering> {
+    property_order_with_lists(left, right, semantic_property_list_order)
+}
+
+#[cfg(feature = "opencypher")]
+fn property_order_with_lists(
+    left: &VertexPropertyValue,
+    right: &VertexPropertyValue,
+    list_order: impl FnOnce(&VertexPropertyList, &VertexPropertyList) -> Option<std::cmp::Ordering>,
+) -> Option<std::cmp::Ordering> {
     numeric_property_order(left, right).or_else(|| match (left, right) {
+        (VertexPropertyValue::Bool(left), VertexPropertyValue::Bool(right)) => Some(left.cmp(right)),
         (VertexPropertyValue::String(left), VertexPropertyValue::String(right)) => Some(left.cmp(right)),
         (VertexPropertyValue::Date(left), VertexPropertyValue::Date(right)) => Some(left.cmp(right)),
-        (VertexPropertyValue::List(left), VertexPropertyValue::List(right)) => Some(compare_property_lists(left, right)),
+        (VertexPropertyValue::List(left), VertexPropertyValue::List(right)) => list_order(left, right),
         _ => None,
     })
 }
 
 #[cfg(feature = "opencypher")]
 pub(super) fn vertex_property_values_equal(left: &VertexPropertyValue, right: &VertexPropertyValue) -> bool {
-    compare_vertex_property_values(left, RowComparisonOp::Eq, right).unwrap_or(false)
+    match semantic_property_order(left, right) {
+        Some(ordering) => ordering == std::cmp::Ordering::Equal,
+        None => left == right,
+    }
 }
 
 #[cfg(feature = "opencypher")]
@@ -11338,6 +11569,7 @@ fn aggregate_projected_rows(
         );
     }
 
+    let mut collected_entity_bytes = 0;
     for binding in bindings {
         budget.check("cypher_aggregate_group")?;
         let mut group_key = Vec::with_capacity(group_projection_indexes.len());
@@ -11360,7 +11592,13 @@ fn aggregate_projected_rows(
             }
         };
         for (state_idx, projection_idx) in aggregate_projection_indexes.iter().enumerate() {
-            apply_aggregate_projection(&mut states[state_idx], &projections[*projection_idx], &binding)?;
+            apply_aggregate_projection(
+                &mut states[state_idx],
+                &projections[*projection_idx],
+                &binding,
+                budget.max_result_bytes,
+                &mut collected_entity_bytes,
+            )?;
         }
     }
 
@@ -11407,7 +11645,13 @@ fn new_aggregate_accumulator(projection: &RowProjection) -> Result<AggregateAccu
 }
 
 #[cfg(feature = "opencypher")]
-fn apply_aggregate_projection(state: &mut AggregateAccumulator, projection: &RowProjection, row: &BindingRow) -> Result<()> {
+fn apply_aggregate_projection(
+    state: &mut AggregateAccumulator,
+    projection: &RowProjection,
+    row: &BindingRow,
+    max_collection_bytes: Option<u64>,
+    collected_entity_bytes: &mut u64,
+) -> Result<()> {
     match (state, projection) {
         (AggregateAccumulator::CountAll(count), RowProjection::CountAll) => {
             *count = count.saturating_add(1);
@@ -11416,10 +11660,14 @@ fn apply_aggregate_projection(state: &mut AggregateAccumulator, projection: &Row
             AggregateAccumulator::CountExpression(count),
             RowProjection::Aggregate {
                 function: RowAggregateFunction::Count,
-                expression,
+                argument,
             },
         ) => {
-            if expression_query_value(row, expression)?.is_some() {
+            let present = match argument {
+                RowAggregateArgument::Expression(expression) => expression_query_value(row, expression)?.is_some(),
+                RowAggregateArgument::Binding { binding, .. } => row.is_bound(binding),
+            };
+            if present {
                 *count = count.saturating_add(1);
             }
         }
@@ -11427,11 +11675,11 @@ fn apply_aggregate_projection(state: &mut AggregateAccumulator, projection: &Row
             AggregateAccumulator::Sum(sum),
             RowProjection::Aggregate {
                 function: RowAggregateFunction::Sum,
-                expression,
+                argument: RowAggregateArgument::Expression(expression),
             },
         ) => {
             if let Some(value) = aggregate_integer_value(row, expression, "sum")? {
-                *sum = sum.checked_add(u128::from(value)).ok_or_else(|| GraphError::UnsupportedQuery {
+                *sum = sum.checked_add(value).ok_or_else(|| GraphError::UnsupportedQuery {
                     reason: QueryFailureReason::Evaluation,
                     dialect: "OpenCypher",
                     feature: "sum aggregate overflowed".to_string(),
@@ -11442,11 +11690,11 @@ fn apply_aggregate_projection(state: &mut AggregateAccumulator, projection: &Row
             AggregateAccumulator::Avg { sum, count },
             RowProjection::Aggregate {
                 function: RowAggregateFunction::Avg,
-                expression,
+                argument: RowAggregateArgument::Expression(expression),
             },
         ) => {
             if let Some(value) = aggregate_integer_value(row, expression, "avg")? {
-                *sum = sum.checked_add(u128::from(value)).ok_or_else(|| GraphError::UnsupportedQuery {
+                *sum = sum.checked_add(value).ok_or_else(|| GraphError::UnsupportedQuery {
                     reason: QueryFailureReason::Evaluation,
                     dialect: "OpenCypher",
                     feature: "avg aggregate overflowed".to_string(),
@@ -11458,10 +11706,21 @@ fn apply_aggregate_projection(state: &mut AggregateAccumulator, projection: &Row
             AggregateAccumulator::Collect(values),
             RowProjection::Aggregate {
                 function: RowAggregateFunction::Collect,
-                expression,
+                argument,
             },
         ) => {
-            if let Some(value) = expression_query_value(row, expression)? {
+            let value = match argument {
+                RowAggregateArgument::Expression(expression) => expression_query_value(row, expression)?,
+                RowAggregateArgument::Binding { binding, kind } => binding_query_value(row, binding, *kind)?,
+            };
+            if let Some(value) = value {
+                if matches!(argument, RowAggregateArgument::Binding { .. }) {
+                    let actual = collected_entity_bytes.saturating_add(value.estimated_resident_bytes());
+                    if let Some(limit) = max_collection_bytes {
+                        ensure_limit("cypher_collect_binding_bytes", actual, limit)?;
+                    }
+                    *collected_entity_bytes = actual;
+                }
                 values.push(value);
             }
         }
@@ -11477,10 +11736,11 @@ fn apply_aggregate_projection(state: &mut AggregateAccumulator, projection: &Row
 }
 
 #[cfg(feature = "opencypher")]
-fn aggregate_integer_value(row: &BindingRow, expression: &RowExpression, function: &str) -> Result<Option<u64>> {
+fn aggregate_integer_value(row: &BindingRow, expression: &RowExpression, function: &str) -> Result<Option<i128>> {
     match eval_row_expression(row, expression)? {
         RowScalarValue::Missing => Ok(None),
-        RowScalarValue::Value(VertexPropertyValue::Integer(value)) => Ok(Some(value)),
+        RowScalarValue::Value(VertexPropertyValue::Integer(value)) => Ok(Some(i128::from(value))),
+        RowScalarValue::Value(VertexPropertyValue::SignedInteger(value)) => Ok(Some(i128::from(value))),
         RowScalarValue::Value(_) => Err(GraphError::UnsupportedQuery {
             reason: QueryFailureReason::Evaluation,
             dialect: "OpenCypher",
@@ -11493,13 +11753,10 @@ fn aggregate_integer_value(row: &BindingRow, expression: &RowExpression, functio
 fn finalize_aggregate(state: &AggregateAccumulator) -> Result<QueryValue> {
     Ok(match state {
         AggregateAccumulator::CountAll(count) | AggregateAccumulator::CountExpression(count) => QueryValue::Count(*count),
-        AggregateAccumulator::Sum(sum) => QueryValue::Property(VertexPropertyValue::Integer((*sum).try_into().map_err(|_| {
-            GraphError::UnsupportedQuery {
-                reason: QueryFailureReason::Evaluation,
-                dialect: "OpenCypher",
-                feature: "sum aggregate exceeds u64 result range".to_string(),
-            }
-        })?)),
+        AggregateAccumulator::Sum(sum) => match i64::try_from(*sum) {
+            Ok(sum) => QueryValue::Property(VertexPropertyValue::from_i64(sum)),
+            Err(_) => QueryValue::Property(VertexPropertyValue::Float(QueryFloat(*sum as f64))),
+        },
         AggregateAccumulator::Avg { sum: _, count: 0 } => QueryValue::Null,
         AggregateAccumulator::Avg { sum, count } => QueryValue::Float(QueryFloat(*sum as f64 / *count as f64)),
         AggregateAccumulator::Collect(values) => QueryValue::List(values.clone()),
@@ -11536,6 +11793,59 @@ fn expression_query_value(row: &BindingRow, expression: &RowExpression) -> Resul
         RowExpression::Literal(value) => Some(QueryValue::Property(value.clone())),
         RowExpression::Null => None,
     })
+}
+
+#[cfg(feature = "opencypher")]
+fn binding_query_value(row: &BindingRow, binding: &str, kind: RowBindingKind) -> Result<Option<QueryValue>> {
+    if !row.is_bound(binding) {
+        return Ok(None);
+    }
+    let missing_metadata = || GraphError::CorruptValue {
+        key: format!("query/aggregate/{binding}"),
+        reason: "the matched entity's pinned metadata was not hydrated".to_string(),
+    };
+    let value = match kind {
+        RowBindingKind::Node => {
+            let id = row.get(binding)?;
+            let metadata = row.metadata.get(binding).ok_or_else(missing_metadata)?;
+            CypherValue::NodeEntity(NodeEntity {
+                id: NodeId(id),
+                labels: metadata.labels.iter().cloned().collect(),
+                properties: metadata
+                    .properties
+                    .iter()
+                    .map(|(name, value)| (name.clone(), hydradb_graph_slate::property_to_cypher(value)))
+                    .collect(),
+            })
+        }
+        RowBindingKind::Relationship => {
+            let relationship = row.relationships.get(binding).ok_or_else(missing_metadata)?;
+            let metadata = row.relationship_metadata.get(relationship).ok_or_else(missing_metadata)?;
+            let identity = match relationship.relationship_id {
+                Some(id) => RelationshipRef::identified(
+                    hydradb_graph_types::RelationshipId(id),
+                    NodeId(relationship.src),
+                    NodeId(relationship.dst),
+                    &relationship.edge_type,
+                ),
+                None => RelationshipRef::structural(NodeId(relationship.src), NodeId(relationship.dst), &relationship.edge_type),
+            };
+            CypherValue::RelationshipEntity(RelationshipEntity {
+                identity,
+                properties: metadata
+                    .properties
+                    .iter()
+                    .map(|(name, value)| (name.clone(), hydradb_graph_slate::property_to_cypher(value)))
+                    .collect(),
+            })
+        }
+    };
+    hydradb_graph_types::encode_value(&value)
+        .map(|bytes| Some(QueryValue::GraphValue(bytes)))
+        .map_err(|error| GraphError::CorruptValue {
+            key: format!("query/aggregate/{binding}"),
+            reason: error.to_string(),
+        })
 }
 
 #[cfg(feature = "opencypher")]
@@ -11683,30 +11993,32 @@ fn compare_query_values(left: &QueryValue, right: &QueryValue) -> std::cmp::Orde
 
 #[cfg(feature = "opencypher")]
 fn compare_vertex_property_order(left: &VertexPropertyValue, right: &VertexPropertyValue) -> std::cmp::Ordering {
-    if let Some(ordering) = semantic_property_order(left, right) {
-        return ordering;
-    }
-    match (left, right) {
-        (VertexPropertyValue::Bool(left), VertexPropertyValue::Bool(right)) => left.cmp(right),
-        _ => vertex_property_rank(left).cmp(&vertex_property_rank(right)),
+    match property_order_with_lists(left, right, |left, right| Some(compare_property_lists(left, right))) {
+        Some(ordering) => ordering,
+        None => vertex_property_rank(left).cmp(&vertex_property_rank(right)),
     }
 }
 
 #[cfg(feature = "opencypher")]
 fn compare_property_lists(left: &crate::VertexPropertyList, right: &crate::VertexPropertyList) -> std::cmp::Ordering {
+    match semantic_property_list_order(left, right) {
+        Some(ordering) => ordering,
+        None => property_list_rank(left).cmp(&property_list_rank(right)),
+    }
+}
+
+#[cfg(feature = "opencypher")]
+fn semantic_property_list_order(left: &crate::VertexPropertyList, right: &crate::VertexPropertyList) -> Option<std::cmp::Ordering> {
     use crate::VertexPropertyList as List;
 
     match (left.is_empty(), right.is_empty()) {
-        (true, true) => return std::cmp::Ordering::Equal,
-        (true, false) => return std::cmp::Ordering::Less,
-        (false, true) => return std::cmp::Ordering::Greater,
+        (true, true) => return Some(std::cmp::Ordering::Equal),
+        (true, false) => return Some(std::cmp::Ordering::Less),
+        (false, true) => return Some(std::cmp::Ordering::Greater),
         (false, false) => {}
     }
 
-    match (left, right) {
-        (List::Empty, List::Empty) => std::cmp::Ordering::Equal,
-        (List::Empty, _) => std::cmp::Ordering::Less,
-        (_, List::Empty) => std::cmp::Ordering::Greater,
+    Some(match (left, right) {
         (List::Integer(left), List::Integer(right)) => compare_slices(left, right, compare_property_integers),
         (List::Bool(left), List::Bool(right)) => compare_slices(left, right, bool::cmp),
         (List::Float(left), List::Float(right)) => compare_slices(left, right, |left, right| compare_f64_numeric(left.0, right.0)),
@@ -11714,8 +12026,8 @@ fn compare_property_lists(left: &crate::VertexPropertyList, right: &crate::Verte
         (List::Date(left), List::Date(right)) => compare_slices(left, right, i32::cmp),
         (List::Integer(left), List::Float(right)) => compare_numeric_list_slices(left, right),
         (List::Float(left), List::Integer(right)) => compare_numeric_list_slices(right, left).reverse(),
-        _ => property_list_rank(left).cmp(&property_list_rank(right)),
-    }
+        _ => return None,
+    })
 }
 
 #[cfg(feature = "opencypher")]
@@ -11872,24 +12184,7 @@ fn compare_i64_u64(left: i64, right: u64) -> std::cmp::Ordering {
 
 #[cfg(feature = "opencypher")]
 fn compare_i64_f64(left: i64, right: f64) -> std::cmp::Ordering {
-    const I64_INCLUSIVE_LOWER: f64 = -9223372036854775808.0;
-    const I64_EXCLUSIVE_UPPER: f64 = 9223372036854775808.0;
-    if right.is_nan() {
-        return (left as f64).total_cmp(&right);
-    }
-    if right < I64_INCLUSIVE_LOWER {
-        return std::cmp::Ordering::Greater;
-    }
-    if right >= I64_EXCLUSIVE_UPPER {
-        return std::cmp::Ordering::Less;
-    }
-    let floor = right.floor();
-    let floor_integer = floor as i64;
-    match left.cmp(&floor_integer) {
-        std::cmp::Ordering::Equal if floor == right => std::cmp::Ordering::Equal,
-        std::cmp::Ordering::Equal => std::cmp::Ordering::Less,
-        ordering => ordering,
-    }
+    hydradb_cypher_numeric::ExactInteger(i128::from(left)).total_cmp(&right)
 }
 
 #[cfg(feature = "opencypher")]
@@ -11903,23 +12198,7 @@ fn compare_f64_numeric(left: f64, right: f64) -> std::cmp::Ordering {
 
 #[cfg(feature = "opencypher")]
 fn compare_u64_f64(left: u64, right: f64) -> std::cmp::Ordering {
-    const U64_EXCLUSIVE_UPPER: f64 = 18446744073709551616.0;
-    if right.is_nan() {
-        return (left as f64).total_cmp(&right);
-    }
-    if right < 0.0 {
-        return std::cmp::Ordering::Greater;
-    }
-    if right >= U64_EXCLUSIVE_UPPER {
-        return std::cmp::Ordering::Less;
-    }
-    let floor = right.floor();
-    let floor_integer = floor as u64;
-    match left.cmp(&floor_integer) {
-        std::cmp::Ordering::Equal if floor == right => std::cmp::Ordering::Equal,
-        std::cmp::Ordering::Equal => std::cmp::Ordering::Less,
-        ordering => ordering,
-    }
+    hydradb_cypher_numeric::ExactInteger(i128::from(left)).total_cmp(&right)
 }
 
 /// One pair's relationship rows as native paths read them.

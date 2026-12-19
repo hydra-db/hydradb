@@ -241,7 +241,7 @@ async fn list_values_deduplicate_element_by_element() {
     );
 }
 
-/// SKIP and LIMIT count distinct rows. Previously the window was
+/// SKIP and LIMIT count distinct rows. Before  PR 5 the window was
 /// applied to the binding rows beneath DISTINCT, so a window full of
 /// duplicates returned too few rows.
 #[tokio::test]

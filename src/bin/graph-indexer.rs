@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::env::VarError;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,8 +17,8 @@ use bytes::Bytes;
 use futures::StreamExt;
 use hydradb::{
     object_store_from_env, GraphCluster, GraphError, GraphId, GraphIndexBuildPath, GraphIndexGeneration, GraphLimits, GraphOpenOptions,
-    GraphScope, GraphScopeChange, NamespacePath, ObjectStoreGraphScopeDirectory, PlannerStatistics, PlannerStatisticsBuildLimits,
-    PlannerStatisticsPublish, PlannerStatisticsPublisher, PlannerStatisticsRequest,
+    GraphScope, GraphScopeChange, NamespacePath, ObjectStoreGraphScopeDirectory, PlannerStatisticsBuildLimits, PlannerStatisticsPublish,
+    PlannerStatisticsPublisher, PlannerStatisticsRequest, PLANNER_STATISTICS_FLOOR_LEVEL,
 };
 use hydradb_telemetry::{semconv, ErrorClass, Outcome, ServiceIdentity, TelemetryConfig};
 use slatedb::object_store::path::Path;
@@ -328,22 +329,30 @@ impl IndexerScopeCache {
         self.planner_statistics_headers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A reader of `scope`'s `cell_id` alone, owned by the caller and never
-    /// cached: refreshing or closing it cannot move the sweep's reader, nor
-    /// the sweep's moves this one. `None` when the cell is not configured.
-    async fn open_cell_reader(&self, scope: &GraphScope, cell_id: &str) -> hydradb::Result<Option<GraphCluster>> {
-        if !self.cells.iter().any(|cell| cell == cell_id) {
-            return Ok(None);
-        }
+    /// A private reader for a build. SlateDB renews the checkpoint while a scan
+    /// holds its snapshot, so concurrent compaction and GC cannot remove its SSTs.
+    /// Cached discovery readers remain checkpoint-free, even for hot scopes.
+    async fn open_build_reader(&self, scope: &GraphScope, cell_id: &str, work: IndexWorkKind) -> hydradb::Result<GraphCluster> {
+        // SlateDB rebuilds the unflushed WAL tail when opening a managed reader.
+        // Measure that separately from scanning and publishing the index.
+        let _timer = self.metrics.time_stage(work, IndexStage::BuildReaderOpen);
+        let options = GraphOpenOptions {
+            reader_mode: hydradb::GraphReaderMode::ManagedCheckpoint,
+            reader_manifest_poll_interval: GraphOpenOptions::default().reader_manifest_poll_interval,
+            ..self.open_options.clone()
+        };
+        self.open_private_reader(scope, cell_id, options).await
+    }
+
+    async fn open_private_reader(&self, scope: &GraphScope, cell_id: &str, options: GraphOpenOptions) -> hydradb::Result<GraphCluster> {
         GraphCluster::open_cells_scoped_with_options(
             self.data_path.clone(),
             scope.clone(),
             [cell_id],
             Arc::clone(&self.object_store),
-            self.open_options.clone(),
+            options,
         )
         .await
-        .map(Some)
     }
 
     async fn scope_run_gate(&self, scope: &GraphScope) -> Arc<AsyncMutex<()>> {
@@ -794,6 +803,7 @@ struct FairScopeRun {
 
 struct ScopeChangeRun {
     scope: GraphScope,
+    picked_up_at_ms: u64,
     already_covered: Vec<GraphScopeChange>,
     pending: Vec<GraphScopeChange>,
     outcome: Option<RegisteredScopeOutcome>,
@@ -1015,9 +1025,12 @@ struct IndexerMetrics {
     planner_statistics_hints_received: AtomicU64,
     planner_statistics_queue_depth: AtomicU64,
     planner_statistics_builds_timed_out: AtomicU64,
-    /// Builds that ran out of entries or time: published partially where the
-    /// cell had no object, otherwise dropped so the fuller object stays.
+    /// Soft-deadline builds deferred for a lighter sampling pass.
     planner_statistics_builds_too_large: AtomicU64,
+    /// Cells moved to a lighter sampling level after a build ran out of time.
+    planner_statistics_levels_raised: AtomicU64,
+    /// Cells moved back to a more exact level after a build finished early.
+    planner_statistics_levels_lowered: AtomicU64,
     /// Builds dropped at publish: another indexer published a snapshot at
     /// least as new while this one ran, or took the cell's claim over.
     planner_statistics_superseded: AtomicU64,
@@ -1073,6 +1086,7 @@ enum IndexStage {
     ScopeQueue,
     ScopeHasData,
     ClusterOpen,
+    BuildReaderOpen,
     RefreshSequence,
     DiscoverDirty,
     ReadCurrent,
@@ -1092,6 +1106,7 @@ impl IndexStage {
             Self::ScopeQueue => "scope_queue",
             Self::ScopeHasData => "scope_has_data",
             Self::ClusterOpen => "cluster_open",
+            Self::BuildReaderOpen => "build_reader_open",
             Self::RefreshSequence => "refresh_sequence",
             Self::DiscoverDirty => "discover_dirty",
             Self::ReadCurrent => "read_current",
@@ -1296,9 +1311,9 @@ async fn main() -> RuntimeResult<()> {
     let telemetry = hydradb_telemetry::init(TelemetryConfig::from_env(ServiceIdentity::GraphIndexer))?;
     hydradb_telemetry::build_info::log();
 
-    let data_path = env_value("GRAPH_DATA_PATH", "graph/data");
+    let data_path = env_value("GRAPH_DATA_PATH", "graph/data")?;
     let root_scope = graph_scope()?;
-    let cells = env_value("GRAPH_CELLS", "cell-0")
+    let cells = env_value("GRAPH_CELLS", "cell-0")?
         .split(',')
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -1307,7 +1322,7 @@ async fn main() -> RuntimeResult<()> {
     if cells.is_empty() {
         return Err("GRAPH_CELLS must contain at least one cell".into());
     }
-    let interval = Duration::from_millis(env_value("GRAPH_INDEXER_INTERVAL_MS", "5000").parse::<u64>()?);
+    let interval = Duration::from_millis(env_value("GRAPH_INDEXER_INTERVAL_MS", "5000")?.parse::<u64>()?);
     if interval.is_zero() {
         return Err("GRAPH_INDEXER_INTERVAL_MS must be greater than zero".into());
     }
@@ -1315,7 +1330,7 @@ async fn main() -> RuntimeResult<()> {
         env_value(
             "GRAPH_INDEXER_DIRTY_POLL_INTERVAL_MS",
             &DEFAULT_DIRTY_POLL_INTERVAL.as_millis().to_string(),
-        )
+        )?
         .parse::<u64>()?,
     );
     if !(MIN_DIRTY_POLL_INTERVAL..=MAX_DIRTY_POLL_INTERVAL).contains(&dirty_poll_interval) {
@@ -1330,7 +1345,7 @@ async fn main() -> RuntimeResult<()> {
         env_value(
             "GRAPH_INDEXER_CHANGE_MIN_INTERVAL_MS",
             &DEFAULT_CHANGE_PASS_MIN_INTERVAL.as_millis().to_string(),
-        )
+        )?
         .parse::<u64>()?,
     );
     if !(MIN_CHANGE_PASS_MIN_INTERVAL..=MAX_CHANGE_PASS_MIN_INTERVAL).contains(&change_pass_min_interval) {
@@ -1345,13 +1360,13 @@ async fn main() -> RuntimeResult<()> {
         env_value(
             "GRAPH_INDEXER_FULL_SWEEP_INTERVAL_MS",
             &DEFAULT_FULL_SWEEP_INTERVAL.as_millis().to_string(),
-        )
+        )?
         .parse::<u64>()?,
     );
     if full_sweep_interval.is_zero() {
         return Err("GRAPH_INDEXER_FULL_SWEEP_INTERVAL_MS must be greater than zero".into());
     }
-    let retain_previous = env_value("GRAPH_INDEXER_RETAIN_PREVIOUS", "1").parse::<usize>()?;
+    let retain_previous = env_value("GRAPH_INDEXER_RETAIN_PREVIOUS", "1")?.parse::<usize>()?;
     let build_mode = IndexBuildMode::from_env()?;
     let planner_statistics = PlannerStatisticsPolicy::from_env()?;
     // Below this many edges the incremental path loses: the full scan rides
@@ -1360,12 +1375,12 @@ async fn main() -> RuntimeResult<()> {
     // reads). Measured in `examples/incremental_index_bench.rs` against
     // MinIO: a 200k-edge graph rebuilt 2x faster full, a 1M-edge graph 3.8x
     // faster incrementally. Tune per deployment cache size.
-    let incremental_min_edges = env_value("GRAPH_INDEXER_INCREMENTAL_MIN_EDGES", "250000").parse::<u64>()?;
-    let scope_concurrency = env_value("GRAPH_INDEXER_SCOPE_CONCURRENCY", &DEFAULT_SCOPE_CONCURRENCY.to_string()).parse::<usize>()?;
+    let incremental_min_edges = env_value("GRAPH_INDEXER_INCREMENTAL_MIN_EDGES", "250000")?.parse::<u64>()?;
+    let scope_concurrency = env_value("GRAPH_INDEXER_SCOPE_CONCURRENCY", &DEFAULT_SCOPE_CONCURRENCY.to_string())?.parse::<usize>()?;
     if !(1..=MAX_SCOPE_CONCURRENCY).contains(&scope_concurrency) {
         return Err(format!("GRAPH_INDEXER_SCOPE_CONCURRENCY must be between 1 and {MAX_SCOPE_CONCURRENCY}").into());
     }
-    let scopes_per_cycle = env_value("GRAPH_INDEXER_SCOPES_PER_CYCLE", &DEFAULT_SCOPES_PER_CYCLE.to_string()).parse::<usize>()?;
+    let scopes_per_cycle = env_value("GRAPH_INDEXER_SCOPES_PER_CYCLE", &DEFAULT_SCOPES_PER_CYCLE.to_string())?.parse::<usize>()?;
     if !(scope_concurrency..=MAX_SCOPES_PER_CYCLE).contains(&scopes_per_cycle) {
         return Err(format!(
             "GRAPH_INDEXER_SCOPES_PER_CYCLE must be between GRAPH_INDEXER_SCOPE_CONCURRENCY ({scope_concurrency}) and {MAX_SCOPES_PER_CYCLE}"
@@ -1375,12 +1390,12 @@ async fn main() -> RuntimeResult<()> {
     let readiness_failure_threshold = env_value(
         "GRAPH_INDEXER_READINESS_FAILURE_THRESHOLD",
         &DEFAULT_READINESS_FAILURE_THRESHOLD.to_string(),
-    )
+    )?
     .parse::<u64>()?;
     if !(1..=MAX_READINESS_FAILURE_THRESHOLD).contains(&readiness_failure_threshold) {
         return Err(format!("GRAPH_INDEXER_READINESS_FAILURE_THRESHOLD must be between 1 and {MAX_READINESS_FAILURE_THRESHOLD}").into());
     }
-    let max_open_scopes = env_value("GRAPH_INDEXER_MAX_OPEN_SCOPES", &DEFAULT_MAX_OPEN_SCOPES.to_string()).parse::<usize>()?;
+    let max_open_scopes = env_value("GRAPH_INDEXER_MAX_OPEN_SCOPES", &DEFAULT_MAX_OPEN_SCOPES.to_string())?.parse::<usize>()?;
     if !(scope_concurrency..=MAX_OPEN_SCOPES).contains(&max_open_scopes) {
         return Err(format!(
             "GRAPH_INDEXER_MAX_OPEN_SCOPES must be between GRAPH_INDEXER_SCOPE_CONCURRENCY ({scope_concurrency}) and {MAX_OPEN_SCOPES}"
@@ -1397,9 +1412,9 @@ async fn main() -> RuntimeResult<()> {
     let max_wal_tail_files = env_value(
         "GRAPH_INDEXER_MAX_TAIL_FILES",
         &GraphLimits::default().max_wal_tail_files.to_string(),
-    )
+    )?
     .parse::<u64>()?;
-    let slatedb_cache_bytes = env_value("GRAPH_SLATE_DB_CACHE_BYTES", &(640usize * 1024 * 1024).to_string()).parse::<usize>()?;
+    let slatedb_cache_bytes = env_value("GRAPH_SLATE_DB_CACHE_BYTES", &(640usize * 1024 * 1024).to_string())?.parse::<usize>()?;
     // Cached readers refresh before every build, and a failed read invalidates
     // the scope and reopens it on the next pass.
     let mut open_options = GraphOpenOptions::follow_latest_reader(max_wal_tail_files, slatedb_cache_bytes);
@@ -1409,9 +1424,9 @@ async fn main() -> RuntimeResult<()> {
     open_options.limits.max_artifact_build_edges = env_value(
         "GRAPH_INDEXER_MAX_ARTIFACT_BUILD_EDGES",
         &GraphLimits::default().max_artifact_build_edges.to_string(),
-    )
+    )?
     .parse::<u64>()?;
-    let admin_addr = env_value("GRAPH_INDEXER_ADMIN_ADDR", "0.0.0.0:9091").parse::<SocketAddr>()?;
+    let admin_addr = env_value("GRAPH_INDEXER_ADMIN_ADDR", "0.0.0.0:9091")?.parse::<SocketAddr>()?;
     let wake_token = read_indexer_wake_token()?;
 
     let metrics = Arc::new(IndexerMetrics::default());
@@ -1484,7 +1499,6 @@ async fn main() -> RuntimeResult<()> {
         planner_statistics_refresh_interval_ms = planner_statistics.min_interval.as_millis() as u64,
         planner_statistics_concurrency = planner_statistics.concurrency,
         planner_statistics_build_timeout_ms = planner_statistics.build_timeout.as_millis() as u64,
-        planner_statistics_max_entries = planner_statistics.limits.max_entries,
         planner_statistics_exact_cap = planner_statistics.limits.exact_entries,
         incremental_min_edges,
         max_wal_tail_files,
@@ -1902,11 +1916,14 @@ async fn run_scope_change_pass(
 
     let runs = futures::stream::iter(grouped)
         .map(|(scope, changes)| async move {
+            // Capture pickup after admission, before coverage checks and processing.
+            let picked_up_at_ms = unix_time_ms();
             let (already_covered, pending) = match partition_scope_changes(scope_directory, &changes).await {
                 Ok(partition) => partition,
                 Err(error) => {
                     return ScopeChangeRun {
                         scope,
+                        picked_up_at_ms,
                         already_covered: Vec::new(),
                         pending: changes,
                         outcome: None,
@@ -1932,6 +1949,7 @@ async fn run_scope_change_pass(
             };
             ScopeChangeRun {
                 scope,
+                picked_up_at_ms,
                 already_covered,
                 pending,
                 outcome,
@@ -1945,6 +1963,7 @@ async fn run_scope_change_pass(
     while let Some(run) = runs.next().await {
         let ScopeChangeRun {
             scope,
+            picked_up_at_ms,
             mut already_covered,
             pending,
             outcome,
@@ -2028,6 +2047,26 @@ async fn run_scope_change_pass(
                 .last_change_lag_ms
                 .store(completed_at.saturating_sub(oldest), Ordering::Relaxed);
             metrics.changed_scopes_processed.fetch_add(1, Ordering::Relaxed);
+            if !already_covered.is_empty() {
+                // Match the lag gauge's wall-clock definition and keep the split additive.
+                let total_ms = completed_at.saturating_sub(oldest);
+                let waiting_ms = picked_up_at_ms.saturating_sub(oldest).min(total_ms);
+                let processing_ms = total_ms - waiting_ms;
+                tracing::info!(
+                    event_name = "indexer_batch_completed",
+                    batch_id = %ulid::Ulid::new(),
+                    hydradb.scope = %scope,
+                    cleared_hints = already_covered.len() as u64,
+                    oldest_hint_created_at_ms = oldest,
+                    picked_up_at_ms,
+                    completed_at_ms = completed_at,
+                    waiting_ms,
+                    processing_ms,
+                    total_ms,
+                    clock_order_valid = oldest <= picked_up_at_ms && picked_up_at_ms <= completed_at,
+                    "indexer hint batch cleared"
+                );
+            }
         }
     }
     metrics.change_notifications_cleared.fetch_add(cleared, Ordering::Relaxed);
@@ -2588,13 +2627,12 @@ async fn run_registered_scope(
         match run_index_cycle(
             &cluster,
             &scope_name,
-            &scope_cache.cells,
+            scope_cache,
             retain_previous,
             build_mode,
             incremental_min_edges,
             &known_covered_sequences,
             &refreshed_sequences,
-            &scope_cache.edge_cap_retries,
             metrics,
             work,
         )
@@ -2869,12 +2907,138 @@ fn planner_statistics_span(scope_name: &str, cell_id: &str, sequence: u64) -> tr
         hydradb.cell_id = %cell_id,
         hydradb.base_sequence = sequence,
         reason = Empty,
+        level = Empty,
         labels = Empty,
         vertex_properties = Empty,
         truncated = Empty,
         hydradb.outcome = Empty,
         error.class = Empty,
     )
+}
+
+/// How counting and publishing one build ended. A timed-out build below
+/// the floor is retried lighter. At the floor the count future (its
+/// snapshot, iterator and accumulated groups) is kept across slices, and a
+/// stalled read gets no further lease extension.
+enum StatisticsAttempt {
+    Published(Box<hydradb::PlannerStatistics>),
+    LostClaim(PlannerStatisticsPublish),
+    RetryLighter,
+    /// The indexer is shutting down: the build stopped where it was.
+    Stopped,
+}
+
+/// Shutdown as running statistics builds see it: a flag to check between
+/// slices, and a wake for a build waiting inside one, so a level-3 scan
+/// stops within the pod's grace period rather than at its slice's end.
+#[derive(Default)]
+struct StatisticsStop {
+    stopping: AtomicBool,
+    wake: Notify,
+}
+
+impl StatisticsStop {
+    fn stop(&self) {
+        self.stopping.store(true, Ordering::Release);
+        self.wake.notify_waiters();
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn count_and_publish_statistics(
+    count: impl std::future::Future<Output = hydradb::Result<hydradb::PlannerStatistics>>,
+    progress: &AtomicU64,
+    publisher: &mut PlannerStatisticsPublisher,
+    policy: PlannerStatisticsPolicy,
+    level: u8,
+    mut deadline: tokio::time::Instant,
+    replace_unreadable: bool,
+    stop: &StatisticsStop,
+) -> Result<hydradb::Result<StatisticsAttempt>, tokio::time::error::Elapsed> {
+    let floor = level == PLANNER_STATISTICS_FLOOR_LEVEL;
+    let reserve = policy.build_timeout / 10;
+    let lease = policy.build_timeout.saturating_mul(2) + PLANNER_STATISTICS_CLAIM_SLACK;
+    let stopped = stop.wake.notified();
+    tokio::pin!(stopped);
+    stopped.as_mut().enable();
+    if stop.is_stopped() {
+        return Ok(Ok(StatisticsAttempt::Stopped));
+    }
+    tokio::pin!(count);
+    // Every wait below gives way to shutdown, store calls included: the
+    // worker joins its builds before it returns, so one stuck renewal or
+    // publish would otherwise hold shutdown until its deadline.
+    if floor {
+        // Preparation may have spent most of the first deadline, and the
+        // no-progress check must not judge a scan that never had a slice:
+        // the count starts with a full one, under a renewed claim.
+        let renewed = tokio::select! {
+            renewed = tokio::time::timeout_at(deadline, publisher.renew(lease)) => renewed?,
+            () = &mut stopped => return Ok(Ok(StatisticsAttempt::Stopped)),
+        };
+        match renewed {
+            Ok(PlannerStatisticsPublish::Published) => {}
+            Ok(lost) => return Ok(Ok(StatisticsAttempt::LostClaim(lost))),
+            Err(error) => return Ok(Err(error)),
+        }
+        deadline = tokio::time::Instant::now() + policy.build_timeout;
+    }
+    let mut previous = 0;
+    let statistics = loop {
+        let slice_end = if floor {
+            deadline.checked_sub(reserve).unwrap_or(deadline)
+        } else {
+            deadline
+        };
+        let slice = tokio::select! {
+            slice = tokio::time::timeout_at(slice_end, &mut count) => slice,
+            () = &mut stopped => return Ok(Ok(StatisticsAttempt::Stopped)),
+        };
+        match slice {
+            Ok(Ok(statistics)) => break statistics,
+            Ok(Err(error)) => return Ok(Err(error)),
+            Err(elapsed) => {
+                let scanned = progress.load(Ordering::Relaxed);
+                if !floor || scanned == previous {
+                    return Err(elapsed);
+                }
+                let renewed = tokio::select! {
+                    renewed = tokio::time::timeout_at(deadline, publisher.renew(lease)) => renewed?,
+                    () = &mut stopped => return Ok(Ok(StatisticsAttempt::Stopped)),
+                };
+                match renewed {
+                    Ok(PlannerStatisticsPublish::Published) => {}
+                    Ok(lost) => return Ok(Ok(StatisticsAttempt::LostClaim(lost))),
+                    Err(error) => return Ok(Err(error)),
+                }
+                tracing::info!(scanned, level, "resuming planner statistics on the pinned snapshot");
+                previous = scanned;
+                deadline = tokio::time::Instant::now() + policy.build_timeout;
+            }
+        }
+    };
+    if statistics.out_of_time {
+        return Ok(Ok(StatisticsAttempt::RetryLighter));
+    }
+    let publish = tokio::time::timeout_at(deadline, async {
+        let outcome = if replace_unreadable {
+            publisher.republish(&statistics).await?
+        } else {
+            publisher.publish(&statistics).await?
+        };
+        Ok(match outcome {
+            PlannerStatisticsPublish::Published => StatisticsAttempt::Published(Box::new(statistics)),
+            lost => StatisticsAttempt::LostClaim(lost),
+        })
+    });
+    tokio::select! {
+        published = publish => published,
+        () = &mut stopped => Ok(Ok(StatisticsAttempt::Stopped)),
+    }
 }
 
 /// Build and publish the planner statistics of `cell_id`, counted from the
@@ -2886,6 +3050,10 @@ fn planner_statistics_span(scope_name: &str, cell_id: &str, sequence: u64) -> tr
 /// Best effort, like generation GC: a failure is logged and counted but never
 /// joins the cycle's failures, because the statistics only inform planning
 /// and readiness must not depend on them. Callers hold a scope permit.
+///
+/// Builds at the cell's recorded sampling level, and returns the level it
+/// ran at and the one the next build should run at when they differ, for
+/// the caller to record.
 #[allow(clippy::too_many_arguments)]
 async fn refresh_planner_statistics(
     scope_cache: &IndexerScopeCache,
@@ -2899,53 +3067,49 @@ async fn refresh_planner_statistics(
     metrics: &IndexerMetrics,
     reason: BuildReason,
     deadline: tokio::time::Instant,
-) -> BuildOutcome {
+    level: u8,
+    stop: &StatisticsStop,
+) -> (BuildOutcome, Option<(u8, u8)>) {
     let policy = scope_cache.planner_statistics;
     let Some(shard) = cluster.shard(cell_id) else {
-        return BuildOutcome::Declined;
+        return (BuildOutcome::Declined, None);
     };
     let key = (scope.clone(), cell_id.to_string());
     let span = planner_statistics_span(scope_name, cell_id, sequence);
     span.record("reason", reason.as_str());
+    span.record("level", level);
     let timer = metrics.time_stage(IndexWorkKind::Statistics, IndexStage::PlannerStatistics);
     let started = Instant::now();
-    // The build stops itself a little before the hard deadline, keeping
-    // what it counted, so the publish still fits inside it.
+    let floor = level == PLANNER_STATISTICS_FLOOR_LEVEL;
+    let reserve = policy.build_timeout / 10;
     let limits = PlannerStatisticsBuildLimits {
-        deadline: Some(deadline.checked_sub(policy.build_timeout / 10).unwrap_or(deadline).into_std()),
+        level,
+        deadline: (!floor).then(|| deadline.checked_sub(reserve).unwrap_or(deadline).into_std()),
         ..policy.limits
     };
-    let result = tokio::time::timeout_at(deadline, async {
-        let statistics = shard.build_planner_statistics_with(cell_id, &limits).await?;
-        // A partial build replaces only an object it covers: nothing, or an
-        // earlier partial build of the same reach, so a cell past its budget
-        // keeps getting fresh counts. It never replaces one that counted more.
-        let narrower = |published: &PlannerStatistics| !statistics.covers(published);
-        if statistics.truncated && !replace_unreadable && shard.read_planner_statistics(cell_id).await?.as_ref().is_some_and(narrower) {
-            return Err(GraphError::AdmissionRejected {
-                operation: "planner_statistics_build",
-                actual: policy.limits.max_entries.saturating_add(1),
-                limit: policy.limits.max_entries,
-            });
-        }
-        let publish = if replace_unreadable {
-            publisher.republish(&statistics).await?
-        } else {
-            publisher.publish(&statistics).await?
-        };
-        Ok::<_, GraphError>((statistics, publish))
-    })
-    .instrument(span.clone())
-    .await;
+    let progress = AtomicU64::new(0);
+    let count = shard.build_planner_statistics_observed(cell_id, &limits, floor.then_some(&progress));
+    let result = count_and_publish_statistics(count, &progress, publisher, policy, level, deadline, replace_unreadable, stop)
+        .instrument(span.clone())
+        .await;
     drop(timer);
+    let end = match &result {
+        Ok(Ok(StatisticsAttempt::RetryLighter)) => Some(BuildEnd::Truncated),
+        Ok(Ok(StatisticsAttempt::Stopped)) => None,
+        Ok(Ok(_)) => Some(BuildEnd::Finished(started.elapsed())),
+        Err(_elapsed) => Some(BuildEnd::TimedOut),
+        Ok(Err(_)) => None,
+    };
+    let next = end.map_or(level, |end| next_level(level, end, policy.build_timeout));
+    // The caller records a changed level: the build may have spent the
+    // deadline, and this future does not outlive it.
+    let changed = (next != level).then_some((level, next));
     let error = match result {
-        Ok(Ok((statistics, PlannerStatisticsPublish::Published))) => {
+        Ok(Ok(StatisticsAttempt::Published(statistics))) => {
             span.record("labels", statistics.labels.len());
             span.record("vertex_properties", statistics.vertex_properties.len());
             span.record("truncated", statistics.truncated);
-            if statistics.truncated {
-                metrics.planner_statistics_builds_too_large.fetch_add(1, Ordering::Relaxed);
-            }
+
             record_success(&span);
             metrics.planner_statistics_published.fetch_add(1, Ordering::Relaxed);
             scope_cache.planner_statistics_headers().insert(
@@ -2957,13 +3121,13 @@ async fn refresh_planner_statistics(
                     failed_at_ms: None,
                 },
             );
-            return BuildOutcome::Published;
+            return (BuildOutcome::Published, changed);
         }
         // Another indexer won: it published a build at least this new while
         // this one ran, or it took the claim over because this one outlived
         // its lease. Nothing of this build is kept, and the header is
         // forgotten so the next due check reads what is current.
-        Ok(Ok((_, outcome @ (PlannerStatisticsPublish::Superseded { .. } | PlannerStatisticsPublish::Fenced)))) => {
+        Ok(Ok(StatisticsAttempt::LostClaim(outcome))) => {
             metrics.planner_statistics_superseded.fetch_add(1, Ordering::Relaxed);
             scope_cache.planner_statistics_headers().remove(&key);
             span.record(semconv::OUTCOME, Outcome::Skipped.as_str());
@@ -2982,20 +3146,29 @@ async fn refresh_planner_statistics(
                     "planner statistics build outlived its claim and was fenced"
                 ),
             }
-            return BuildOutcome::Superseded;
+            // A fenced build no longer holds the cell, so its level is not its own to change.
+            return (BuildOutcome::Superseded, None);
         }
-        Ok(Err(error)) => {
-            if matches!(
-                &error,
-                GraphError::AdmissionRejected {
-                    operation: "planner_statistics_build",
-                    ..
-                }
-            ) {
-                metrics.planner_statistics_builds_too_large.fetch_add(1, Ordering::Relaxed);
-            }
-            error
+        // Out of time below the floor: the published object, if any, stays,
+        // and the worker queues the cell again at the lighter level rather
+        // than leaving it to the next sweep or the refresh interval.
+        Ok(Ok(StatisticsAttempt::RetryLighter)) => {
+            metrics.planner_statistics_builds_too_large.fetch_add(1, Ordering::Relaxed);
+            span.record(semconv::OUTCOME, Outcome::Skipped.as_str());
+            return (BuildOutcome::RetryLighter, changed);
         }
+        Err(_elapsed) if next > level => {
+            metrics.planner_statistics_builds_timed_out.fetch_add(1, Ordering::Relaxed);
+            span.record(semconv::OUTCOME, Outcome::Skipped.as_str());
+            return (BuildOutcome::RetryLighter, changed);
+        }
+        // Shutting down: nothing is published and nothing backs off; the
+        // next process builds the cell at the same level.
+        Ok(Ok(StatisticsAttempt::Stopped)) => {
+            span.record(semconv::OUTCOME, Outcome::Skipped.as_str());
+            return (BuildOutcome::Transient, None);
+        }
+        Ok(Err(error)) => error,
         Err(_elapsed) => {
             metrics.planner_statistics_builds_timed_out.fetch_add(1, Ordering::Relaxed);
             GraphError::AdmissionRejected {
@@ -3017,7 +3190,35 @@ async fn refresh_planner_statistics(
     .with_scope(scope_name)
     .with_cell(cell_id);
     record_failure(&span, &failure);
-    BuildOutcome::Failed
+    (BuildOutcome::Failed, changed)
+}
+
+/// How a statistics build ended, as far as its sampling level cares.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BuildEnd {
+    /// Counted everything, in this long.
+    Finished(Duration),
+    /// The soft deadline stopped it; it kept what it reached.
+    Truncated,
+    /// The hard deadline cut it, publish included.
+    TimedOut,
+}
+
+/// A build that finished in under this share of its timeout runs one level
+/// more exact next time. Each level reads about four times less per
+/// property, so the more exact level should still fit.
+const PLANNER_STATISTICS_LOWER_LEVEL_SHARE: u32 = 5;
+
+/// The level the next build of a cell runs at, after one at `level` ended as
+/// `end`: one lighter when it ran out of time, one more exact when it
+/// finished well inside its timeout, else the same. One step at a time: a
+/// build that ran out cannot tell how much it had left.
+fn next_level(level: u8, end: BuildEnd, build_timeout: Duration) -> u8 {
+    match end {
+        BuildEnd::Truncated | BuildEnd::TimedOut => level.saturating_add(1).min(PLANNER_STATISTICS_FLOOR_LEVEL),
+        BuildEnd::Finished(elapsed) if elapsed <= build_timeout / PLANNER_STATISTICS_LOWER_LEVEL_SHARE => level.saturating_sub(1),
+        BuildEnd::Finished(_) => level,
+    }
 }
 
 /// Why a (scope, cell) is queued for a statistics build.
@@ -3125,6 +3326,7 @@ impl PlannerStatisticsQueue {
 /// permits and none of its run gates, it can never stall a cycle; reading
 /// through a reader of its own, it never races the sweep for the cached one.
 struct PlannerStatisticsWorker {
+    stop: StatisticsStop,
     queue: Mutex<PlannerStatisticsQueue>,
     wake: Arc<Notify>,
     scope_cache: Arc<IndexerScopeCache>,
@@ -3148,6 +3350,7 @@ impl PlannerStatisticsWorker {
         wake: Arc<Notify>,
     ) -> Self {
         Self {
+            stop: StatisticsStop::default(),
             queue: Mutex::new(PlannerStatisticsQueue::default()),
             wake,
             scope_cache,
@@ -3244,7 +3447,11 @@ impl PlannerStatisticsWorker {
         let (scope, cell_id) = key.clone();
         let scope_name = scope.to_string();
         let outcome = self.build_inner(&scope, &cell_id, &scope_name, queued.reason).await;
-        if matches!(outcome, BuildOutcome::Transient | BuildOutcome::Claimed) {
+        let retry = matches!(
+            outcome,
+            BuildOutcome::Transient | BuildOutcome::Claimed | BuildOutcome::RetryLighter
+        );
+        if retry {
             self.record_transient(key.clone(), Instant::now());
         }
         if let Some(request) = &queued.request {
@@ -3252,7 +3459,7 @@ impl PlannerStatisticsWorker {
             // if it still needs one. Only a transient error keeps the marker,
             // and its pickup waits out the retry delay. Another indexer's
             // claim keeps it too: the holder clears it.
-            if !matches!(outcome, BuildOutcome::Transient | BuildOutcome::Claimed) {
+            if !retry {
                 if let Err(error) = self
                     .scope_directory
                     .clear_planner_statistics_requests(std::slice::from_ref(request))
@@ -3270,13 +3477,18 @@ impl PlannerStatisticsWorker {
         let depth = {
             let mut queue = self.lock_queue();
             queue.finish(&key);
+            // The lighter build is due now, not at the next sweep: queue it
+            // again, picked up once the retry delay has passed.
+            if outcome == BuildOutcome::RetryLighter {
+                queue.push(scope, cell_id, queued);
+            }
             queue.depth()
         };
         self.metrics.planner_statistics_queue_depth.store(depth as u64, Ordering::Release);
     }
 
-    /// One deadline covers the whole attempt: opening the cell, claiming
-    /// it, refreshing its reader, the due check, counting and publishing.
+    /// The first deadline includes preparation. Only a progressing floor-level
+    /// count can renew its claim and continue into another bounded slice.
     ///
     /// The build reads through a reader of its own, opened here and closed
     /// after, and takes no run gate: the sweep can refresh, rebuild or close
@@ -3295,11 +3507,17 @@ impl PlannerStatisticsWorker {
         let deadline = tokio::time::Instant::now() + self.policy.build_timeout;
         let _scope_timer = metrics.time_stage(IndexWorkKind::Statistics, IndexStage::ScopeTotal);
         let open_timer = metrics.time_stage(IndexWorkKind::Statistics, IndexStage::ClusterOpen);
-        let opened = tokio::time::timeout_at(deadline, scope_cache.open_cell_reader(scope, cell_id)).await;
+        if !scope_cache.cells.iter().any(|configured| configured == cell_id) {
+            return BuildOutcome::Declined;
+        }
+        let opened = tokio::time::timeout_at(
+            deadline,
+            scope_cache.open_private_reader(scope, cell_id, scope_cache.open_options.clone()),
+        )
+        .await;
         drop(open_timer);
         let cluster = match opened {
-            Ok(Ok(Some(cluster))) => cluster,
-            Ok(Ok(None)) => return BuildOutcome::Declined,
+            Ok(Ok(cluster)) => cluster,
             Ok(Err(error)) => {
                 metrics.open_failures.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(hydradb.scope = %scope_name, error = %error, "planner statistics build could not open the scope");
@@ -3313,26 +3531,28 @@ impl PlannerStatisticsWorker {
         };
         let lease = self.policy.build_timeout.saturating_mul(2) + PLANNER_STATISTICS_CLAIM_SLACK;
         let mut claim: Option<PlannerStatisticsPublisher> = None;
+        let mut protected_reader = None;
+        let mut next_level = None;
         let attempt = tokio::time::timeout_at(deadline, async {
             let Some(shard) = cluster.shard(cell_id) else {
-                return BuildOutcome::Declined;
+                return Err(BuildOutcome::Declined);
             };
             let publisher = match shard.claim_planner_statistics_build(cell_id, &self.owner, lease).await {
                 Ok(Some(publisher)) => claim.insert(publisher),
                 Ok(None) => {
                     metrics.planner_statistics_builds_claimed_elsewhere.fetch_add(1, Ordering::Relaxed);
-                    return BuildOutcome::Claimed;
+                    return Err(BuildOutcome::Claimed);
                 }
                 Err(error) => {
                     tracing::warn!(hydradb.scope = %scope_name, hydradb.cell_id = %cell_id, error = %error, "planner statistics build could not claim the cell");
-                    return BuildOutcome::Transient;
+                    return Err(BuildOutcome::Transient);
                 }
             };
             let sequence = match shard.refresh_storage_sequence(cell_id).await {
                 Ok(sequence) => sequence,
                 Err(error) => {
                     tracing::warn!(hydradb.scope = %scope_name, hydradb.cell_id = %cell_id, error = %error, "planner statistics build could not refresh the cell");
-                    return BuildOutcome::Transient;
+                    return Err(BuildOutcome::Transient);
                 }
             };
             let due = planner_statistics_due_cells(
@@ -3346,26 +3566,52 @@ impl PlannerStatisticsWorker {
             )
             .await;
             let Some(due) = due.first() else {
-                return BuildOutcome::Declined;
+                return Err(BuildOutcome::Declined);
             };
-            refresh_planner_statistics(
-                scope_cache,
-                scope,
-                &cluster,
-                scope_name,
-                cell_id,
-                due.sequence,
-                due.unreadable,
-                publisher,
-                metrics,
-                reason,
-                deadline,
-            )
-            .await
-        })
-        .await;
+            // Claim and due checks need no GC pin. Only the actual count
+            // reads graph rows through a managed reader.
+            let level = match publisher.take_level().await {
+                Ok(Some(level)) => level,
+                Ok(None) => {
+                    metrics.planner_statistics_superseded.fetch_add(1, Ordering::Relaxed);
+                    return Err(BuildOutcome::Superseded);
+                }
+                Err(error) => {
+                    tracing::warn!(hydradb.scope = %scope_name, %cell_id, %error, "planner statistics level is unreadable; building at level 0");
+                    0
+                }
+            };
+            match scope_cache.open_build_reader(scope, cell_id, IndexWorkKind::Statistics).await {
+                Ok(reader) => Ok((due.clone(), reader, level)),
+                Err(error) => {
+                    metrics.open_failures.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(hydradb.scope = %scope_name, %cell_id, %error, "could not open planner statistics build reader");
+                    Err(BuildOutcome::Transient)
+                }
+            }
+        }).await;
         let outcome = match attempt {
-            Ok(outcome) => outcome,
+            Ok(Ok((due, reader, level))) => {
+                let (outcome, changed) = refresh_planner_statistics(
+                    scope_cache,
+                    scope,
+                    protected_reader.insert(reader),
+                    scope_name,
+                    cell_id,
+                    due.sequence,
+                    due.unreadable,
+                    claim.as_mut().expect("prepared build holds a claim"),
+                    metrics,
+                    reason,
+                    deadline,
+                    level,
+                    &self.stop,
+                )
+                .await;
+                next_level = changed;
+                outcome
+            }
+            Ok(Err(outcome)) => outcome,
             // The refresh or due check ran out the deadline before counting
             // began: the same backoff as a build that did.
             Err(_elapsed) => {
@@ -3380,11 +3626,34 @@ impl PlannerStatisticsWorker {
                 BuildOutcome::Failed
             }
         };
-        // The release runs after the deadline, so it gets a bound of its
-        // own: a store that stops answering must not hold the build slot past
-        // it. A claim not given back expires with its lease.
+        // The level and the release run after the deadline, which a build
+        // that ran out of time has spent, so each gets a bound of its own: a
+        // store that stops answering must not hold the build slot past it. A
+        // claim not given back expires with its lease.
+        let bound = self.policy.build_timeout.min(PLANNER_STATISTICS_CLAIM_SLACK);
+        if let (Some((from, level)), Some(publisher)) = (next_level, claim.as_mut()) {
+            match tokio::time::timeout(bound, publisher.record_level(level)).await {
+                Ok(Ok(true)) => {
+                    let counter = if level > from {
+                        &metrics.planner_statistics_levels_raised
+                    } else {
+                        &metrics.planner_statistics_levels_lowered
+                    };
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    tracing::info!(hydradb.scope = %scope_name, hydradb.cell_id = %cell_id, from, to = level, "planner statistics level changed");
+                }
+                Ok(Ok(false)) => {
+                    tracing::info!(hydradb.scope = %scope_name, hydradb.cell_id = %cell_id, level, "a newer claim holds the cell; its planner statistics level stands");
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(hydradb.scope = %scope_name, hydradb.cell_id = %cell_id, error = %error, level, "could not record the planner statistics level");
+                }
+                Err(_elapsed) => {
+                    tracing::warn!(hydradb.scope = %scope_name, hydradb.cell_id = %cell_id, bound_ms = bound.as_millis() as u64, level, "recording the planner statistics level did not finish");
+                }
+            }
+        }
         if let Some(publisher) = claim.take() {
-            let bound = self.policy.build_timeout.min(PLANNER_STATISTICS_CLAIM_SLACK);
             match tokio::time::timeout(bound, publisher.release()).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
@@ -3393,6 +3662,11 @@ impl PlannerStatisticsWorker {
                 Err(_elapsed) => {
                     tracing::warn!(hydradb.scope = %scope_name, hydradb.cell_id = %cell_id, bound_ms = bound.as_millis() as u64, "releasing a planner statistics build claim did not finish; it expires with its lease");
                 }
+            }
+        }
+        if let Some(reader) = protected_reader {
+            if let Err(error) = reader.close().await {
+                scope_cache.record_close_failure(scope, "planner_statistics_build", &error);
             }
         }
         if let Err(error) = cluster.close().await {
@@ -3456,6 +3730,7 @@ impl PlannerStatisticsWorker {
                 _ = tokio::time::sleep_until(deferred.unwrap_or_else(tokio::time::Instant::now)), if deferred.is_some() => {}
             }
         }
+        self.stop.stop();
         while tasks.join_next().await.is_some() {}
     }
 }
@@ -3478,8 +3753,12 @@ enum BuildOutcome {
     Superseded,
     /// Over a cap, or the build or publish failed; the memo backs off.
     Failed,
-    /// The scope could not be opened or refreshed: retried on the next wake.
+    /// The scope could not be opened or refreshed, or the indexer is
+    /// stopping: retried on the next wake.
     Transient,
+    /// Ran out of time below the floor level: queued again at once, at the
+    /// lighter level, and picked up after the retry delay.
+    RetryLighter,
 }
 
 fn start_planner_statistics_worker(
@@ -3616,20 +3895,20 @@ async fn scope_has_data(
 async fn run_index_cycle(
     cluster: &GraphCluster,
     scope: &str,
-    cells: &[String],
+    scope_cache: &IndexerScopeCache,
     retain_previous: usize,
     build_mode: IndexBuildMode,
     incremental_min_edges: u64,
     known_covered_sequences: &BTreeMap<String, u64>,
     refreshed_sequences: &BTreeMap<String, u64>,
-    edge_cap_retries: &EdgeCapRetries,
     metrics: &IndexerMetrics,
     work: IndexWorkKind,
 ) -> Result<IndexCycleOutcome, CycleFailures> {
     let mut failures = CycleFailures::default();
     let mut built_any = false;
     let mut covered_sequences = BTreeMap::new();
-    for cell_id in cells {
+    let edge_cap_retries = &scope_cache.edge_cap_retries;
+    for cell_id in &scope_cache.cells {
         let cell_span = tracing::info_span!(
             "index.cell",
             hydradb.scope = %scope,
@@ -3726,6 +4005,7 @@ async fn run_index_cycle(
 
         let mut cell_failed = false;
         let mut cell_built = false;
+        let build_reader = tokio::sync::OnceCell::new();
         for (edge_type, dirty_sequence) in dirty {
             let edge_span = tracing::info_span!(
                 parent: &cell_span,
@@ -3853,14 +4133,32 @@ async fn run_index_cycle(
                 && current
                     .as_ref()
                     .is_some_and(|generation| generation.edge_count >= incremental_min_edges);
+            // Reuse one protected reader for this cell's dirty types. A clean
+            // cell or a deferred build never creates a checkpoint.
+            let reader = match build_reader
+                .get_or_try_init(|| scope_cache.open_build_reader(cluster.scope(), cell_id, work))
+                .await
+            {
+                Ok(reader) => reader,
+                Err(error) => {
+                    let failure = IndexFailure::kernel("build_reader_open", format!("open build reader for {scope}/{cell_id}"), &error)
+                        .with_scope(scope)
+                        .with_cell(cell_id);
+                    record_failure(&build_span, &failure);
+                    failures.push(failure);
+                    cell_failed = true;
+                    break;
+                }
+            };
             let build_timer = metrics.time_stage(work, IndexStage::ArtifactBuild);
+            let build_shard = reader.shard(cell_id).expect("build reader opened this cell");
             let outcome: Result<(GraphIndexGeneration, GraphIndexBuildPath), GraphError> = if attempt_incremental {
-                shard
+                build_shard
                     .build_graph_index_auto(cell_id, &edge_type)
                     .instrument(build_span.clone())
                     .await
             } else {
-                shard
+                build_shard
                     .build_graph_index(cell_id, &edge_type)
                     .instrument(build_span.clone())
                     .await
@@ -4055,6 +4353,11 @@ async fn run_index_cycle(
             cell_built = true;
         }
 
+        if let Some(reader) = build_reader.into_inner() {
+            if let Err(error) = reader.close().await {
+                scope_cache.record_close_failure(cluster.scope(), "artifact_build", &error);
+            }
+        }
         if cell_failed {
             cell_span.record(semconv::OUTCOME, Outcome::Failed.as_str());
         } else if cell_built {
@@ -4242,6 +4545,10 @@ fn render_metrics(metrics: &IndexerMetrics) -> String {
             "graph_indexer_planner_statistics_builds_timed_out {}\n",
             "# TYPE graph_indexer_planner_statistics_builds_too_large counter\n",
             "graph_indexer_planner_statistics_builds_too_large {}\n",
+            "# TYPE graph_indexer_planner_statistics_levels_raised counter\n",
+            "graph_indexer_planner_statistics_levels_raised {}\n",
+            "# TYPE graph_indexer_planner_statistics_levels_lowered counter\n",
+            "graph_indexer_planner_statistics_levels_lowered {}\n",
             "# TYPE graph_indexer_planner_statistics_superseded counter\n",
             "graph_indexer_planner_statistics_superseded {}\n",
             "# TYPE graph_indexer_planner_statistics_builds_claimed_elsewhere counter\n",
@@ -4282,6 +4589,8 @@ fn render_metrics(metrics: &IndexerMetrics) -> String {
         metrics.planner_statistics_queue_depth.load(Ordering::Acquire),
         metrics.planner_statistics_builds_timed_out.load(Ordering::Relaxed),
         metrics.planner_statistics_builds_too_large.load(Ordering::Relaxed),
+        metrics.planner_statistics_levels_raised.load(Ordering::Relaxed),
+        metrics.planner_statistics_levels_lowered.load(Ordering::Relaxed),
         metrics.planner_statistics_superseded.load(Ordering::Relaxed),
         metrics.planner_statistics_builds_claimed_elsewhere.load(Ordering::Relaxed),
     ));
@@ -4385,16 +4694,34 @@ fn unix_time_ms() -> u64 {
 }
 
 fn graph_scope() -> RuntimeResult<GraphScope> {
-    let namespace = NamespacePath::parse(&env_value("GRAPH_NAMESPACE", "default"))?;
-    Ok(GraphScope::new(namespace, GraphId::new(env_value("GRAPH_ID", "default"))?))
+    let namespace = NamespacePath::parse(&env_value("GRAPH_NAMESPACE", "default")?)?;
+    Ok(GraphScope::new(namespace, GraphId::new(env_value("GRAPH_ID", "default")?)?))
 }
 
-fn env_value(name: &str, default: &str) -> String {
-    std::env::var(name).unwrap_or_else(|_| default.to_string())
+fn env_value(name: &str, default: &str) -> RuntimeResult<String> {
+    resolve_env_value(name, std::env::var(name), default)
+}
+
+/// Trims the value and treats empty as unset, as `graph-node` does. Split from
+/// [`env_value`] so the rule is testable without mutating process environment,
+/// which no parallel test may do.
+fn resolve_env_value(name: &str, raw: Result<String, VarError>, default: &str) -> RuntimeResult<String> {
+    match raw {
+        Ok(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                Ok(default.to_string())
+            } else {
+                Ok(trimmed.to_string())
+            }
+        }
+        Err(VarError::NotPresent) => Ok(default.to_string()),
+        Err(VarError::NotUnicode(_)) => Err(format!("{name} must be valid UTF-8").into()),
+    }
 }
 
 fn read_indexer_wake_token() -> RuntimeResult<String> {
-    let path = env_value("GRAPH_AUTH_TOKEN_FILE", "/var/run/secrets/slatedb-graph/auth-token");
+    let path = env_value("GRAPH_AUTH_TOKEN_FILE", "/var/run/secrets/slatedb-graph/auth-token")?;
     let token = std::fs::read_to_string(&path)?.trim().to_string();
     if token.len() < 32 || token.eq_ignore_ascii_case("change-me") {
         return Err(format!("GRAPH_AUTH_TOKEN_FILE {path} must contain at least 32 non-placeholder characters").into());
@@ -4424,7 +4751,7 @@ impl IndexBuildMode {
     const VAR: &'static str = "GRAPH_INDEXER_BUILD_MODE";
 
     fn from_env() -> RuntimeResult<Self> {
-        Self::parse(&env_value(Self::VAR, "full"))
+        Self::parse(&env_value(Self::VAR, "full")?)
     }
 
     /// Split from [`Self::from_env`] so the accepted spellings are testable
@@ -4478,7 +4805,6 @@ impl PlannerStatisticsPolicy {
     const INTERVAL_VAR: &'static str = "GRAPH_PLANNER_STATISTICS_REFRESH_INTERVAL_MS";
     const CONCURRENCY_VAR: &'static str = "GRAPH_PLANNER_STATISTICS_CONCURRENCY";
     const TIMEOUT_VAR: &'static str = "GRAPH_PLANNER_STATISTICS_BUILD_TIMEOUT_MS";
-    const MAX_ENTRIES_VAR: &'static str = "GRAPH_PLANNER_STATISTICS_MAX_ENTRIES";
     const EXACT_CAP_VAR: &'static str = "GRAPH_PLANNER_STATISTICS_EXACT_CAP";
     const DEFAULT_INTERVAL: Duration = Duration::from_secs(30 * 60);
     const DEFAULT_CONCURRENCY: usize = 2;
@@ -4487,18 +4813,17 @@ impl PlannerStatisticsPolicy {
     fn from_env() -> RuntimeResult<Self> {
         let defaults = PlannerStatisticsBuildLimits::default();
         Self::parse(
-            &env_value(Self::VAR, "false"),
-            &env_value(Self::INTERVAL_VAR, &Self::DEFAULT_INTERVAL.as_millis().to_string()),
+            &env_value(Self::VAR, "false")?,
+            &env_value(Self::INTERVAL_VAR, &Self::DEFAULT_INTERVAL.as_millis().to_string())?,
         )?
         .with_build_settings(
-            &env_value(Self::CONCURRENCY_VAR, &Self::DEFAULT_CONCURRENCY.to_string()),
-            &env_value(Self::TIMEOUT_VAR, &Self::DEFAULT_BUILD_TIMEOUT.as_millis().to_string()),
-            &env_value(Self::MAX_ENTRIES_VAR, &defaults.max_entries.to_string()),
-            &env_value(Self::EXACT_CAP_VAR, &defaults.exact_entries.to_string()),
+            &env_value(Self::CONCURRENCY_VAR, &Self::DEFAULT_CONCURRENCY.to_string())?,
+            &env_value(Self::TIMEOUT_VAR, &Self::DEFAULT_BUILD_TIMEOUT.as_millis().to_string())?,
+            &env_value(Self::EXACT_CAP_VAR, &defaults.exact_entries.to_string())?,
         )
     }
 
-    fn with_build_settings(mut self, concurrency: &str, timeout_ms: &str, max_entries: &str, exact_cap: &str) -> RuntimeResult<Self> {
+    fn with_build_settings(mut self, concurrency: &str, timeout_ms: &str, exact_cap: &str) -> RuntimeResult<Self> {
         let positive = |name: &str, value: &str| -> RuntimeResult<u64> {
             let parsed = value
                 .trim()
@@ -4515,7 +4840,6 @@ impl PlannerStatisticsPolicy {
         }
         self.concurrency = concurrency;
         self.build_timeout = Duration::from_millis(positive(Self::TIMEOUT_VAR, timeout_ms)?);
-        self.limits.max_entries = positive(Self::MAX_ENTRIES_VAR, max_entries)?;
         self.limits.exact_entries = positive(Self::EXACT_CAP_VAR, exact_cap)?;
         Ok(self)
     }

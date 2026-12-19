@@ -514,6 +514,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "async-lock"
+version = "3.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0876700b0d007ad25d5508865a4259c3af9af6d296bf663a0d586d0bc3369f6f"
+dependencies = [
+ "event-listener",
+ "event-listener-strategy",
+ "pin-project-lite",
+]
+
+[[package]]
 name = "async-stream"
 version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1490,6 +1501,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ctor"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67773048316103656a637612c4a62477603b777d91d9c62ff2290f9cde178fdb"
+dependencies = [
+ "ctor-proc-macro",
+ "dtor",
+]
+
+[[package]]
+name = "ctor-proc-macro"
+version = "0.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e2931af7e13dc045d8e9d26afccc6fa115d64e115c9c84b1166288b46f6782c2"
+
+[[package]]
 name = "daemonix"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2421,6 +2448,21 @@ name = "dtoa"
 version = "1.0.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4c3cf4824e2d5f025c7b531afcb2325364084a16806f6d47fbc1f5fbd9960590"
+
+[[package]]
+name = "dtor"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "404d02eeb088a82cfd873006cb713fe411306c7d182c344905e101fb1167d301"
+dependencies = [
+ "dtor-proc-macro",
+]
+
+[[package]]
+name = "dtor-proc-macro"
+version = "0.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f678cf4a922c215c63e0de95eb1ff08a958a81d47e485cf9da1e27bf6305cfa5"
 
 [[package]]
 name = "dunce"
@@ -3395,7 +3437,7 @@ dependencies = [
 
 [[package]]
 name = "hydradb"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "arc-swap",
  "arrow-array",
@@ -3418,6 +3460,7 @@ dependencies = [
  "hydradb-cypher-ast",
  "hydradb-cypher-df",
  "hydradb-cypher-engine",
+ "hydradb-cypher-numeric",
  "hydradb-cypher-parser-antlr",
  "hydradb-cypher-tck-harness",
  "hydradb-graph-datafusion",
@@ -3436,6 +3479,8 @@ dependencies = [
  "libcypher-parser-sys",
  "pprof",
  "prometheus",
+ "proptest",
+ "rand 0.10.3",
  "rcgen",
  "reqwest",
  "rustls-pemfile",
@@ -3445,14 +3490,17 @@ dependencies = [
  "sha2",
  "slatedb",
  "slatedb-common",
+ "slatedb-dst",
  "subtle",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tokio-rustls",
+ "tower-http",
  "tracing",
  "tracing-subscriber",
  "ulid",
+ "unicode-general-category",
 ]
 
 [[package]]
@@ -3520,11 +3568,20 @@ dependencies = [
  "futures",
  "hydradb-cypher-ast",
  "hydradb-cypher-date",
+ "hydradb-cypher-numeric",
  "hydradb-cypher-parser-antlr",
  "indexmap 2.14.0",
+ "proptest",
  "thiserror 2.0.18",
  "tokio",
  "unicode-normalization",
+]
+
+[[package]]
+name = "hydradb-cypher-numeric"
+version = "0.1.0"
+dependencies = [
+ "proptest",
 ]
 
 [[package]]
@@ -3554,10 +3611,12 @@ dependencies = [
  "async-trait",
  "datafusion",
  "futures",
+ "hydradb-cypher-numeric",
  "hydradb-graph-plan",
  "hydradb-graph-provider",
  "hydradb-graph-types",
  "sha2",
+ "tokio",
 ]
 
 [[package]]
@@ -3601,6 +3660,7 @@ dependencies = [
  "hydradb-placement",
  "hydradb-protocol",
  "hydradb-scope",
+ "proptest",
  "serde",
  "serde_json",
  "sha2",
@@ -3621,6 +3681,7 @@ dependencies = [
  "arrow-schema",
  "chrono",
  "hydradb-cypher-date",
+ "hydradb-cypher-numeric",
  "proptest",
  "thiserror 2.0.18",
 ]
@@ -3660,6 +3721,7 @@ version = "0.1.0"
 dependencies = [
  "hydradb-pg-graph-core",
  "hydradb-pg-graph-csr",
+ "proptest",
  "serde",
  "serde_json",
 ]
@@ -3700,6 +3762,123 @@ dependencies = [
 ]
 
 [[package]]
+name = "hydradb-proxy"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytesize",
+ "clap 4.6.6",
+ "form_urlencoded",
+ "http",
+ "hydradb-proxy-bolt",
+ "hydradb-proxy-core",
+ "hydradb-proxy-http",
+ "hydradb-proxy-k8s",
+ "hydradb-proxy-topology",
+ "hydradb-scope",
+ "mimalloc",
+ "nix 0.31.3",
+ "pingora-core",
+ "pingora-proxy",
+ "prometheus",
+ "reqwest",
+ "rustls-pemfile",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "hydradb-proxy-bolt"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "deadpool",
+ "hydradb-protocol",
+ "hydradb-proxy-core",
+ "hydradb-proxy-types",
+ "hydradb-scope",
+ "prometheus",
+ "subtle",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "hydradb-proxy-core"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "hydradb-placement",
+ "hydradb-proxy-types",
+ "hydradb-scope",
+ "moka",
+ "prometheus",
+ "smallvec",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "hydradb-proxy-http"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "hydradb-protocol",
+ "hydradb-proxy-core",
+ "hydradb-proxy-types",
+ "hydradb-scope",
+ "matchit",
+ "mimalloc",
+ "moka",
+ "percent-encoding",
+ "pingora-core",
+ "pingora-error",
+ "pingora-http",
+ "pingora-proxy",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "hydradb-proxy-k8s"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "hydradb-proxy-topology",
+ "k8s-openapi",
+ "kube",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "hydradb-proxy-topology"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "hydradb-placement",
+ "hydradb-proxy-types",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "hydradb-proxy-types"
+version = "0.1.0"
+dependencies = [
+ "compact_str",
+ "hydradb-scope",
+]
+
+[[package]]
 name = "hydradb-query-telemetry"
 version = "0.1.0"
 dependencies = [
@@ -3725,7 +3904,7 @@ dependencies = [
 
 [[package]]
 name = "hydradb-telemetry"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "opentelemetry",
@@ -4575,6 +4754,15 @@ dependencies = [
 
 [[package]]
 name = "lz4_flex"
+version = "0.11.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13591d77a9b6d941f7e6fcade7f9dfd9e801308752bde50c0a9bb5852778c22c"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
+name = "lz4_flex"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7ef0d4ed8669f8f8826eb00dc878084aa8f253506c4fd5e8f58f5bce72ddb97e"
@@ -4945,10 +5133,13 @@ version = "0.12.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4293f18e7567a1caf3c584855554377025c65e0aa445344d04171f5ad63d19b9"
 dependencies = [
+ "async-lock",
  "crossbeam-channel",
  "crossbeam-epoch",
  "crossbeam-utils",
  "equivalent",
+ "event-listener",
+ "futures-util",
  "parking_lot",
  "portable-atomic",
  "smallvec",
@@ -5205,6 +5396,7 @@ dependencies = [
  "futures-util",
  "http",
  "http-body-util",
+ "httparse",
  "humantime 2.4.0",
  "hyper",
  "itertools 0.15.0",
@@ -6379,6 +6571,17 @@ dependencies = [
 
 [[package]]
 name = "rand"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65c9fb96cbc91e3478eaae79a69fcd3f1ae4ad052e471fe6732fff548984b4af"
+dependencies = [
+ "chacha20",
+ "getrandom 0.4.3",
+ "rand_core 0.10.1",
+]
+
+[[package]]
+name = "rand"
 version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e058c7de0b26af77780c769414d6257830bb240f3c38477dbc2c16e5f54d6d4c"
@@ -6396,17 +6599,6 @@ checksum = "b9ef1d0d795eb7d84685bca4f72f3649f064e6641543d3a8c415898726a57b41"
 dependencies = [
  "rand_chacha 0.9.0",
  "rand_core 0.9.5",
-]
-
-[[package]]
-name = "rand"
-version = "0.10.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65c9fb96cbc91e3478eaae79a69fcd3f1ae4ad052e471fe6732fff548984b4af"
-dependencies = [
- "chacha20",
- "getrandom 0.4.3",
- "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -6431,6 +6623,12 @@ dependencies = [
 
 [[package]]
 name = "rand_core"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
+
+[[package]]
+name = "rand_core"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
@@ -6446,12 +6644,6 @@ checksum = "76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c"
 dependencies = [
  "getrandom 0.3.4",
 ]
-
-[[package]]
-name = "rand_core"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
 name = "rand_pcg"
@@ -7469,7 +7661,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 [[package]]
 name = "slatedb"
 version = "0.18.1"
-source = "git+https://github.com/hydra-db/slatedb.git?rev=93239f30166ddc7fffd5a76f049cef0740bdb005#93239f30166ddc7fffd5a76f049cef0740bdb005"
+source = "git+https://github.com/hydra-db/slatedb.git?rev=dc109d0db774f8220366e9a766dccd3f4a335f05#dc109d0db774f8220366e9a766dccd3f4a335f05"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -7485,10 +7677,13 @@ dependencies = [
  "fail-parallel",
  "figment",
  "flatbuffers",
+ "flate2",
  "foyer",
  "futures",
  "log",
  "lru",
+ "lz4_flex 0.11.7",
+ "moka",
  "object_store 0.14.2",
  "ouroboros",
  "parking_lot",
@@ -7500,6 +7695,7 @@ dependencies = [
  "slatedb-mirror",
  "slatedb-txn-obj",
  "smallvec",
+ "snap",
  "sysinfo",
  "thiserror 1.0.69",
  "tokio",
@@ -7515,7 +7711,7 @@ dependencies = [
 [[package]]
 name = "slatedb-common"
 version = "0.18.1"
-source = "git+https://github.com/hydra-db/slatedb.git?rev=93239f30166ddc7fffd5a76f049cef0740bdb005#93239f30166ddc7fffd5a76f049cef0740bdb005"
+source = "git+https://github.com/hydra-db/slatedb.git?rev=dc109d0db774f8220366e9a766dccd3f4a335f05#dc109d0db774f8220366e9a766dccd3f4a335f05"
 dependencies = [
  "async-trait",
  "bytes",
@@ -7532,9 +7728,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "slatedb-dst"
+version = "0.18.1"
+source = "git+https://github.com/hydra-db/slatedb.git?rev=dc109d0db774f8220366e9a766dccd3f4a335f05#dc109d0db774f8220366e9a766dccd3f4a335f05"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "chrono",
+ "ctor",
+ "fail-parallel",
+ "futures",
+ "log",
+ "object_store 0.14.2",
+ "parking_lot",
+ "rand 0.10.3",
+ "slatedb",
+ "slatedb-common",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "walkdir",
+]
+
+[[package]]
 name = "slatedb-mirror"
 version = "0.18.1"
-source = "git+https://github.com/hydra-db/slatedb.git?rev=93239f30166ddc7fffd5a76f049cef0740bdb005#93239f30166ddc7fffd5a76f049cef0740bdb005"
+source = "git+https://github.com/hydra-db/slatedb.git?rev=dc109d0db774f8220366e9a766dccd3f4a335f05#dc109d0db774f8220366e9a766dccd3f4a335f05"
 dependencies = [
  "async-trait",
  "backon",
@@ -7557,7 +7778,7 @@ dependencies = [
 [[package]]
 name = "slatedb-txn-obj"
 version = "0.18.1"
-source = "git+https://github.com/hydra-db/slatedb.git?rev=93239f30166ddc7fffd5a76f049cef0740bdb005#93239f30166ddc7fffd5a76f049cef0740bdb005"
+source = "git+https://github.com/hydra-db/slatedb.git?rev=dc109d0db774f8220366e9a766dccd3f4a335f05#dc109d0db774f8220366e9a766dccd3f4a335f05"
 dependencies = [
  "async-trait",
  "bytes",
@@ -7587,6 +7808,12 @@ name = "smawk"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8e2fb0f499abb4d162f2bedad68f5ef91a1682b5a03596ddb67efd37768d100"
+
+[[package]]
+name = "snap"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
 
 [[package]]
 name = "socket2"
@@ -7634,15 +7861,15 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "strsim"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ea5119cdb4c55b55d432abb513a0429384878c15dde60cc77b1c99de1a95a6a"
-
-[[package]]
-name = "strsim"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
+
+[[package]]
+name = "strsim"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ea5119cdb4c55b55d432abb513a0429384878c15dde60cc77b1c99de1a95a6a"
 
 [[package]]
 name = "strum"
@@ -8284,123 +8511,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
-name = "turbolay-proxy"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytesize",
- "clap 4.6.6",
- "form_urlencoded",
- "http",
- "hydradb-scope",
- "mimalloc",
- "nix 0.31.3",
- "pingora-core",
- "pingora-proxy",
- "prometheus",
- "reqwest",
- "rustls-pemfile",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-rustls",
- "tracing",
- "tracing-subscriber",
- "turbolay-proxy-bolt",
- "turbolay-proxy-core",
- "turbolay-proxy-http",
- "turbolay-proxy-k8s",
- "turbolay-proxy-topology",
-]
-
-[[package]]
-name = "turbolay-proxy-bolt"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "deadpool",
- "hydradb-protocol",
- "hydradb-scope",
- "prometheus",
- "subtle",
- "tokio",
- "tracing",
- "turbolay-proxy-core",
- "turbolay-proxy-types",
-]
-
-[[package]]
-name = "turbolay-proxy-core"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "hydradb-placement",
- "hydradb-scope",
- "moka",
- "prometheus",
- "smallvec",
- "tokio",
- "tracing",
- "turbolay-proxy-types",
-]
-
-[[package]]
-name = "turbolay-proxy-http"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "hydradb-protocol",
- "hydradb-scope",
- "matchit",
- "mimalloc",
- "moka",
- "percent-encoding",
- "pingora-core",
- "pingora-error",
- "pingora-http",
- "pingora-proxy",
- "serde_json",
- "tokio",
- "tracing",
- "turbolay-proxy-core",
- "turbolay-proxy-types",
-]
-
-[[package]]
-name = "turbolay-proxy-k8s"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures",
- "k8s-openapi",
- "kube",
- "tokio",
- "tracing",
- "turbolay-proxy-topology",
-]
-
-[[package]]
-name = "turbolay-proxy-topology"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "hydradb-placement",
- "tempfile",
- "tokio",
- "tracing",
- "turbolay-proxy-types",
-]
-
-[[package]]
-name = "turbolay-proxy-types"
-version = "0.1.0"
-dependencies = [
- "compact_str",
- "hydradb-scope",
-]
-
-[[package]]
 name = "twox-hash"
 version = "2.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8554,6 +8664,12 @@ name = "unicode-casing"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "061dbb8cc7f108532b6087a0065eff575e892a4bcb503dc57323a197457cc202"
+
+[[package]]
+name = "unicode-general-category"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eab1e2c61f9441613aca1a1c88803bb36df292990aada6abb5133b9b532e07ec"
 
 [[package]]
 name = "unicode-ident"

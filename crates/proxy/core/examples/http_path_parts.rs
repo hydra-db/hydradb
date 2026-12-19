@@ -1,14 +1,14 @@
 //! The HTTP adapter's per request path, one step at a time, single thread.
 //! Shows which step of `decision_bench`'s `http_request_path` costs what.
 //!
-//! `cargo run --release -p turbolay-proxy-core --example http_path_parts`
+//! `cargo run --release -p hydradb-proxy-core --example http_path_parts`
 
 use std::sync::Arc;
 use std::time::Instant;
 
-use hydradb_scope::GraphScope;
-use turbolay_proxy_core::types::{Access, NodeId, NodeInfo, Operation, Protocol, Roles, RouteKey, RouteSnapshot};
-use turbolay_proxy_core::{ReadPolicy, RendezvousPlacement, RouteOutcome, Router, RouterConfig};
+use hydradb_proxy_core::types::{Access, NodeId, NodeInfo, Operation, Protocol, Roles, RouteKey, RouteSnapshot};
+use hydradb_proxy_core::{ReadPolicy, RendezvousPlacement, RouteOutcome, Router, RouterConfig};
+use hydradb_scope::{GraphScope, NamespacePath};
 
 const N: usize = 1_000_000;
 
@@ -47,7 +47,7 @@ fn main() {
     let headers: Vec<String> = (0..4096).map(|tenant| format!("hydradb/dGVuYW50LT{tenant}")).collect();
     let scopes: Vec<GraphScope> = headers
         .iter()
-        .map(|header| hydradb_scope::http::http_graph_scope(Some(header), "knowledge", false).unwrap())
+        .map(|header| hydradb_scope::http::http_graph_scope(NamespacePath::parse(header).unwrap(), "knowledge").unwrap())
         .collect();
     let keys: Vec<RouteKey> = scopes.iter().map(|scope| RouteKey::new(scope, "cell-0").unwrap()).collect();
     let read = Operation {
@@ -62,7 +62,7 @@ fn main() {
     let target = NodeId::new("graph-node-1");
 
     time("scope_parse", |i| {
-        hydradb_scope::http::http_graph_scope(Some(&headers[i % 4096]), "knowledge", false).unwrap()
+        hydradb_scope::http::http_graph_scope(NamespacePath::parse(&headers[i % 4096]).unwrap(), "knowledge").unwrap()
     });
     time("route_key", |i| RouteKey::new(&scopes[i % 4096], "cell-0").unwrap());
     time("route_key_clone", |i| keys[i % 4096].clone());

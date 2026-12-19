@@ -6,7 +6,9 @@
 //! sampler and the reading costs two small file reads. A value the platform
 //! cannot provide is absent from both, never zero.
 
-use crate::admin::memory_sampler::RuntimeGauges;
+type Value = fn(&RuntimeGauges) -> Option<u64>;
+
+use crate::metrics::runtime::RuntimeGauges;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Kind {
@@ -28,7 +30,7 @@ struct Row {
     #[cfg_attr(not(feature = "otlp"), allow(dead_code))]
     gauge_unit: &'static str,
     kind: Kind,
-    value: fn(&RuntimeGauges) -> Option<u64>,
+    value: Value,
 }
 
 const ROWS: [Row; 7] = [
@@ -116,8 +118,7 @@ enum Instrument {
 #[cfg(feature = "otlp")]
 #[derive(Debug)]
 pub(super) struct Instruments {
-    #[allow(clippy::type_complexity)]
-    rows: Vec<(Instrument, fn(&RuntimeGauges) -> Option<u64>)>,
+    rows: Vec<(Instrument, Value)>,
 }
 
 #[cfg(feature = "otlp")]

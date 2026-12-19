@@ -14,6 +14,7 @@ pub mod numeric;
 mod path_factor;
 mod query;
 mod status;
+pub mod string;
 mod value_type;
 
 pub use dialect::{CypherDialect, CypherVersion};

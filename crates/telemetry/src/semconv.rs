@@ -83,6 +83,9 @@ pub const EDGE_TYPE: &str = "hydradb.edge_type";
 /// on the instance name.
 pub const CYPHER_ENGINE: &str = "hydradb.cypher_engine";
 
+/// Expansion lookup path: `csc`, `adjacency`, `seek`, or `page`.
+pub const EXPANSION_PATH: &str = "hydradb.query.expansion.path";
+
 /// Query shape hash with parameters elided. Never the query text.
 pub const QUERY_FINGERPRINT: &str = "hydradb.query.fingerprint";
 
@@ -344,6 +347,9 @@ impl std::fmt::Display for MetricLabel {
 /// [`CELL_ID`] as a metric dimension. Bounded per node by `GRAPH_CELLS`.
 pub const L_CELL_ID: MetricLabel = MetricLabel(CELL_ID);
 
+/// [`EXPANSION_PATH`] as a metric dimension. Four fixed execution paths.
+pub const L_EXPANSION_PATH: MetricLabel = MetricLabel(EXPANSION_PATH);
+
 /// [`EDGE_TYPE`] as a metric dimension. Bounded by the tenant's schema.
 ///
 /// Note that the *product* `cell_id × edge_type` is what a per-shard series
@@ -420,6 +426,7 @@ pub const L_LE: MetricLabel = MetricLabel(LE);
 /// [`SPAN_ONLY_KEYS`]; together they partition [`ALL_REGISTRY_KEYS`].
 pub const METRIC_LABELS: &[MetricLabel] = &[
     L_CELL_ID,
+    L_EXPANSION_PATH,
     L_EDGE_TYPE,
     L_CYPHER_ENGINE,
     L_KERNEL,
@@ -472,6 +479,7 @@ pub const ALL_HYDRADB_KEYS: &[&str] = &[
     MEMORY_STAGE,
     SCOPE,
     CELL_ID,
+    EXPANSION_PATH,
     NODE_ID,
     READ_EPOCH,
     COMMIT_EPOCH,
@@ -520,6 +528,7 @@ pub const ALL_REGISTRY_KEYS: &[&str] = &[
     MEMORY_STAGE,
     SCOPE,
     CELL_ID,
+    EXPANSION_PATH,
     NODE_ID,
     READ_EPOCH,
     COMMIT_EPOCH,

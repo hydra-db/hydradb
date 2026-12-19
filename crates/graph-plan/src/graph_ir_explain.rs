@@ -22,7 +22,7 @@ fn render(plan: &GraphIr, depth: usize, output: &mut String) {
             );
             render_optional_input(input.as_deref(), depth, output);
         }
-        RelationshipScan { input, binding, types } => {
+        RelationshipScan { input, binding, types, .. } => {
             line(
                 output,
                 depth,
@@ -179,15 +179,44 @@ fn render(plan: &GraphIr, depth: usize, output: &mut String) {
             group_by,
             aggregates,
         } => {
-            line(
-                output,
-                depth,
-                &format!("Aggregation(groups={}, aggregates={})", group_by.len(), aggregates.len()),
-            );
+            let groups = group_by
+                .iter()
+                .map(|group| match &group.alias {
+                    Some(alias) => format!("{:?} AS {}", group.expression, alias.symbol),
+                    None => format!("{:?}", group.expression),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let aggregates = aggregates
+                .iter()
+                .map(|call| {
+                    let distinct = if call.distinct { "DISTINCT " } else { "" };
+                    let argument = call
+                        .argument
+                        .as_ref()
+                        .map_or_else(|| "*".to_owned(), |argument| format!("{argument:?}"));
+                    format!("{:?}({distinct}{argument}) AS {}", call.function, call.output.symbol)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            line(output, depth, &format!("Aggregation(groups=[{groups}], aggregates=[{aggregates}])"));
             render_child("input", input, depth, output);
         }
         Sort { input, keys } => {
-            line(output, depth, &format!("Sort(keys={})", keys.len()));
+            let keys = keys
+                .iter()
+                .map(|key| {
+                    let direction = if key.ascending { "ASC" } else { "DESC" };
+                    let nulls = match key.nulls_first {
+                        Some(true) => " NULLS FIRST",
+                        Some(false) => " NULLS LAST",
+                        None => "",
+                    };
+                    format!("{:?} {direction}{nulls}", key.expression)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            line(output, depth, &format!("Sort(keys=[{keys}])"));
             render_child("input", input, depth, output);
         }
         Window { input, calls } => {

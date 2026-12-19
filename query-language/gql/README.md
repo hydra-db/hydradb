@@ -35,8 +35,9 @@ used only to keep Cypher behaviour that already works from changing.
 - **Property value types:**
   - STRING
   - BOOLEAN
-  - INTEGER: 64-bit signed. An arithmetic result or sum outside that range
-    raises `22003`. Integer literals may also use the UINT64 range:
+  - INTEGER: 64-bit signed. An arithmetic result outside that range
+    raises `22003`; a final integer `SUM` outside it becomes FLOAT (N7 in
+    [`deviations.md`](deviations.md)). Integer literals may also use the UINT64 range:
     decimal literals accept at most 20 digits, and integer literal values
     may range from -2^63 through 2^64 - 1. A literal outside the supported
     exact range raises `42000`.
@@ -154,7 +155,7 @@ The engine runs one language, GQL and Cypher 25 together.
 [`deviations.md`](deviations.md) lists every difference and the decision for
 each; in short:
 
-- **Five non-conformances.** A conforming GQL query gets another answer,
+- **Six non-conformances.** A conforming GQL query gets another answer,
   kept because Cypher users rely on it (§24.5.3):
 
   | Conforming query | GQL | The engine |
@@ -163,6 +164,7 @@ each; in short:
   | `DISTINCT`, `UNION`, `EXCEPT` or `INTERSECT` over values that cannot be compared | `22G04` | The values are distinct |
   | `MAX` or `MIN` over values that cannot be compared | `22G04` | The extreme in the engine's order of types (US007) |
   | `sum()` over no values | Null | `0` |
+  | A final integer `sum()` outside signed 64-bit INTEGER | `22003` | FLOAT |
   | Items that do not aggregate beside ones that do, with no `GROUP BY`, e.g. `RETURN i.kind AS k, count(*) AS c` | Not grouped by `k` | One row per `k` (Cypher's implicit grouping) |
 
   And one GQLSTATUS detail: a runtime-incomparable `TRIM` character raises
@@ -244,7 +246,7 @@ Neo4j's `stDev` answers `0`.
 | Text that does not parse | `42001` |
 | A name that is not in scope, or a parameter the request did not supply | `42002`, with `INVALID_REFERENCE` in the diagnostic record |
 | A Syntax Rule violation, e.g. two result columns with one name, `RETURN *` with nothing in scope or with `GROUP BY`, an aggregate outside a projection item or inside another aggregate, a node and an edge variable with one name, `UNION` arms with different columns, a literal outside its type, a property of a property | `42000` |
-| An INTEGER result outside 64 bits, float overflow, `EXP` overflow | `22003` |
+| An INTEGER arithmetic result outside 64 bits, float overflow, `EXP` overflow | `22003` |
 | Division or `MOD` by zero | `22012` |
 | `LEFT`/`RIGHT` with a negative length | `22011` |
 | A `TRIM` character that is not one character | `22027` |

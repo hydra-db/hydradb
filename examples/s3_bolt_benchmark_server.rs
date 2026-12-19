@@ -3,9 +3,9 @@ use std::time::Duration;
 
 use hydradb::{
     object_store_from_env, BoltServerConfig, ClientBoltServer, ClientQueryService, ClientQueryServiceConfig, ClientQueryTarget,
-    GraphBackpressurePolicy, GraphCacheConfig, GraphCachePolicy, GraphIndexPolicy, GraphLimits, GraphOpenOptions, GraphScope,
-    ObjectStoreNodeDirectory, PlacementConfig, PlacementView, QueryTransportAction, QueryTransportScopeGrant, RoutedGraphCluster,
-    StaticClientDatabaseResolver, StaticQueryTransportScopeAuthorizer, StorageSequence,
+    GraphCacheConfig, GraphCachePolicy, GraphIndexPolicy, GraphLimits, GraphOpenOptions, GraphScope, ObjectStoreNodeDirectory,
+    PlacementConfig, PlacementView, QueryTransportAction, QueryTransportScopeGrant, RoutedGraphCluster, StaticClientDatabaseResolver,
+    StaticQueryTransportScopeAuthorizer, StorageSequence,
 };
 
 type BenchResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -232,10 +232,6 @@ fn graph_options(fanout: u64, max_hop: u8, cache_dir: std::path::PathBuf) -> Gra
                     max_concurrent_hydrations: 1,
                     ..cache_policy
                 }
-            },
-            backpressure_policy: GraphBackpressurePolicy {
-                max_concurrent_graph_writes: 1,
-                ..Default::default()
             },
             index_policy: GraphIndexPolicy::Full,
             ..options

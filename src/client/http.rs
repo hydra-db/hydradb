@@ -1,14 +1,15 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
+use std::fmt;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::header::{ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, WWW_AUTHENTICATE};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::uri::Authority;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -17,6 +18,8 @@ use futures::stream;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+use ulid::Ulid;
 
 use super::service::{
     ClientBookmark, ClientQueryCredentials, ClientQueryPage, ClientQueryRequest, ClientQueryService, ClientQuerySession, ClientQueryTarget,
@@ -24,23 +27,26 @@ use super::service::{
 };
 use crate::QueryFailureReason;
 use crate::{
-    GqlStatusReport, GraphError, GraphScope, QueryCursorToken, QueryFloat, QueryParameterValue, QueryPath,
-    QueryTransportConnectionIdentity, QueryTransportTlsServerConfigProvider, QueryValue, Result, VertexPropertyValue,
+    GqlStatusReport, GraphError, GraphScope, NamespacePath, QueryCursorToken, QueryFloat, QueryParameterValue, QueryPath,
+    QueryTransportConnectionIdentity, QueryTransportTlsServerConfigProvider, QueryValue, Result, VertexPropertyInteger, VertexPropertyList,
+    VertexPropertyValue,
 };
-#[cfg(feature = "datafusion-cypher-engine")]
+#[cfg(feature = "opencypher")]
 use hydradb_graph_types::{decode_value, CypherValue, RelationshipIdentity, RelationshipRef};
 
-use hydradb_scope::http::{HttpScopeError, GRAPH_NAMESPACE_HEADER};
+use hydradb_scope::http::GRAPH_NAMESPACE_HEADER;
 const NDJSON_CONTENT_TYPE: &str = "application/x-ndjson";
 const DEFAULT_HTTP_MAX_BODY_BYTES: usize = 1024 * 1024;
 const DEFAULT_HTTP_PAGE_SIZE: usize = 256;
 const DEFAULT_HTTP_GRACEFUL_SHUTDOWN: Duration = Duration::from_secs(30);
 const DEFAULT_TLS_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
-
-/// One sequence for every HTTP listener in the process. Active queries are
-/// keyed by id across the whole query service, so two listeners must never
-/// issue the same one.
-static NEXT_HTTP_QUERY_ID: AtomicU64 = AtomicU64::new(1);
+const MAX_HTTP_PARAMETER_DEPTH: usize = 16;
+/// How long a browser may reuse a preflight answer. Chrome caps it at two
+/// hours. It only caches the permission check, so a changed origin list takes
+/// effect in a browser within this long.
+const CORS_PREFLIGHT_MAX_AGE: Duration = Duration::from_secs(3600);
+const CORRELATION_ID_HEADER: &str = "x-hydradb-correlation-id";
+const CALLER_STEP_HEADER: &str = "x-hydradb-caller-step";
 
 #[derive(Clone)]
 pub struct HttpQueryServerConfig {
@@ -51,6 +57,8 @@ pub struct HttpQueryServerConfig {
     pub allow_default_namespace: bool,
     pub allow_plaintext: bool,
     pub tls_config_provider: Option<Arc<dyn QueryTransportTlsServerConfigProvider>>,
+    /// Browser origins allowed to read query responses. Off by default.
+    pub cors_origins: HttpCorsOrigins,
 }
 
 impl Default for HttpQueryServerConfig {
@@ -63,8 +71,172 @@ impl Default for HttpQueryServerConfig {
             allow_default_namespace: false,
             allow_plaintext: false,
             tls_config_provider: None,
+            cors_origins: HttpCorsOrigins::Disabled,
         }
     }
+}
+
+/// Which browser origins may call the query API cross-origin.
+///
+/// Without CORS headers a page on another origin can send a query, but the
+/// browser will not let it read the answer, and it refuses to send anything
+/// that needs a preflight, which every query does. The API authenticates with
+/// a bearer token the page has to hold, never a cookie, so allowing an origin
+/// lets its pages read answers to requests they could already authorize, and
+/// nothing more. That is also why [`Self::Any`] is safe to offer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum HttpCorsOrigins {
+    /// No CORS headers. A browser can only call the API from its own origin.
+    #[default]
+    Disabled,
+    /// Any origin: `Access-Control-Allow-Origin: *`.
+    Any,
+    /// Exactly these origins, each `scheme://host[:port]`. A request from any
+    /// other origin gets no CORS headers.
+    List(Vec<String>),
+}
+
+impl HttpCorsOrigins {
+    /// Parses a comma-separated list of origins, or `*` for any origin. A
+    /// blank value is [`Self::Disabled`].
+    ///
+    /// Each origin is normalized the way a browser writes the `Origin`
+    /// header: scheme and host lowercased, a default port and a trailing `/`
+    /// dropped. A path, query, user name, wildcard host or port 0 is refused
+    /// rather than kept, because it could never match and would fail
+    /// silently. So is an entry with a space or a quote in it, which is a
+    /// list separated by something other than commas, or one still wearing
+    /// the quotes of the file it was copied from.
+    pub fn parse(value: &str) -> std::result::Result<Self, InvalidCorsOrigins> {
+        let entries: Vec<&str> = value.split(',').map(str::trim).filter(|entry| !entry.is_empty()).collect();
+        if entries.is_empty() {
+            return Ok(Self::Disabled);
+        }
+        if entries.contains(&"*") {
+            if entries.len() > 1 {
+                return Err(InvalidCorsOrigins(
+                    "`*` allows every origin and cannot be combined with others".to_string(),
+                ));
+            }
+            return Ok(Self::Any);
+        }
+        let mut origins = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let origin = normalize_cors_origin(entry)?;
+            if !origins.contains(&origin) {
+                origins.push(origin);
+            }
+        }
+        Ok(Self::List(origins))
+    }
+}
+
+/// Why [`HttpCorsOrigins::parse`] refused a value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvalidCorsOrigins(String);
+
+impl fmt::Display for InvalidCorsOrigins {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidCorsOrigins {}
+
+fn normalize_cors_origin(origin: &str) -> std::result::Result<String, InvalidCorsOrigins> {
+    let invalid = |why: &str| InvalidCorsOrigins(format!("CORS origin {origin:?} {why}"));
+    // A mistyped list, checked first: the checks below would blame a quote on
+    // the scheme and a space on a path.
+    if origin.contains(['"', '\'']) {
+        return Err(invalid("has a quote in it; give the origins without quotes"));
+    }
+    if origin.contains(char::is_whitespace) {
+        return Err(invalid("has a space in it; separate origins with commas"));
+    }
+    let (scheme, rest) = origin
+        .split_once("://")
+        .ok_or_else(|| invalid("is not an origin like https://app.example.com:8443"))?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return Err(invalid("must use http or https")),
+    };
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    if rest.contains(['/', '?', '#']) {
+        return Err(invalid("has a path; an origin is only scheme://host[:port]"));
+    }
+    if rest.contains('@') {
+        return Err(invalid("has a user name; an origin is only scheme://host[:port]"));
+    }
+    if rest.contains('*') {
+        return Err(invalid("has a wildcard; list each origin, or use `*` alone for any"));
+    }
+    let authority: Authority = rest.parse().map_err(|_| invalid("has an invalid host or port"))?;
+    let host = authority.host().to_ascii_lowercase();
+    if host.is_empty() {
+        return Err(invalid("has no host"));
+    }
+    // `Authority` accepts a port it cannot read as a number and then reports
+    // no port at all, which would quietly turn it into the default port.
+    // Port 0 is a number, but no page is ever served from it.
+    let port = match &authority.as_str()[authority.host().len()..] {
+        "" => None,
+        suffix => Some(
+            suffix
+                .strip_prefix(':')
+                .and_then(|port| port.parse::<u16>().ok())
+                .filter(|port| *port != 0)
+                .ok_or_else(|| invalid("has an invalid port"))?,
+        ),
+    };
+    Ok(match port {
+        Some(port) if port != default_port => format!("{scheme}://{host}:{port}"),
+        _ => format!("{scheme}://{host}"),
+    })
+}
+
+/// The CORS layer for `origins`, or `None` when CORS is off.
+///
+/// Credentials stay off: the bearer token travels in a header the page sets,
+/// which needs `Authorization` among the allowed headers, not
+/// `Access-Control-Allow-Credentials`.
+fn http_cors_layer(origins: &HttpCorsOrigins) -> Result<Option<CorsLayer>> {
+    let allow_origin = match origins {
+        HttpCorsOrigins::Disabled => return Ok(None),
+        HttpCorsOrigins::Any => AllowOrigin::any(),
+        HttpCorsOrigins::List(origins) if origins.is_empty() => return Ok(None),
+        HttpCorsOrigins::List(origins) => {
+            let origins = origins
+                .iter()
+                .map(|origin| {
+                    let origin = normalize_cors_origin(origin).map_err(|err| http_config_error_value(err.to_string()))?;
+                    HeaderValue::from_str(&origin).map_err(|err| http_config_error_value(format!("CORS origin {origin:?}: {err}")))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            AllowOrigin::list(origins)
+        }
+    };
+    Ok(Some(
+        CorsLayer::new()
+            .allow_origin(allow_origin)
+            .allow_methods([Method::GET, Method::POST])
+            .allow_headers([
+                AUTHORIZATION,
+                CONTENT_TYPE,
+                ACCEPT,
+                HeaderName::from_static(GRAPH_NAMESPACE_HEADER),
+                HeaderName::from_static(hydradb_protocol::http::GRAPH_ACCESS_HEADER),
+                HeaderName::from_static(CORRELATION_ID_HEADER),
+                HeaderName::from_static(CALLER_STEP_HEADER),
+            ])
+            // Content-Type and Cache-Control are readable without this.
+            .expose_headers([
+                WWW_AUTHENTICATE,
+                HeaderName::from_static(hydradb_protocol::http::GRAPH_OWNER_HEADER),
+            ])
+            .max_age(CORS_PREFLIGHT_MAX_AGE),
+    ))
 }
 
 impl HttpQueryServerConfig {
@@ -103,6 +275,11 @@ impl HttpQueryServerConfig {
         self
     }
 
+    pub fn with_cors_origins(mut self, origins: HttpCorsOrigins) -> Self {
+        self.cors_origins = origins;
+        self
+    }
+
     fn validate(&self, service: &ClientQueryService) -> Result<()> {
         if self.max_body_bytes == 0 || self.default_page_size == 0 || self.default_page_size > service.max_page_size() {
             return http_config_error("HTTP body and page limits are invalid");
@@ -118,11 +295,15 @@ impl HttpQueryServerConfig {
 }
 
 fn http_config_error(reason: &str) -> Result<()> {
-    Err(GraphError::UnsupportedQuery {
+    Err(http_config_error_value(reason.to_string()))
+}
+
+fn http_config_error_value(reason: String) -> GraphError {
+    GraphError::UnsupportedQuery {
         reason: QueryFailureReason::InvalidRequest,
         dialect: "HttpQueryApi",
-        feature: reason.to_string(),
-    })
+        feature: reason,
+    }
 }
 
 pub struct HttpQueryServerHandle {
@@ -184,21 +365,26 @@ impl ClientHttpServer {
         extra: Router,
     ) -> Result<HttpQueryServerHandle> {
         config.validate(&service)?;
+        let cors = http_cors_layer(&config.cors_origins)?;
         let listener = std::net::TcpListener::bind(addr).map_err(|err| http_io_error("bind", err))?;
         listener.set_nonblocking(true).map_err(|err| http_io_error("nonblocking", err))?;
         let local_addr = listener.local_addr().map_err(|err| http_io_error("local_addr", err))?;
         let state = Arc::new(HttpServerState {
             service,
             default_page_size: config.default_page_size,
-            allow_default_namespace: config.allow_default_namespace,
+            default_namespace: config.allow_default_namespace.then(NamespacePath::default),
         });
-        let router = Router::new()
+        let mut api = Router::new()
             .route("/healthz", get(health))
             .route("/v1/graphs/{graph_id}/query", post(execute_query))
             .route("/v1/graphs/{graph_id}/queries/{query_id}/cancel", post(cancel_query))
-            .layer(DefaultBodyLimit::max(config.max_body_bytes))
-            .with_state(state)
-            .merge(extra);
+            .layer(DefaultBodyLimit::max(config.max_body_bytes));
+        // Outermost, so a preflight is answered before anything else runs, and
+        // added before `extra` so node-to-node routes never get CORS headers.
+        if let Some(cors) = cors {
+            api = api.layer(cors);
+        }
+        let router = api.with_state(state).merge(extra);
         let handle = axum_server::Handle::new();
         let (task, tls_reload_task) = match config.tls_config_provider.clone() {
             Some(provider) => {
@@ -271,7 +457,7 @@ fn http_tls_config(config: Arc<tokio_rustls::rustls::ServerConfig>) -> Arc<tokio
 struct HttpServerState {
     service: ClientQueryService,
     default_page_size: usize,
-    allow_default_namespace: bool,
+    default_namespace: Option<NamespacePath>,
 }
 
 #[derive(Deserialize)]
@@ -281,9 +467,9 @@ struct HttpQueryRequestBody {
     #[serde(default)]
     query_id: Option<String>,
     #[serde(default)]
-    parameters: BTreeMap<String, serde_json::Value>,
+    parameters: BTreeMap<String, Box<serde_json::value::RawValue>>,
     #[serde(default)]
-    typed_parameters: BTreeMap<String, serde_json::Value>,
+    typed_parameters: BTreeMap<String, Box<serde_json::value::RawValue>>,
     #[serde(default)]
     bookmark: Option<String>,
     #[serde(default)]
@@ -318,20 +504,21 @@ enum HttpQueryValue {
     Null,
     VertexId(u64),
     Integer(u64),
+    #[serde(rename = "integer")]
     SignedInteger(i64),
     Float(f64),
     Boolean(bool),
     String(String),
     List(Vec<HttpQueryValue>),
-    #[cfg(feature = "datafusion-cypher-engine")]
+    #[cfg(feature = "opencypher")]
     Map(BTreeMap<String, HttpQueryValue>),
-    #[cfg(feature = "datafusion-cypher-engine")]
+    #[cfg(feature = "opencypher")]
     Node {
         id: u64,
         labels: Vec<String>,
         properties: BTreeMap<String, HttpQueryValue>,
     },
-    #[cfg(feature = "datafusion-cypher-engine")]
+    #[cfg(feature = "opencypher")]
     Relationship {
         id: Option<u64>,
         start_node_id: u64,
@@ -353,7 +540,7 @@ enum HttpQueryValue {
     Decimal(String),
     /// A byte string (GQL §4.16.4) in hexadecimal.
     Bytes(String),
-    #[cfg(feature = "datafusion-cypher-engine")]
+    #[cfg(feature = "opencypher")]
     BigInteger(String),
     GraphValue(Vec<u8>),
 }
@@ -486,6 +673,34 @@ impl HttpApiError {
                 authenticate: false,
                 gql: None,
             },
+            // Freshness waits, not malformed requests: the same request
+            // succeeds once the replica catches up or on a fresh snapshot.
+            // 503 so clients and proxies retry, with codes that mirror the
+            // Bolt `Neo.TransientError.Transaction.*` mapping for each.
+            GraphError::SnapshotAhead { .. } => Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "bookmark_timeout",
+                message: error.to_string(),
+                owner: None,
+                authenticate: false,
+                gql: None,
+            },
+            GraphError::SnapshotChanged { .. } => Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "transaction_outdated",
+                message: error.to_string(),
+                owner: None,
+                authenticate: false,
+                gql: None,
+            },
+            GraphError::SnapshotExpired { .. } => Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "transaction_lease_expired",
+                message: error.to_string(),
+                owner: None,
+                authenticate: false,
+                gql: None,
+            },
             GraphError::SnapshotUnavailable { .. } => Self {
                 status: StatusCode::CONFLICT,
                 code: "snapshot_unavailable",
@@ -608,10 +823,10 @@ impl HttpApiError {
                 gql: None,
             },
             GraphError::InvalidKeyComponent { .. }
+            | GraphError::UnknownDatabase { .. }
             | GraphError::GraphScopeMismatch { .. }
             | GraphError::MissingQueryParameter { .. }
             | GraphError::QueryParse { .. }
-            | GraphError::SnapshotAhead { .. }
             | GraphError::UnsupportedQuery { .. }
             | GraphError::GqlQuery { .. }
             | GraphError::UnclassifiedQuery { .. }
@@ -623,6 +838,28 @@ impl HttpApiError {
                 authenticate: false,
                 gql: None,
             },
+            GraphError::CorruptValue { key, reason } => {
+                tracing::error!(target: "hydradb", key = %key, reason = %reason, "HTTP data corruption detected");
+                Self {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    code: "data_corruption",
+                    message: "internal data corruption detected".to_string(),
+                    owner: None,
+                    authenticate: false,
+                    gql: None,
+                }
+            }
+            GraphError::SparseKernel { backend, reason } => {
+                tracing::error!(target: "hydradb", backend = backend, reason = %reason, "HTTP sparse kernel execution failed");
+                Self {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    code: "kernel_error",
+                    message: "sparse traversal kernel execution error".to_string(),
+                    owner: None,
+                    authenticate: false,
+                    gql: None,
+                }
+            }
             _ => {
                 tracing::warn!(target: "hydradb", error = %error, "HTTP suppressed internal graph error");
                 Self {
@@ -640,7 +877,7 @@ impl HttpApiError {
 
 impl IntoResponse for HttpApiError {
     fn into_response(self) -> Response {
-        // The owner also goes in a header on a 421, so the turbolay proxy can
+        // The owner also goes in a header on a 421, so the HydraDB proxy can
         // retry at the owner from the response head, before any body is read.
         let owner_header = (self.status == StatusCode::MISDIRECTED_REQUEST)
             .then(|| self.owner.as_deref().and_then(|owner| HeaderValue::from_str(owner).ok()))
@@ -693,11 +930,13 @@ async fn execute_query_inner(
     body: HttpQueryRequestBody,
 ) -> std::result::Result<Response, HttpApiError> {
     let session = authenticate_http(&state.service, headers)?;
-    let scope = http_graph_scope(headers, graph_id, state.allow_default_namespace)?;
+    let scope = http_graph_scope(headers, graph_id, state.default_namespace.as_ref())?;
     let target = ClientQueryTarget::new(scope, body.cell_id).map_err(HttpApiError::from_graph)?;
-    let query_id = body
-        .query_id
-        .unwrap_or_else(|| format!("http-query-{}", NEXT_HTTP_QUERY_ID.fetch_add(1, Ordering::Relaxed)));
+    // A request without a query_id gets a ULID-based one. The id keys active
+    // queries and cursors across every listener of the service, and it is the
+    // durable mutation identity the node deduplicates by, so it must never be
+    // issued twice by any process on any node, including after a restart.
+    let query_id = body.query_id.unwrap_or_else(|| format!("http-query-{}", Ulid::new()));
     if let Some(name) = body.parameters.keys().find(|name| body.typed_parameters.contains_key(*name)) {
         return Err(HttpApiError {
             status: StatusCode::BAD_REQUEST,
@@ -711,12 +950,18 @@ async fn execute_query_inner(
     let mut parameters = body
         .parameters
         .iter()
-        .map(|(name, value)| Ok((name.clone(), http_parameter_to_query_value(name, value)?)))
+        .map(|(name, value)| {
+            let value = http_parameter_json(name, value, HttpParameterEncoding::Ordinary, 0)?;
+            Ok((name.clone(), http_parameter_to_query_value(name, &value)?))
+        })
         .collect::<std::result::Result<BTreeMap<_, _>, HttpApiError>>()?;
     parameters.extend(
         body.typed_parameters
             .iter()
-            .map(|(name, value)| Ok((name.clone(), http_typed_parameter_to_query_value(name, value)?)))
+            .map(|(name, value)| {
+                let value = http_typed_parameter_json(name, value)?;
+                Ok((name.clone(), http_typed_parameter_to_query_value(name, &value)?))
+            })
             .collect::<std::result::Result<BTreeMap<_, _>, HttpApiError>>()?,
     );
     let mut request = ClientQueryRequest::new(target, query_id, body.query).with_query_parameters(parameters);
@@ -726,10 +971,10 @@ async fn execute_query_inner(
     {
         request.protocol = "http";
     }
-    if let Some(value) = headers.get("X-HydraDB-Correlation-Id").and_then(|value| value.to_str().ok()) {
+    if let Some(value) = headers.get(CORRELATION_ID_HEADER).and_then(|value| value.to_str().ok()) {
         request = request.with_correlation_id(value);
     }
-    if let Some(value) = headers.get("X-HydraDB-Caller-Step").and_then(|value| value.to_str().ok()) {
+    if let Some(value) = headers.get(CALLER_STEP_HEADER).and_then(|value| value.to_str().ok()) {
         request = request.with_caller_step(value);
     }
     if let Some(consistency) = body.consistency {
@@ -814,7 +1059,7 @@ async fn cancel_query(
 ) -> Response {
     let result = async {
         let session = authenticate_http(&state.service, &headers)?;
-        let scope = http_graph_scope(&headers, graph_id, state.allow_default_namespace)?;
+        let scope = http_graph_scope(&headers, graph_id, state.default_namespace.as_ref())?;
         state
             .service
             .cancel(&session, &scope, &query_id)
@@ -843,19 +1088,26 @@ fn authenticate_http(service: &ClientQueryService, headers: &HeaderMap) -> std::
         .map_err(|_| HttpApiError::unauthenticated())
 }
 
-fn http_graph_scope(headers: &HeaderMap, graph_id: String, allow_default_namespace: bool) -> std::result::Result<GraphScope, HttpApiError> {
-    let namespace = headers.get(GRAPH_NAMESPACE_HEADER).and_then(|value| value.to_str().ok());
-    hydradb_scope::http::http_graph_scope(namespace, &graph_id, allow_default_namespace).map_err(|error| match error {
-        HttpScopeError::MissingNamespace => HttpApiError {
+fn http_graph_scope(
+    headers: &HeaderMap,
+    graph_id: String,
+    default_namespace: Option<&NamespacePath>,
+) -> std::result::Result<GraphScope, HttpApiError> {
+    let namespace = headers
+        .get(GRAPH_NAMESPACE_HEADER)
+        .map(|value| NamespacePath::parse(value.as_bytes()))
+        .transpose()
+        .map_err(|error| HttpApiError::from_graph(error.into()))?
+        .or_else(|| default_namespace.cloned())
+        .ok_or_else(|| HttpApiError {
             status: StatusCode::BAD_REQUEST,
             code: "missing_namespace",
             message: format!("{GRAPH_NAMESPACE_HEADER} header is required"),
             owner: None,
             authenticate: false,
             gql: None,
-        },
-        HttpScopeError::Invalid(error) => HttpApiError::from_graph(error.into()),
-    })
+        })?;
+    hydradb_scope::http::http_graph_scope(namespace, &graph_id).map_err(|error| HttpApiError::from_graph(error.into()))
 }
 
 fn accepts_ndjson(headers: &HeaderMap) -> bool {
@@ -866,11 +1118,89 @@ fn accepts_ndjson(headers: &HeaderMap) -> bool {
     })
 }
 
+#[derive(Clone, Copy)]
+enum HttpParameterEncoding {
+    Ordinary,
+    Typed,
+}
+
+fn http_parameter_json(
+    name: &str,
+    raw: &serde_json::value::RawValue,
+    encoding: HttpParameterEncoding,
+    depth: usize,
+) -> std::result::Result<serde_json::Value, HttpApiError> {
+    if depth > MAX_HTTP_PARAMETER_DEPTH {
+        return Err(invalid_http_parameter(name));
+    }
+    match raw.get().as_bytes().first() {
+        Some(b'[') => serde_json::from_str::<Vec<&serde_json::value::RawValue>>(raw.get())
+            .map_err(|_| invalid_http_parameter(name))?
+            .into_iter()
+            .map(|value| http_parameter_json(name, value, encoding, depth + 1))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map(serde_json::Value::Array),
+        Some(b'{') => serde_json::from_str::<BTreeMap<String, &serde_json::value::RawValue>>(raw.get())
+            .map_err(|_| invalid_http_parameter(name))?
+            .into_iter()
+            .map(|(key, value)| Ok((key, http_parameter_json(name, value, encoding, depth + 1)?)))
+            .collect::<std::result::Result<serde_json::Map<_, _>, HttpApiError>>()
+            .map(serde_json::Value::Object),
+        _ => {
+            if matches!(encoding, HttpParameterEncoding::Ordinary) {
+                validate_http_integer_token(name, raw)?;
+            }
+            serde_json::from_str(raw.get()).map_err(|_| invalid_http_parameter(name))
+        }
+    }
+}
+
+fn http_typed_parameter_json(name: &str, raw: &serde_json::value::RawValue) -> std::result::Result<serde_json::Value, HttpApiError> {
+    validate_http_typed_integer_tokens(name, raw, 0)?;
+    http_parameter_json(name, raw, HttpParameterEncoding::Typed, 0)
+}
+
+fn validate_http_typed_integer_tokens(
+    name: &str,
+    raw: &serde_json::value::RawValue,
+    depth: usize,
+) -> std::result::Result<(), HttpApiError> {
+    if depth > MAX_HTTP_PARAMETER_DEPTH {
+        return Err(invalid_http_parameter(name));
+    }
+    let fields =
+        serde_json::from_str::<BTreeMap<String, &serde_json::value::RawValue>>(raw.get()).map_err(|_| invalid_http_parameter(name))?;
+    let kind = fields.get("type").ok_or_else(|| invalid_http_parameter(name))?;
+    let kind: String = serde_json::from_str(kind.get()).map_err(|_| invalid_http_parameter(name))?;
+    let value = fields.get("value").ok_or_else(|| invalid_http_parameter(name))?;
+    match kind.as_str() {
+        "integer" | "unsigned" => validate_http_integer_token(name, value),
+        "list" => {
+            let values =
+                serde_json::from_str::<Vec<&serde_json::value::RawValue>>(value.get()).map_err(|_| invalid_http_parameter(name))?;
+            values
+                .into_iter()
+                .try_for_each(|value| validate_http_typed_integer_tokens(name, value, depth + 1))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_http_integer_token(name: &str, raw: &serde_json::value::RawValue) -> std::result::Result<(), HttpApiError> {
+    let token = raw.get();
+    let integer_token = matches!(token.as_bytes().first(), Some(b'-' | b'0'..=b'9')) && !token.contains(['.', 'e', 'E']);
+    if integer_token && token.parse::<i64>().is_err() && token.parse::<u64>().is_err() {
+        return Err(http_integer_range_error(name, token));
+    }
+    Ok(())
+}
+
 fn http_parameter_to_property(name: &str, value: &serde_json::Value) -> std::result::Result<VertexPropertyValue, HttpApiError> {
     match value {
         serde_json::Value::Bool(value) => Ok(VertexPropertyValue::Bool(*value)),
         serde_json::Value::Number(value) => {
             if let Some(value) = value.as_u64() {
+                validate_http_integer_parameter(name, value)?;
                 return Ok(VertexPropertyValue::Integer(value));
             }
             if let Some(value) = value.as_i64() {
@@ -889,7 +1219,40 @@ fn http_parameter_to_property(name: &str, value: &serde_json::Value) -> std::res
 }
 
 fn http_typed_parameter_to_property(name: &str, value: &serde_json::Value) -> std::result::Result<VertexPropertyValue, HttpApiError> {
-    VertexPropertyValue::from_typed_json_value(value).map_err(|_| invalid_http_parameter(name))
+    let value = VertexPropertyValue::from_typed_json_value(value).map_err(|_| invalid_http_parameter(name))?;
+    match &value {
+        VertexPropertyValue::Integer(value) => validate_http_integer_parameter(name, *value)?,
+        VertexPropertyValue::List(VertexPropertyList::Integer(values)) => {
+            for value in values {
+                if let VertexPropertyInteger::Unsigned(value) = value {
+                    validate_http_integer_parameter(name, *value)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(value)
+}
+
+fn validate_http_integer_parameter(name: &str, value: u64) -> std::result::Result<(), HttpApiError> {
+    i64::try_from(value)
+        .map(|_| ())
+        .map_err(|_| http_integer_range_error(name, &value.to_string()))
+}
+
+fn http_integer_range_error(name: &str, value: &str) -> HttpApiError {
+    HttpApiError {
+        status: StatusCode::BAD_REQUEST,
+        code: "invalid_request",
+        message: format!(
+            "parameter ${name}: integer {value} exceeds the signed 64-bit range ({}..={})",
+            i64::MIN,
+            i64::MAX
+        ),
+        owner: None,
+        authenticate: false,
+        gql: None,
+    }
 }
 
 fn http_typed_parameter_to_query_value(name: &str, value: &serde_json::Value) -> std::result::Result<QueryParameterValue, HttpApiError> {
@@ -911,7 +1274,7 @@ fn http_parameter_to_query_value_at_depth(
     value: &serde_json::Value,
     depth: usize,
 ) -> std::result::Result<QueryParameterValue, HttpApiError> {
-    if depth > 16 {
+    if depth > MAX_HTTP_PARAMETER_DEPTH {
         return Err(invalid_http_parameter(name));
     }
     match value {
@@ -934,7 +1297,7 @@ fn invalid_http_parameter(name: &str) -> HttpApiError {
         status: StatusCode::BAD_REQUEST,
         code: "invalid_parameter",
         message: format!(
-            "parameter ${name} must contain booleans, signed or unsigned integers, finite floats, strings, lists, or string-keyed maps"
+            "parameter ${name} must contain booleans, signed 64-bit integers, finite floats, strings, lists, or string-keyed maps"
         ),
         owner: None,
         authenticate: false,
@@ -993,16 +1356,14 @@ fn http_query_value(value: &QueryValue) -> Result<HttpQueryValue> {
                 QueryTemporalKind::Duration { .. } => HttpQueryValue::Duration(text),
             })
         }
-        #[cfg(feature = "datafusion-cypher-engine")]
+        #[cfg(feature = "opencypher")]
         QueryValue::GraphValue(bytes) => {
             let value = decode_value(bytes).map_err(|error| GraphError::CorruptValue {
-                key: "query/datafusion/http_value".to_string(),
+                key: "query/graph/http_value".to_string(),
                 reason: error.to_string(),
             })?;
             http_graph_value(value)
         }
-        #[cfg(not(feature = "datafusion-cypher-engine"))]
-        QueryValue::GraphValue(bytes) => Ok(HttpQueryValue::GraphValue(bytes.clone())),
     }
 }
 
@@ -1044,7 +1405,7 @@ fn http_property_value(value: &VertexPropertyValue) -> Result<HttpQueryValue> {
     })
 }
 
-#[cfg(feature = "datafusion-cypher-engine")]
+#[cfg(feature = "opencypher")]
 fn http_graph_value(value: CypherValue) -> Result<HttpQueryValue> {
     match value {
         CypherValue::Null | CypherValue::Missing => Ok(HttpQueryValue::Null),
@@ -1106,7 +1467,7 @@ fn http_graph_value(value: CypherValue) -> Result<HttpQueryValue> {
         other => hydradb_graph_types::encode_value(&other)
             .map(HttpQueryValue::GraphValue)
             .map_err(|error| GraphError::CorruptValue {
-                key: "query/datafusion/http_value".to_string(),
+                key: "query/graph/http_value".to_string(),
                 reason: error.to_string(),
             }),
     }
@@ -1121,7 +1482,7 @@ fn http_date(days_since_epoch: i32) -> Result<HttpQueryValue> {
         })
 }
 
-#[cfg(feature = "datafusion-cypher-engine")]
+#[cfg(feature = "opencypher")]
 fn http_relationship_value(relationship: RelationshipRef, properties: BTreeMap<String, CypherValue>) -> Result<HttpQueryValue> {
     let id = match relationship.identity() {
         RelationshipIdentity::Identified(id) => Some(id.0),
@@ -1329,5 +1690,230 @@ fn http_io_error(operation: &'static str, error: std::io::Error) -> GraphError {
     GraphError::CorruptValue {
         key: format!("client/http/{operation}"),
         reason: error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod cors_tests {
+    use super::*;
+
+    fn list(origins: &[&str]) -> HttpCorsOrigins {
+        HttpCorsOrigins::List(origins.iter().map(|origin| origin.to_string()).collect())
+    }
+
+    #[test]
+    fn blank_is_disabled_and_star_alone_is_any() {
+        assert_eq!(HttpCorsOrigins::parse(""), Ok(HttpCorsOrigins::Disabled));
+        assert_eq!(HttpCorsOrigins::parse(" , "), Ok(HttpCorsOrigins::Disabled));
+        assert_eq!(HttpCorsOrigins::parse(" * "), Ok(HttpCorsOrigins::Any));
+        assert!(HttpCorsOrigins::parse("*, https://app.example.com").is_err());
+    }
+
+    #[test]
+    fn origins_are_normalized_the_way_browsers_send_them() {
+        assert_eq!(
+            HttpCorsOrigins::parse("HTTPS://App.Example.com:443/, http://localhost:8765 ,http://[::1]:80, http://localhost:8765/"),
+            Ok(list(&["https://app.example.com", "http://localhost:8765", "http://[::1]"]))
+        );
+    }
+
+    #[test]
+    fn values_that_could_never_match_are_refused() {
+        for value in [
+            "null",
+            "app.example.com",
+            "ftp://app.example.com",
+            "https://app.example.com/viewer",
+            "https://app.example.com?x=1",
+            "https://user@app.example.com",
+            "https://*.example.com",
+            "https://app.example.com:notaport",
+            "https://app.example.com:0",
+            "https://",
+        ] {
+            assert!(HttpCorsOrigins::parse(value).is_err(), "{value} should be refused");
+        }
+    }
+
+    #[test]
+    fn a_mistyped_list_is_blamed_on_its_separator_or_its_quotes() {
+        let refusal = |value: &str| HttpCorsOrigins::parse(value).expect_err("refused").to_string();
+        for value in [
+            "http://localhost:5173 http://localhost:5174",
+            "http://localhost:5173\thttp://localhost:5174",
+        ] {
+            assert!(refusal(value).ends_with("separate origins with commas"), "{}", refusal(value));
+        }
+        for value in [
+            "\"http://localhost:5173\"",
+            "'http://localhost:5173','http://localhost:5174'",
+            "\"*\"",
+        ] {
+            assert!(refusal(value).ends_with("give the origins without quotes"), "{}", refusal(value));
+        }
+    }
+
+    /// A route that only answers POST, as the query route does, behind the
+    /// layer, served over real HTTP.
+    async fn serve(origins: HttpCorsOrigins) -> SocketAddr {
+        let mut router = Router::new().route(
+            "/v1/graphs/{graph_id}/query",
+            post(|| async { (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, "Bearer")]) }),
+        );
+        if let Some(cors) = http_cors_layer(&origins).expect("valid origins") {
+            router = router.layer(cors);
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        addr
+    }
+
+    async fn preflight(addr: SocketAddr, origin: &str) -> reqwest::Response {
+        reqwest::Client::new()
+            .request(reqwest::Method::OPTIONS, format!("http://{addr}/v1/graphs/default/query"))
+            .header("Origin", origin)
+            .header("Access-Control-Request-Method", "POST")
+            .header("Access-Control-Request-Headers", "authorization,content-type,x-graph-namespace")
+            .send()
+            .await
+            .expect("preflight")
+    }
+
+    fn header<'a>(response: &'a reqwest::Response, name: &str) -> Option<&'a str> {
+        response.headers().get(name).and_then(|value| value.to_str().ok())
+    }
+
+    #[tokio::test]
+    async fn a_listed_origin_passes_preflight_and_reads_the_response() {
+        let addr = serve(list(&["http://localhost:8765"])).await;
+
+        let response = preflight(addr, "http://localhost:8765").await;
+        assert!(response.status().is_success(), "{}", response.status());
+        assert_eq!(header(&response, "access-control-allow-origin"), Some("http://localhost:8765"));
+        let allowed = header(&response, "access-control-allow-headers").unwrap_or_default();
+        for name in ["authorization", "content-type", "x-graph-namespace"] {
+            assert!(allowed.contains(name), "{name} missing from {allowed}");
+        }
+        assert!(header(&response, "access-control-allow-methods")
+            .unwrap_or_default()
+            .contains("POST"));
+        assert_eq!(header(&response, "access-control-max-age"), Some("3600"));
+        assert_eq!(header(&response, "access-control-allow-credentials"), None);
+
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/graphs/default/query"))
+            .header("Origin", "http://localhost:8765")
+            .send()
+            .await
+            .expect("query");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(header(&response, "access-control-allow-origin"), Some("http://localhost:8765"));
+        let exposed = header(&response, "access-control-expose-headers").unwrap_or_default();
+        assert!(
+            exposed.contains("www-authenticate") && exposed.contains("x-graph-owner"),
+            "{exposed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unlisted_origin_gets_no_allow_origin() {
+        let addr = serve(list(&["http://localhost:8765"])).await;
+        let response = preflight(addr, "https://elsewhere.example").await;
+        assert_eq!(header(&response, "access-control-allow-origin"), None);
+    }
+
+    #[tokio::test]
+    async fn any_answers_with_a_wildcard() {
+        let addr = serve(HttpCorsOrigins::Any).await;
+        let response = preflight(addr, "https://elsewhere.example").await;
+        assert_eq!(header(&response, "access-control-allow-origin"), Some("*"));
+    }
+
+    #[tokio::test]
+    async fn disabled_sends_no_cors_headers() {
+        let addr = serve(HttpCorsOrigins::Disabled).await;
+        let response = preflight(addr, "http://localhost:8765").await;
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(header(&response, "access-control-allow-origin"), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Freshness errors are retryable 503s whose codes mirror Bolt's
+    /// `TransientError` mapping; a genuine client error stays a 400.
+    #[test]
+    fn freshness_errors_are_retryable_503s() {
+        let cases = [
+            (
+                GraphError::SnapshotAhead {
+                    cell_id: "cell-a".into(),
+                    read_epoch: 20,
+                    current_epoch: 10,
+                },
+                "bookmark_timeout",
+            ),
+            (
+                GraphError::SnapshotChanged {
+                    operation: "artifact-build",
+                    cell_id: "cell-a".into(),
+                    edge_type: "KNOWS".into(),
+                    read_epoch: 5,
+                    current_epoch: 15,
+                },
+                "transaction_outdated",
+            ),
+            (
+                GraphError::SnapshotExpired {
+                    cell_id: "cell-a".into(),
+                    edge_type: "KNOWS".into(),
+                    read_epoch: 5,
+                    min_epoch: 15,
+                },
+                "transaction_lease_expired",
+            ),
+        ];
+        for (error, code) in cases {
+            let api_error = HttpApiError::from_graph(error);
+            assert_eq!(api_error.status, StatusCode::SERVICE_UNAVAILABLE, "{code}");
+            assert_eq!(api_error.code, code);
+        }
+        let parse = HttpApiError::from_graph(GraphError::MissingQueryParameter {
+            dialect: "cypher",
+            name: "x".into(),
+        });
+        assert_eq!(parse.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn corruption_and_kernel_errors_are_sanitized_and_classified() {
+        let cases = [
+            (
+                GraphError::CorruptValue {
+                    key: "secret-storage-key".into(),
+                    reason: "secret decoder detail".into(),
+                },
+                "data_corruption",
+                "internal data corruption detected",
+            ),
+            (
+                GraphError::SparseKernel {
+                    backend: "internal-backend",
+                    reason: "secret matrix dimensions".into(),
+                },
+                "kernel_error",
+                "sparse traversal kernel execution error",
+            ),
+        ];
+
+        for (error, code, message) in cases {
+            let api_error = HttpApiError::from_graph(error);
+            assert_eq!(api_error.status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(api_error.code, code);
+            assert_eq!(api_error.message, message);
+        }
     }
 }

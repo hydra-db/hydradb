@@ -153,8 +153,6 @@ impl GraphShard {
         context: &QueryContext,
         query: &str,
     ) -> Result<Option<QueryResultSet>, GraphError> {
-        // Receipt replay is a separate entry point and can precede preparation.
-        self.ensure_managed_cypher_layout().await?;
         if context.idempotency_key.is_empty() {
             return Ok(None);
         }
@@ -202,7 +200,15 @@ impl GraphShard {
                                 reason: "SlateDB commit token must contain exactly eight sequence bytes".to_string(),
                             })?,
                     ) as StorageSequence;
-                Ok(Some(QueryResultSet::new(columns, rows).with_storage_sequence(sequence)))
+                let counters = replay.receipt.counters;
+                Ok(Some(
+                    QueryMutationResult {
+                        topology_sequence: Some(sequence),
+                        returned_rows: Some(QueryResultSet::new(columns, rows)),
+                        ..QueryMutationResult::from(counters)
+                    }
+                    .into_result_set(),
+                ))
             }
         }
     }
@@ -210,6 +216,7 @@ impl GraphShard {
     pub(crate) async fn execute_datafusion_cypher(self: &Arc<Self>, context: QueryContext, query: &str) -> Result<QueryOutput, GraphError> {
         let parameters = cypher_parameters(&context)?;
         let template = self.prepare_datafusion_template(&context, query, &parameters).await?;
+        let id_properties = template.key().id_properties;
         let columns = result_columns(template.graph_ir());
         let result_kinds = result_value_kinds(template.graph_ir());
         let query_effect = template.effect();
@@ -298,7 +305,8 @@ impl GraphShard {
                                     runtime_parameters,
                                     operator_runtime,
                                 )
-                                .map_err(datafusion_error_to_datafusion)?,
+                                .map_err(datafusion_error_to_datafusion)?
+                                .with_id_properties(id_properties),
                             );
                             *runtime_context_for_factory
                                 .lock()
@@ -306,7 +314,7 @@ impl GraphShard {
                                 Some(Arc::clone(&graph_context));
                             Ok(graph_context)
                         } else {
-                            validate_slate_mutation_program(&graph_ir).map_err(provider_error_to_datafusion)?;
+                            validate_slate_mutation_program(&graph_ir, id_properties).map_err(provider_error_to_datafusion)?;
                             let writer_epoch = shard_for_factory.storage.writer_epoch().ok_or_else(|| {
                                 DataFusionError::Execution("DataFusion mutation requires an admitted SlateDB writer".into())
                             })?;
@@ -359,7 +367,8 @@ impl GraphShard {
                                     operator_runtime,
                                     Arc::new(ProviderMutationProgramRuntime::new()),
                                 )
-                                .map_err(datafusion_error_to_datafusion)?,
+                                .map_err(datafusion_error_to_datafusion)?
+                                .with_id_properties(id_properties),
                             );
                             let validation_results = Arc::clone(&precommit_results_for_factory);
                             let validation_kinds = result_kinds_for_factory.clone();
@@ -590,16 +599,9 @@ impl GraphShard {
         let committed_sequence = u64::from_be_bytes(sequence_bytes) as StorageSequence;
         result_set = result_set.with_storage_sequence(committed_sequence);
         let mutation = QueryMutationResult {
-            matched_rows: counters.matched,
-            created_vertices: counters.nodes_created,
-            created_edges: counters.relationships_created,
-            created_relationships: counters.relationships_created,
-            deleted_edges: counters.relationships_deleted,
-            updated_vertices: counters.properties_set.saturating_add(counters.properties_removed),
-            updated_relationships: 0,
-            noops: 0,
             topology_sequence: Some(committed_sequence),
             returned_rows: Some(result_set),
+            ..QueryMutationResult::from(counters)
         };
         Ok(QueryOutput::Mutation(mutation))
     }
@@ -640,7 +642,7 @@ impl GraphShard {
                 });
             }
         };
-        Ok(QueryResultPage::new(rows.columns, rows.rows, None))
+        Ok(rows.into())
     }
 
     async fn prepare_datafusion_template(
@@ -649,23 +651,30 @@ impl GraphShard {
         query: &str,
         parameters: &BTreeMap<String, CypherValue>,
     ) -> Result<Arc<PreparedTemplate>, GraphError> {
-        // The importer-only release cannot execute DataFusion's managed ID
-        // semantics on BYOG data. Guard the shared preparation path so routed
-        // clients, direct execution and cached templates obey the same boundary.
-        self.ensure_managed_cypher_layout().await?;
-        self.datafusion_engine()?
-            .prepare(
+        let id_properties = self.uses_id_properties().await?;
+        let template = self
+            .datafusion_engine()?
+            .prepare_with_id_properties(
                 query,
                 parameters,
                 DATAFUSION_SCHEMA_REVISION,
                 DATAFUSION_SEMANTIC_CODEC_VERSION,
                 [0; 32],
                 engine_mutation_policy(context.mutation_atomicity_policy),
+                id_properties,
             )
             .map_err(|error| GraphError::QueryParse {
                 dialect: "Cypher25",
                 reason: error.to_string(),
-            })
+            })?;
+        if id_properties && context.mutation_atomicity_policy != MutationAtomicityPolicy::Statement && template.effect().may_write() {
+            return Err(GraphError::UnsupportedQuery {
+                reason: QueryFailureReason::Mutation,
+                dialect: "Cypher25",
+                feature: "BYOG writes require statement atomicity".into(),
+            });
+        }
+        Ok(template)
     }
 
     fn datafusion_engine(&self) -> Result<&CypherDfEngine, GraphError> {
@@ -680,26 +689,26 @@ impl GraphShard {
     }
 }
 
-fn validate_slate_mutation_program(graph_ir: &GraphIr) -> Result<(), GraphProviderError> {
+fn validate_slate_mutation_program(graph_ir: &GraphIr, id_properties: bool) -> Result<(), GraphProviderError> {
     let GraphIrKind::MutationProgram { program, .. } = &graph_ir.kind else {
         return Err(GraphProviderError::InvalidRequest(
             "a write route must contain a mutation program".into(),
         ));
     };
     for step in &program.steps {
-        validate_slate_mutation_operation(&step.operation)?;
+        validate_slate_mutation_operation(&step.operation, id_properties)?;
     }
     Ok(())
 }
 
-fn validate_slate_mutation_operation(operation: &MutationOperation) -> Result<(), GraphProviderError> {
+fn validate_slate_mutation_operation(operation: &MutationOperation, id_properties: bool) -> Result<(), GraphProviderError> {
     match operation {
-        MutationOperation::Delete { detach: true, .. } => Err(GraphProviderError::UnsupportedCapability {
+        MutationOperation::Delete { detach: true, .. } if !id_properties => Err(GraphProviderError::UnsupportedCapability {
             capability: "DETACH DELETE",
         }),
         MutationOperation::Foreach { steps, .. } => {
             for operation in steps {
-                validate_slate_mutation_operation(operation)?;
+                validate_slate_mutation_operation(operation, id_properties)?;
             }
             Ok(())
         }
@@ -1615,107 +1624,32 @@ fn projection_column(projection: &Projection, index: usize) -> QueryColumn {
         .alias
         .as_ref()
         .map(|alias| alias.symbol.as_str().to_owned())
-        .unwrap_or_else(|| public_expression_name(&projection.expression, index));
+        .unwrap_or_else(|| hydradb_graph_plan::public_expression_name(&projection.expression, index));
     QueryColumn::new(name)
 }
 
-fn public_expression_name(expression: &GraphExpression, index: usize) -> String {
-    let display = match expression {
-        GraphExpression::Binding(binding) => binding.symbol.as_str().to_owned(),
-        GraphExpression::Property { entity, property } => format!("{}.{}", entity.symbol.as_str(), property.as_str()),
-        GraphExpression::Parameter(name) => format!("${}", name.as_str()),
-        GraphExpression::Literal(value) => match value {
-            hydradb_graph_plan::ScalarValue::Null => "null".to_string(),
-            hydradb_graph_plan::ScalarValue::Boolean(value) => value.to_string(),
-            hydradb_graph_plan::ScalarValue::Integer(value) => value.to_string(),
-            hydradb_graph_plan::ScalarValue::Float(value) => value.to_string(),
-            hydradb_graph_plan::ScalarValue::String(value) => format!("'{}'", value),
-        },
-        GraphExpression::Binary { left, operator, right } => {
-            let operator = match operator {
-                hydradb_graph_plan::GraphBinaryOperator::Equal => "=",
-                hydradb_graph_plan::GraphBinaryOperator::NotEqual => "<>",
-                hydradb_graph_plan::GraphBinaryOperator::LessThan => "<",
-                hydradb_graph_plan::GraphBinaryOperator::LessThanOrEqual => "<=",
-                hydradb_graph_plan::GraphBinaryOperator::GreaterThan => ">",
-                hydradb_graph_plan::GraphBinaryOperator::GreaterThanOrEqual => ">=",
-                hydradb_graph_plan::GraphBinaryOperator::And => "AND",
-                hydradb_graph_plan::GraphBinaryOperator::Or => "OR",
-                hydradb_graph_plan::GraphBinaryOperator::Add => "+",
-                hydradb_graph_plan::GraphBinaryOperator::Subtract => "-",
-                hydradb_graph_plan::GraphBinaryOperator::Multiply => "*",
-                hydradb_graph_plan::GraphBinaryOperator::Divide => "/",
-                hydradb_graph_plan::GraphBinaryOperator::In => "IN",
-                hydradb_graph_plan::GraphBinaryOperator::StartsWith => "STARTS WITH",
-                hydradb_graph_plan::GraphBinaryOperator::EndsWith => "ENDS WITH",
-                hydradb_graph_plan::GraphBinaryOperator::Contains => "CONTAINS",
-            };
-            format!(
-                "{} {operator} {}",
-                public_expression_name(left, index),
-                public_expression_name(right, index)
-            )
-        }
-        GraphExpression::Unary { operator, expression } => {
-            let expression = public_expression_name(expression, index);
-            match operator {
-                hydradb_graph_plan::UnaryOperator::Not => format!("NOT {expression}"),
-                hydradb_graph_plan::UnaryOperator::Negate => format!("-{expression}"),
-                hydradb_graph_plan::UnaryOperator::IsNull => format!("{expression} IS NULL"),
-                hydradb_graph_plan::UnaryOperator::IsNotNull => format!("{expression} IS NOT NULL"),
-            }
-        }
-        GraphExpression::Function { name, arguments, distinct } => {
-            let arguments = arguments
-                .iter()
-                .map(|argument| public_expression_name(argument, index))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let distinct = if *distinct { "DISTINCT " } else { "" };
-            format!("{}({distinct}{arguments})", name.as_str())
-        }
-        GraphExpression::List(items) => format!(
-            "[{}]",
-            items
-                .iter()
-                .map(|item| public_expression_name(item, index))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        GraphExpression::Map(items) => format!(
-            "{{{}}}",
-            items
-                .iter()
-                .map(|(key, value)| format!("{}: {}", key.as_str(), public_expression_name(value, index)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        GraphExpression::Case { branches, fallback } => {
-            let mut clauses = String::from("CASE");
-            for (condition, result) in branches {
-                clauses.push_str(&format!(
-                    " WHEN {} THEN {}",
-                    public_expression_name(condition, index),
-                    public_expression_name(result, index)
-                ));
-            }
-            if let Some(fallback) = fallback {
-                clauses.push_str(&format!(" ELSE {}", public_expression_name(fallback, index)));
-            }
-            clauses.push_str(" END");
-            clauses
-        }
-    };
-    if display.is_empty() {
-        format!("column_{index}")
-    } else {
-        display
-    }
-}
-
 fn cypher_parameters(context: &QueryContext) -> Result<BTreeMap<String, CypherValue>, GraphError> {
-    let mut parameters = BTreeMap::new();
+    fn convert(value: &crate::QueryParameterValue) -> CypherValue {
+        match value {
+            crate::QueryParameterValue::Scalar(value) => property_to_cypher(value),
+            crate::QueryParameterValue::List(values) => CypherValue::List(values.iter().map(convert).collect()),
+            crate::QueryParameterValue::Map(values) => {
+                CypherValue::Map(values.iter().map(|(key, value)| (key.clone(), convert(value))).collect())
+            }
+        }
+    }
+    let mut parameters = context
+        .query_parameters
+        .iter()
+        .map(|(key, value)| (key.clone(), convert(value)))
+        .collect::<BTreeMap<_, _>>();
     for (name, value) in &context.parameters {
+        if parameters.contains_key(name) {
+            return Err(GraphError::QueryParse {
+                dialect: "Cypher25",
+                reason: format!("duplicate parameter ${name}"),
+            });
+        }
         parameters.insert(name.clone(), property_to_cypher(value));
     }
     for (name, values) in &context.list_parameters {
@@ -1997,6 +1931,14 @@ fn provider_error_to_graph(error: GraphProviderError) -> GraphError {
 }
 
 fn datafusion_error_to_graph(error: DataFusionError) -> GraphError {
+    // Physical operators can wrap a provider error in a DataFusion context or shared error.
+    if matches!(
+        error.find_root(),
+        DataFusionError::External(cause)
+            if matches!(cause.downcast_ref::<GraphProviderError>(), Some(GraphProviderError::DeadlineExceeded))
+    ) {
+        return provider_error_to_graph(GraphProviderError::DeadlineExceeded);
+    }
     if let DataFusionError::External(error) = error {
         return match error.downcast::<GraphProviderError>() {
             Ok(provider_error) => provider_error_to_graph(*provider_error),

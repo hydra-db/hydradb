@@ -18,9 +18,8 @@
 //!
 //! Usage: cargo run --release --example incremental_index_bench [SEED [CYCLES [DELTA [ENV_FILE]]]]
 //! Defaults: 200_000 seed edges, 10 cycles, 100 delta edges per cycle,
-//! in-memory store. Pass an env file (`AWS_ENDPOINT`, `AWS_BUCKET`, ... — the
-//! same format `scripts/minio_smoke.sh` generates) as the fourth argument to
-//! run against a real object store instead.
+//! in-memory store. Pass an env file (`AWS_ENDPOINT`, `AWS_BUCKET`, ...) as
+//! the fourth argument to run against a real object store instead.
 
 use std::sync::Arc;
 use std::time::Instant;

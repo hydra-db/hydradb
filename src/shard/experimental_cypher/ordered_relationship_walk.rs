@@ -50,8 +50,8 @@ pub(in crate::shard) struct OrderedRelationshipPropertyPage {
     /// that restarts at the value reads the whole run again, so this is what a
     /// test can hold a paged tie to.
     ///
-    /// Retained for observability; carried through the walk even when no
-    /// reader asserts it, so the field can stay `-D dead-code` clean.
+    /// Only the tests assert it, and an unread field under
+    /// `server-runtime,experimental-cypher-engine` fails `-D dead-code`.
     #[allow(dead_code)]
     pub(in crate::shard) index_entries: u64,
     /// The cursor to resume after, opaque to the engine.
@@ -522,7 +522,7 @@ impl GraphShard {
             // the cap without an admission error. The budget is the whole
             // request's, which is the scope the cap is written in.
             self.charge_query_index_candidates("experimental_ordered_relationship_property_candidates", budget, 1)?;
-            if !request.accepts(&entry.position.value) {
+            if !request.accepts(&entry.position.value).map_err(experimental_engine_error)? {
                 continue;
             }
             if entry.position.index == Index::Relationship {

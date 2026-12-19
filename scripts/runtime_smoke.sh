@@ -11,7 +11,15 @@ PYTHON="${PYTHON:-python3}"
 # first query. Matches justfile:18. An already-exported value wins.
 export RUST_MIN_STACK="${RUST_MIN_STACK:-33554432}"
 
-cargo build --locked --features server-runtime --bin graph-node
+# The experimental engine's openCypher parser is FFI: on macOS bindgen and the
+# linker need Homebrew's include and lib paths, as the justfile exports them.
+# Linux installs these on default search paths already.
+if command -v brew >/dev/null; then
+  export BINDGEN_EXTRA_CLANG_ARGS="${BINDGEN_EXTRA_CLANG_ARGS:--I$(brew --prefix)/include}"
+  export LIBRARY_PATH="${LIBRARY_PATH:-$(brew --prefix)/lib}"
+fi
+
+cargo build --locked --features server-runtime,experimental-cypher-engine --bin graph-node
 
 ROOT="${GRAPH_RUNTIME_SMOKE_ROOT:-/tmp/sgk-runtime-smoke}"
 if [[ "$ROOT" != /tmp/sgk-runtime-smoke ]]; then
@@ -53,15 +61,24 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# A server already on one of these ports would answer the checks below in place
+# of the node this script starts, which cannot bind and exits.
+for port in 17687 18443 19091; do
+  if (: <"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+    echo "port $port is already in use; stop whatever is listening on it and retry" >&2
+    exit 1
+  fi
+done
+
 target/debug/graph-node >"$ROOT/node.log" 2>&1 &
 node_pid=$!
 for _ in $(seq 1 160); do
-  if curl -fsS http://127.0.0.1:19091/readyz >/dev/null 2>&1; then
-    break
-  fi
   if ! kill -0 "$node_pid" 2>/dev/null; then
     cat "$ROOT/node.log" >&2
     exit 1
+  fi
+  if curl -fsS http://127.0.0.1:19091/readyz >/dev/null 2>&1; then
+    break
   fi
   sleep 0.25
 done

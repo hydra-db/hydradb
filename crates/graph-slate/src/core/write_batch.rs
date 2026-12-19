@@ -6,6 +6,8 @@ use crate::GraphWriteOp;
 pub enum GraphWriteGuard {
     Absent(Bytes),
     Equals(Bytes, Bytes),
+    /// The counter at the key is at most the bound; an absent counter is 0.
+    AtMost(Bytes, u64),
 }
 
 impl GraphWriteGuard {
@@ -22,6 +24,13 @@ impl GraphWriteGuard {
         V: AsRef<[u8]>,
     {
         Self::Equals(Bytes::copy_from_slice(key.as_ref()), Bytes::copy_from_slice(value.as_ref()))
+    }
+
+    pub fn at_most<K>(key: K, bound: u64) -> Self
+    where
+        K: AsRef<[u8]>,
+    {
+        Self::AtMost(Bytes::copy_from_slice(key.as_ref()), bound)
     }
 }
 

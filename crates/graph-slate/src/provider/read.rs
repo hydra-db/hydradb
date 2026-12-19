@@ -1,9 +1,14 @@
 use std::{
+    cmp::Ordering,
     collections::{BTreeMap, HashSet},
+    future::Future,
     mem::size_of,
     sync::Arc,
     time::Instant,
 };
+
+mod exact;
+mod ordered;
 
 use arrow_array::{
     builder::{ListBuilder, StringBuilder},
@@ -27,15 +32,15 @@ use slatedb::{bytes::Bytes, DbIterator};
 
 use crate::{
     codec::{decode_edge_metadata, decode_edge_record, decode_relationship_record, decode_u64, decode_vertex_metadata},
-    keys, remote_read_options, remote_scan_options, DbTransaction, GraphError, GraphStorageSnapshot, RelationshipRecord, VertexId,
-    VertexMetadata, VertexPropertyValue,
+    keys, remote_read_options, remote_scan_options, EdgeMetadata, EdgeRecord, GraphError, GraphStorageSnapshot, RelationshipRecord,
+    VertexId, VertexMetadata, VertexPropertyValue,
 };
 
 #[derive(Clone)]
 pub struct SlateGraphReadView {
     cell_id: Arc<str>,
     snapshot: Arc<GraphStorageSnapshot>,
-    transaction: Option<Arc<tokio::sync::Mutex<Option<DbTransaction>>>>,
+    transaction: Option<Arc<tokio::sync::Mutex<Option<crate::ScopeTxn>>>>,
     identity: SnapshotIdentity,
     index_policy: crate::GraphIndexPolicy,
     cancellation: hydradb_graph_provider::CancellationToken,
@@ -47,6 +52,7 @@ pub struct SlateGraphReadView {
     /// needs it and shared by every clone of this view, so a query scans the
     /// catalog once per view rather than once per row.
     write_back_catalog: Arc<tokio::sync::OnceCell<Arc<std::collections::BTreeSet<String>>>>,
+    has_outbound_segments: Arc<tokio::sync::OnceCell<bool>>,
 }
 
 struct SlatePreparedScan {
@@ -70,11 +76,13 @@ impl PreparedGraphScan for SlatePreparedScan {
             }),
             ScanSource::Relationships {
                 relationship_types,
+                include_structural,
                 direction,
                 source_node_id,
                 destination_node_id,
             } => self.view.scan_relationships(RelationshipScanSpec {
                 relationship_types: relationship_types.clone(),
+                include_structural: *include_structural,
                 direction: *direction,
                 source_node_id: *source_node_id,
                 destination_node_id: *destination_node_id,
@@ -97,7 +105,7 @@ impl SlateGraphReadView {
         snapshot: Arc<GraphStorageSnapshot>,
         identity: SnapshotIdentity,
         request: hydradb_graph_provider::ReadRequest,
-        transaction: Option<Arc<tokio::sync::Mutex<Option<DbTransaction>>>>,
+        transaction: Option<Arc<tokio::sync::Mutex<Option<crate::ScopeTxn>>>>,
         index_policy: crate::GraphIndexPolicy,
     ) -> Self {
         let max_batch_rows = request.budget.max_batch_rows;
@@ -115,7 +123,30 @@ impl SlateGraphReadView {
             max_batch_rows,
             max_batch_bytes,
             write_back_catalog: Arc::new(tokio::sync::OnceCell::new()),
+            has_outbound_segments: Arc::new(tokio::sync::OnceCell::new()),
         }
+    }
+
+    async fn require_canonical_relationship_adjacency(&self) -> hydradb_graph_provider::Result<()> {
+        let has_segments = self
+            .has_outbound_segments
+            .get_or_try_init(|| async {
+                self.check()?;
+                let prefix = keys::out_segment_cell_prefix(&self.cell_id);
+                let mut segments = self.scan_prefix(prefix.as_bytes()).await?;
+                let exists = segments.next().await.map_err(provider_backend_error)?.is_some();
+                if exists {
+                    self.check_work()?;
+                }
+                Ok::<_, GraphProviderError>(exists)
+            })
+            .await?;
+        if *has_segments {
+            return Err(GraphProviderError::UnsupportedCapability {
+                capability: "relationship reads over segmented outbound adjacency",
+            });
+        }
+        Ok(())
     }
 
     async fn write_back_catalog(&self) -> hydradb_graph_provider::Result<Arc<std::collections::BTreeSet<String>>> {
@@ -351,13 +382,11 @@ impl ProviderReadView for SlateGraphReadView {
         validate_page(&spec.page)?;
         let mut fingerprint_spec = spec.clone();
         fingerprint_spec.page.continuation = None;
-        let last_key = continuation_position(&spec.page, &self.identity, "scan_relationships", &fingerprint_spec)?;
+        let start_after = continuation_position(&spec.page, &self.identity, "scan_relationships", &fingerprint_spec)?;
         let view = self.clone();
-        let prefix = keys::relationship_cell_prefix(self.cell_id.as_ref());
         let state = RelationshipScanState {
-            iter: None,
-            prefix,
-            last_key,
+            merge: None,
+            start_after,
             pending: None,
             emitted: 0,
             page_limit: spec.page.limit,
@@ -371,6 +400,13 @@ impl ProviderReadView for SlateGraphReadView {
             self.cancellation.clone(),
             self.deadline,
         ))
+    }
+
+    fn scan_relationships_ordered(
+        &self,
+        request: hydradb_graph_provider::OrderedRelationshipScanRequest,
+    ) -> hydradb_graph_provider::Result<GraphBatchStream> {
+        ordered::scan(self, request)
     }
 
     fn seek(&self, spec: SeekSpec) -> hydradb_graph_provider::Result<GraphBatchStream> {
@@ -425,53 +461,58 @@ impl ProviderReadView for SlateGraphReadView {
         ))
     }
 
+    fn expand_exact_neighbors(&self, request: ExpansionRequest) -> hydradb_graph_provider::Result<Option<GraphBatchStream>> {
+        request.validate()?;
+        if request.depth != ExpansionDepth::Fixed
+            || request.path_mode != hydradb_graph_provider::PathMode::Endpoints
+            || request.constraints.direction != hydradb_graph_provider::RelationshipDirection::Outgoing
+            || request.inputs.iter().any(|input| !input.excluded_relationships.is_empty())
+        {
+            return Ok(None);
+        }
+        Ok(Some(exact::scan(self, request)))
+    }
+
     fn fetch_nodes(&self, request: NodeFetchRequest) -> hydradb_graph_provider::Result<GraphBatchStream> {
         let view = self.clone();
-        let stream = stream::try_unfold(
-            (view, request, 0_usize, None),
-            |(view, request, mut offset, mut pending)| async move {
-                if offset >= request.entities.len() && pending.is_none() {
-                    return Ok(None);
-                }
-                if offset == 0 && pending.is_none() {
-                    view.refuse_write_back_node_read(&request.projection, &[]).await?;
-                }
-                let mut rows = Vec::new();
-                let mut bytes = BatchByteSizer::new(view.max_batch_bytes);
-                while rows.len() < view.max_batch_rows as usize && (pending.is_some() || offset < request.entities.len()) {
-                    let row = if let Some(row) = pending.take() {
-                        row
-                    } else {
-                        let key = &request.entities[offset];
-                        offset += 1;
-                        view.check_work()?;
-                        match view.node_metadata(key.node_id.0).await? {
-                            Some(metadata) => NodeFetchRow {
-                                ordinal: key.input_ordinal,
-                                row: NodeRow::present(key.node_id.0, project_node(&metadata, &request.projection)),
-                            },
-                            None if request.missing == MissingEntityPolicy::Preserve => NodeFetchRow {
-                                ordinal: key.input_ordinal,
-                                row: NodeRow::missing(),
-                            },
-                            None => {
-                                return Err(GraphProviderError::MissingEntity {
+        let stream = stream::try_unfold((view, request, FetchCursor::new()), |(view, request, mut cursor)| async move {
+            if cursor.is_exhausted(request.entities.len()) {
+                return Ok(None);
+            }
+            if cursor.is_at_start() {
+                view.refuse_write_back_node_read(&request.projection, &[]).await?;
+            }
+            let rows = cursor
+                .next_rows(
+                    request.entities.len(),
+                    view.max_batch_rows as usize,
+                    view.max_batch_bytes,
+                    |index| {
+                        let (view, request) = (&view, &request);
+                        async move {
+                            let key = &request.entities[index];
+                            view.check_work()?;
+                            match view.node_metadata(key.node_id.0).await? {
+                                Some(metadata) => Ok(NodeFetchRow {
+                                    ordinal: key.input_ordinal,
+                                    row: NodeRow::present(key.node_id.0, project_node(&metadata, &request.projection)),
+                                }),
+                                None if request.missing == MissingEntityPolicy::Preserve => Ok(NodeFetchRow {
+                                    ordinal: key.input_ordinal,
+                                    row: NodeRow::missing(),
+                                }),
+                                None => Err(GraphProviderError::MissingEntity {
                                     input_ordinal: key.input_ordinal,
-                                });
+                                }),
                             }
                         }
-                    };
-                    let row_bytes = estimated_node_row_bytes(&row.row)?;
-                    if !bytes.try_add(row_bytes, rows.is_empty()) {
-                        pending = Some(row);
-                        break;
-                    }
-                    rows.push(row);
-                }
-                let batch = node_fetch_batch(&rows).map_err(|error| backend_error("arrow", error))?;
-                Ok(Some((batch, (view, request, offset, pending))))
-            },
-        );
+                    },
+                    |row| estimated_node_row_bytes(&row.row),
+                )
+                .await?;
+            let batch = node_fetch_batch(&rows).map_err(|error| backend_error("arrow", error))?;
+            Ok(Some((batch, (view, request, cursor))))
+        });
         Ok(GraphBatchStream::new(
             stream,
             self.bounds(None),
@@ -483,51 +524,44 @@ impl ProviderReadView for SlateGraphReadView {
 
     fn fetch_relationships(&self, request: RelationshipFetchRequest) -> hydradb_graph_provider::Result<GraphBatchStream> {
         let view = self.clone();
-        let stream = stream::try_unfold(
-            (view, request, 0_usize, None),
-            |(view, request, mut offset, mut pending)| async move {
-                if offset >= request.entities.len() && pending.is_none() {
-                    return Ok(None);
-                }
-                let mut rows = Vec::new();
-                let mut bytes = BatchByteSizer::new(view.max_batch_bytes);
-                while rows.len() < view.max_batch_rows as usize && (pending.is_some() || offset < request.entities.len()) {
-                    let row = if let Some(row) = pending.take() {
-                        row
-                    } else {
-                        let key = &request.entities[offset];
-                        offset += 1;
-                        view.check_work()?;
-                        match view.relationship_by_id(key.relationship_id).await? {
-                            Some(record) => RelationshipFetchRow {
-                                ordinal: key.input_ordinal,
-                                row: Some(project_relationship(&record, &request.projection)),
-                            },
-                            None if request.missing == MissingEntityPolicy::Preserve => RelationshipFetchRow {
-                                ordinal: key.input_ordinal,
-                                row: None,
-                            },
-                            None => {
-                                return Err(GraphProviderError::MissingEntity {
+        let stream = stream::try_unfold((view, request, FetchCursor::new()), |(view, request, mut cursor)| async move {
+            if cursor.is_exhausted(request.entities.len()) {
+                return Ok(None);
+            }
+            let rows = cursor
+                .next_rows(
+                    request.entities.len(),
+                    view.max_batch_rows as usize,
+                    view.max_batch_bytes,
+                    |index| {
+                        let (view, request) = (&view, &request);
+                        async move {
+                            let key = &request.entities[index];
+                            view.check_work()?;
+                            match view.relationship_by_id(key.relationship_id).await? {
+                                Some(record) => Ok(RelationshipFetchRow {
+                                    ordinal: key.input_ordinal,
+                                    row: Some(project_relationship(&record, &request.projection)),
+                                }),
+                                None if request.missing == MissingEntityPolicy::Preserve => Ok(RelationshipFetchRow {
+                                    ordinal: key.input_ordinal,
+                                    row: None,
+                                }),
+                                None => Err(GraphProviderError::MissingEntity {
                                     input_ordinal: key.input_ordinal,
-                                });
+                                }),
                             }
                         }
-                    };
-                    let row_bytes = match &row.row {
-                        Some(row) => estimated_relationship_row_bytes(row)?,
-                        None => 64,
-                    };
-                    if !bytes.try_add(row_bytes, rows.is_empty()) {
-                        pending = Some(row);
-                        break;
-                    }
-                    rows.push(row);
-                }
-                let batch = relationship_fetch_batch(&rows).map_err(|error| backend_error("arrow", error))?;
-                Ok(Some((batch, (view, request, offset, pending))))
-            },
-        );
+                    },
+                    |row| match &row.row {
+                        Some(row) => estimated_relationship_row_bytes(row),
+                        None => Ok(64),
+                    },
+                )
+                .await?;
+            let batch = relationship_fetch_batch(&rows).map_err(|error| backend_error("arrow", error))?;
+            Ok(Some((batch, (view, request, cursor))))
+        });
         Ok(GraphBatchStream::new(
             stream,
             self.bounds(None),
@@ -535,6 +569,68 @@ impl ProviderReadView for SlateGraphReadView {
             self.cancellation.clone(),
             self.deadline,
         ))
+    }
+}
+
+/// Walks a fetch request's keys in input order, one bounded batch at a time.
+///
+/// Node and relationship fetches share this so they agree on how a batch is
+/// cut: at most `max_rows` rows, and no more than `max_bytes` estimated bytes
+/// unless the batch would otherwise be empty. A row that would overflow a
+/// non-empty batch is held and opens the next one, so no row is fetched twice
+/// or dropped. Lookup, projection and missing-entity policy stay with the
+/// caller's `fetch`.
+struct FetchCursor<R> {
+    offset: usize,
+    pending: Option<R>,
+}
+
+impl<R> FetchCursor<R> {
+    fn new() -> Self {
+        Self { offset: 0, pending: None }
+    }
+
+    fn is_exhausted(&self, len: usize) -> bool {
+        self.offset >= len && self.pending.is_none()
+    }
+
+    /// True before the first row has been fetched.
+    fn is_at_start(&self) -> bool {
+        self.offset == 0 && self.pending.is_none()
+    }
+
+    /// Fetches the next batch of rows, starting with any row held back from
+    /// the previous batch. `fetch` receives the index of the key to read.
+    async fn next_rows<F, Fut>(
+        &mut self,
+        len: usize,
+        max_rows: usize,
+        max_bytes: u64,
+        mut fetch: F,
+        row_bytes: impl Fn(&R) -> hydradb_graph_provider::Result<u64>,
+    ) -> hydradb_graph_provider::Result<Vec<R>>
+    where
+        F: FnMut(usize) -> Fut,
+        Fut: Future<Output = hydradb_graph_provider::Result<R>>,
+    {
+        let mut rows = Vec::new();
+        let mut bytes = BatchByteSizer::new(max_bytes);
+        while rows.len() < max_rows && (self.pending.is_some() || self.offset < len) {
+            let row = match self.pending.take() {
+                Some(row) => row,
+                None => {
+                    let index = self.offset;
+                    self.offset += 1;
+                    fetch(index).await?
+                }
+            };
+            if !bytes.try_add(row_bytes(&row)?, rows.is_empty()) {
+                self.pending = Some(row);
+                break;
+            }
+            rows.push(row);
+        }
+        Ok(rows)
     }
 }
 
@@ -652,12 +748,100 @@ fn scan_stateful_stream(
 }
 
 struct RelationshipScanState {
-    iter: Option<DbIterator>,
-    prefix: String,
-    last_key: Option<Vec<u8>>,
-    pending: Option<(Vec<u8>, RelationshipRow)>,
+    merge: Option<RelationshipScanMerge>,
+    start_after: Option<Vec<u8>>,
+    pending: Option<RelationshipRow>,
     emitted: usize,
     page_limit: usize,
+}
+
+/// Merge the ordered adjacency and identified relationship key ranges. An
+/// adjacency row represents a structural relationship when no identified row
+/// has the same type and endpoints.
+struct RelationshipScanMerge {
+    edges: Option<DbIterator>,
+    records: Option<DbIterator>,
+    edge: Option<EdgeRecord>,
+    record: Option<RelationshipRecord>,
+    edge_has_record: bool,
+}
+
+enum ScannedRelationship {
+    Structural(EdgeRecord),
+    Identified(RelationshipRecord),
+}
+
+impl RelationshipScanMerge {
+    async fn open(view: &SlateGraphReadView, include_structural: bool) -> hydradb_graph_provider::Result<Self> {
+        let edges = if include_structural {
+            view.require_canonical_relationship_adjacency().await?;
+            let prefix = keys::out_edge_cell_prefix(&view.cell_id);
+            Some(view.scan_prefix(prefix.as_bytes()).await?)
+        } else {
+            None
+        };
+        let record_prefix = keys::relationship_cell_prefix(&view.cell_id);
+        let records = view.scan_prefix(record_prefix.as_bytes()).await?;
+        Ok(Self {
+            edges,
+            records: Some(records),
+            edge: None,
+            record: None,
+            edge_has_record: false,
+        })
+    }
+
+    async fn next(&mut self, view: &SlateGraphReadView) -> hydradb_graph_provider::Result<Option<ScannedRelationship>> {
+        loop {
+            if self.edge.is_none() {
+                self.edge = next_relationship_entry(view, &mut self.edges, decode_edge_record).await?;
+            }
+            if self.record.is_none() {
+                self.record = next_relationship_entry(view, &mut self.records, decode_relationship_record).await?;
+            }
+            // A type can contain '-' or '.', which sort before the key separator.
+            let order = match (&self.edge, &self.record) {
+                (Some(edge), Some(record)) => edge
+                    .edge_type
+                    .bytes()
+                    .chain(std::iter::once(b'/'))
+                    .cmp(record.edge_type.bytes().chain(std::iter::once(b'/')))
+                    .then_with(|| (edge.src, edge.dst).cmp(&(record.src, record.dst))),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => return Ok(None),
+            };
+            match order {
+                Ordering::Less => {
+                    let edge = self.edge.take();
+                    if !std::mem::take(&mut self.edge_has_record) {
+                        return Ok(edge.map(ScannedRelationship::Structural));
+                    }
+                }
+                Ordering::Equal => {
+                    self.edge_has_record = true;
+                    return Ok(self.record.take().map(ScannedRelationship::Identified));
+                }
+                Ordering::Greater => return Ok(self.record.take().map(ScannedRelationship::Identified)),
+            }
+        }
+    }
+}
+
+async fn next_relationship_entry<T>(
+    view: &SlateGraphReadView,
+    iter: &mut Option<DbIterator>,
+    decode: fn(&str, &[u8]) -> crate::Result<T>,
+) -> hydradb_graph_provider::Result<Option<T>> {
+    let Some(open) = iter.as_mut() else { return Ok(None) };
+    view.check()?;
+    let Some(kv) = open.next().await.map_err(provider_backend_error)? else {
+        *iter = None;
+        return Ok(None);
+    };
+    view.check_work()?;
+    let key = String::from_utf8_lossy(&kv.key);
+    decode(&key, &kv.value).map(Some).map_err(provider_backend_error)
 }
 
 fn relationship_scan_stream(
@@ -674,50 +858,74 @@ fn relationship_scan_stream(
             if max_rows == 0 {
                 return Ok(None);
             }
-            if cursor.iter.is_none() {
-                cursor.iter = Some(view.scan_prefix(cursor.prefix.as_bytes()).await?);
+            if cursor.merge.is_none() {
+                cursor.merge = Some(RelationshipScanMerge::open(&view, spec.include_structural).await?);
             }
+            let merge = cursor.merge.as_mut().expect("opened above");
             let mut rows = Vec::with_capacity(max_rows);
             let mut bytes = BatchByteSizer::new(view.max_batch_bytes);
-            if let Some((key, row)) = cursor.pending.take() {
+            if let Some(row) = cursor.pending.take() {
                 bytes.try_add(estimated_relationship_row_bytes(&row)?, true);
-                cursor.last_key = Some(key);
                 rows.push(row);
             }
             while rows.len() < max_rows {
                 view.check()?;
-                let Some(kv) = cursor
-                    .iter
-                    .as_mut()
-                    .expect("opened above")
-                    .next()
-                    .await
-                    .map_err(provider_backend_error)?
-                else {
-                    break;
+                let Some(entry) = merge.next(&view).await? else { break };
+                let (edge_type, source, destination, relationship_id, metadata) = match entry {
+                    ScannedRelationship::Structural(edge) => (edge.edge_type, edge.src, edge.dst, None, None),
+                    ScannedRelationship::Identified(record) => (
+                        record.edge_type,
+                        record.src,
+                        record.dst,
+                        Some(record.relationship_id),
+                        Some(record.metadata),
+                    ),
                 };
-                view.check_work()?;
-                if cursor.last_key.as_ref().is_some_and(|last| kv.key.as_ref() <= last.as_slice()) {
+                if !spec.relationship_types.is_empty() && !spec.relationship_types.iter().any(|ty| ty.as_ref() == edge_type) {
                     continue;
                 }
-                let key = String::from_utf8_lossy(&kv.key).into_owned();
-                let record = decode_relationship_record(&key, &kv.value).map_err(provider_backend_error)?;
-                if !spec.relationship_types.is_empty() && !spec.relationship_types.iter().any(|ty| ty.as_ref() == record.edge_type) {
+                if spec.source_node_id.is_some_and(|id| id.0 != source) || spec.destination_node_id.is_some_and(|id| id.0 != destination) {
                     continue;
                 }
-                if spec.source_node_id.is_some_and(|id| id.0 != record.src) || spec.destination_node_id.is_some_and(|id| id.0 != record.dst)
+                if cursor.start_after.as_ref().is_some_and(|start| {
+                    let key = match relationship_id {
+                        Some(id) => keys::relationship(&view.cell_id, &edge_type, source, destination, id),
+                        None => keys::relationship_edge_prefix(&view.cell_id, &edge_type, source, destination),
+                    };
+                    key.as_bytes() <= start.as_slice()
+                }) {
+                    continue;
+                }
+                let metadata = match metadata {
+                    Some(metadata) => metadata,
+                    None if spec.predicates.is_empty() && spec.projection.properties == PropertySelection::None => EdgeMetadata::default(),
+                    None => {
+                        view.check_work()?;
+                        let key = keys::edge_metadata(&view.cell_id, &edge_type, source, destination);
+                        match view.get(key.as_bytes()).await? {
+                            Some(value) => decode_edge_metadata(&key, &value).map_err(provider_backend_error)?,
+                            None => EdgeMetadata::default(),
+                        }
+                    }
+                };
+                if !spec
+                    .predicates
+                    .iter()
+                    .all(|predicate| relationship_predicate(predicate, relationship_id, &edge_type, &metadata))
                 {
                     continue;
                 }
-                if !spec.predicates.iter().all(|predicate| relationship_predicate(predicate, &record)) {
-                    continue;
-                }
-                let row = project_relationship(&record, &spec.projection);
+                let row = RelationshipRow {
+                    source,
+                    destination,
+                    relationship_type: edge_type,
+                    relationship_id,
+                    properties: project_relationship_properties(&metadata, &spec.projection),
+                };
                 if !bytes.try_add(estimated_relationship_row_bytes(&row)?, rows.is_empty()) {
-                    cursor.pending = Some((kv.key.to_vec(), row));
+                    cursor.pending = Some(row);
                     break;
                 }
-                cursor.last_key = Some(kv.key.to_vec());
                 rows.push(row);
             }
             if rows.is_empty() {
@@ -846,17 +1054,20 @@ fn project_node(metadata: &VertexMetadata, projection: &PropertyProjection) -> V
 }
 
 fn project_relationship(record: &RelationshipRecord, projection: &PropertyProjection) -> RelationshipRow {
-    let properties = project_properties(&record.metadata.properties, &projection.properties);
     RelationshipRow {
         source: record.src,
         destination: record.dst,
         relationship_type: record.edge_type.clone(),
         relationship_id: Some(record.relationship_id),
-        properties: properties
-            .into_iter()
-            .map(|(key, value)| (key, crate::property_to_cypher(&value)))
-            .collect(),
+        properties: project_relationship_properties(&record.metadata, projection),
     }
+}
+
+fn project_relationship_properties(metadata: &EdgeMetadata, projection: &PropertyProjection) -> BTreeMap<String, CypherValue> {
+    project_properties(&metadata.properties, &projection.properties)
+        .into_iter()
+        .map(|(key, value)| (key, crate::property_to_cypher(&value)))
+        .collect()
 }
 
 fn project_properties(
@@ -889,16 +1100,19 @@ fn node_predicate(predicate: &Predicate, id: NodeId, metadata: &VertexMetadata) 
     }
 }
 
-fn relationship_predicate(predicate: &Predicate, record: &RelationshipRecord) -> bool {
+fn relationship_predicate(predicate: &Predicate, id: Option<u64>, edge_type: &str, metadata: &EdgeMetadata) -> bool {
     match predicate {
-        Predicate::And(predicates) => predicates.iter().all(|predicate| relationship_predicate(predicate, record)),
-        Predicate::Or(predicates) => predicates.iter().any(|predicate| relationship_predicate(predicate, record)),
-        Predicate::Not(predicate) => !relationship_predicate(predicate, record),
-        Predicate::RelationshipIdEquals(id) => id.0 == record.relationship_id,
-        Predicate::RelationshipTypeEquals(ty) => ty.as_ref() == record.edge_type,
-        Predicate::PropertyExists(key) => record.metadata.properties.contains_key(key.as_ref()),
-        Predicate::PropertyEquals { key, value } => record
-            .metadata
+        Predicate::And(predicates) => predicates
+            .iter()
+            .all(|predicate| relationship_predicate(predicate, id, edge_type, metadata)),
+        Predicate::Or(predicates) => predicates
+            .iter()
+            .any(|predicate| relationship_predicate(predicate, id, edge_type, metadata)),
+        Predicate::Not(predicate) => !relationship_predicate(predicate, id, edge_type, metadata),
+        Predicate::RelationshipIdEquals(expected) => Some(expected.0) == id,
+        Predicate::RelationshipTypeEquals(ty) => ty.as_ref() == edge_type,
+        Predicate::PropertyExists(key) => metadata.properties.contains_key(key.as_ref()),
+        Predicate::PropertyEquals { key, value } => metadata
             .properties
             .get(key.as_ref())
             .is_some_and(|actual| semantic_eq(&crate::property_to_cypher(actual), value)),
@@ -1316,8 +1530,12 @@ fn reserve_seek_row<T>(view: &SlateGraphReadView, rows: &mut Vec<T>) -> hydradb_
 
 // Indexes preserve storage types; Cypher equality does not. Probe every exact
 // scalar representation, including legacy signed-positive integers and ±0.0.
-fn semantic_seek_encodings(value: &CypherValue) -> hydradb_graph_provider::Result<Vec<String>> {
-    let mut candidates = vec![storage_property(value)?];
+pub(crate) fn semantic_seek_encodings(value: &CypherValue) -> hydradb_graph_provider::Result<Vec<String>> {
+    let mut candidates = if matches!(value, CypherValue::Integer(_)) {
+        Vec::new()
+    } else {
+        vec![storage_property(value)?]
+    };
     let integer = match value {
         CypherValue::Integer(integer) => Some(*integer),
         CypherValue::Float(float) if float.is_finite() => {
@@ -1374,6 +1592,9 @@ fn expansion_stream(
     stream::try_unfold(
         (view, request, ExpansionState::default()),
         |(view, request, mut state)| async move {
+            if request.constraints.types.is_empty() && !request.inputs.is_empty() {
+                view.require_canonical_relationship_adjacency().await?;
+            }
             let batch = next_expansion_batch(&view, &request, &mut state).await?;
             Ok(batch.map(|batch| (batch, (view, request, state))))
         },
@@ -1440,6 +1661,7 @@ async fn next_expansion_batch(
                     view.budget.consume_retained_bytes(u64::try_from(retained).unwrap_or(u64::MAX))?;
                     let key = String::from_utf8_lossy(&kv.key).into_owned();
                     let record = decode_relationship_record(&key, &kv.value).map_err(provider_backend_error)?;
+                    tracing::trace!(target: "hydradb_query_work", "expansion relationship record read");
                     state.relationship_found = true;
                     let relationship_id = record.relationship_id;
                     let destination = if record.src == input.source_node_id.0 {

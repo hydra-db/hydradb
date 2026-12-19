@@ -1,6 +1,6 @@
 //! Whether this engine can run a plan, decided without touching storage.
 //!
-//! The engine used to answer "can you run this?" only by
+//!  Workstream 1. The engine used to answer "can you run this?" only by
 //! starting to run it and surfacing [`EngineError::UnsupportedPlan`] from
 //! whichever operator first noticed. That answer arrives after a read session is
 //! open and, for a routing caller, too late to be useful: a router wants the
@@ -21,7 +21,7 @@
 use hydradb_cypher_ast::QueryFailureReason;
 use std::collections::BTreeSet;
 
-use crate::prepare::column_names;
+use crate::plan::column_names;
 use crate::{EngineError, EngineResult, GraphLogicalPlan, GraphPhysicalPlan, PhysicalExpression, PhysicalProjection, Symbol};
 
 /// A plan's root is not a result-producing shape.
@@ -325,7 +325,9 @@ fn physical_binding_plan(plan: &GraphPhysicalPlan) -> ShapeResult {
         // Same reasoning as the range probe below: the probe answers from the
         // edge index or declines to its fallback at run time, so the plan is
         // runnable only if the fallback is.
-        GraphPhysicalPlan::RelationshipTypeProbe { fallback, .. } => physical_binding_plan(fallback),
+        GraphPhysicalPlan::RelationshipTypeProbe { fallback, .. } | GraphPhysicalPlan::OrderedNeighborPage { fallback, .. } => {
+            physical_binding_plan(fallback)
+        }
         GraphPhysicalPlan::Unwind { input, .. }
         | GraphPhysicalPlan::Filter { input, .. }
         | GraphPhysicalPlan::Sort { input, .. }
@@ -443,6 +445,8 @@ fn collect_produced_symbols(plan: &GraphPhysicalPlan, symbols: &mut BTreeSet<Sym
             symbols.insert(relationship.clone());
             symbols.insert(to.clone());
         }
+        // Binds what the plan it replaced binds.
+        GraphPhysicalPlan::OrderedNeighborPage { fallback, .. } => collect_produced_symbols(fallback, symbols),
         GraphPhysicalPlan::Expand {
             input, relationship, to, ..
         } => {

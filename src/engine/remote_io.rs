@@ -285,7 +285,6 @@ fn count_streamed_bytes(
     let stream = stream.inspect(move |chunk| {
         if let Ok(bytes) = chunk {
             counters.get_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-            profile::note_get_bytes(bytes.len());
         }
     });
     let Some(profile) = profile else {
@@ -298,7 +297,7 @@ fn count_streamed_bytes(
             let started = profile.as_ref().map(|_| std::time::Instant::now());
             let chunk = stream.next().await?;
             if let (Some(p), Some(started)) = (profile, started) {
-                p.record_chunk(started.elapsed());
+                p.record_chunk(started.elapsed(), chunk.as_ref().map_or(0, |bytes| bytes.len()));
             }
             Some((chunk, stream))
         }

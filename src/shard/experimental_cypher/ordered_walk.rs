@@ -698,7 +698,7 @@ impl GraphShard {
                 if memberships.is_empty() && request.max_index_entries.is_none() {
                     self.charge_query_index_candidates("experimental_ordered_vertex_property_candidates", budget, 1)?;
                 }
-                if !request.accepts(&entry.value) {
+                if !request.accepts(&entry.value).map_err(experimental_engine_error)? {
                     continue;
                 }
                 // A probe already named the vertices that can qualify, so an
@@ -912,9 +912,15 @@ pub(super) fn stream_range(
         seeks.push(Seek::From(start.into_bytes()));
     }
     if let Some(bound) = &request.lower {
+        if rank(&bound.value).is_some_and(|rank| rank != stream.rank) {
+            return Ok(None);
+        }
         seeks.push(seek(stream, &bound.value, true)?);
     }
     if let Some(bound) = &request.upper {
+        if rank(&bound.value).is_some_and(|rank| rank != stream.rank) {
+            return Ok(None);
+        }
         seeks.push(seek(stream, &bound.value, false)?);
     }
     // A continuation starts at the cursor itself, not at its value. Seeking

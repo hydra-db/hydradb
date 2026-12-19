@@ -117,15 +117,17 @@ async fn production_adapters_execute_reads_and_shared_transactional_writes() {
                     "{query}: {rows:?}"
                 );
             }
-            let ambiguous = "MATCH (n:A) UNWIND [n, n.id] AS x RETURN x";
-            adapter.syntax(&mut session, ambiguous).await.expect("ambiguous syntax");
-            adapter.prepare(&mut session, ambiguous).await.expect("ambiguous preparation");
-            let error = adapter
-                .execute(&mut session, ambiguous, 3)
-                .await
-                .expect_err("ambiguous value must be unsupported");
-            assert!(
-                matches!(error, hydradb_cypher_tck_harness::lifecycle::AdapterFailure::Unsupported(message) if message.contains("ambiguous scalar-or-node provenance"))
+            let (columns, rows) = execute_rows!("MATCH (n:A) UNWIND [n, n.id] AS x RETURN x");
+            assert_eq!(columns, ["x"]);
+            assert_eq!(
+                rows,
+                vec![
+                    vec![Value::Node(hydradb_cypher_tck_harness::values::Node {
+                        labels: ["A".into()].into_iter().collect(),
+                        properties: BTreeMap::new(),
+                    })],
+                    vec![Value::Integer(1)],
+                ]
             );
         }
 
@@ -231,6 +233,62 @@ async fn row_results_answer_to_the_row_cap_not_the_vertex_cap() {
     }
     vertex_tight.close().await.expect("close shard");
     row_tight.close().await.expect("close shard");
+}
+
+#[cfg(feature = "datafusion-cypher-engine")]
+#[tokio::test]
+async fn datafusion_adapter_executes_reads_and_writes_with_canonical_values() {
+    let corpus = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("query-language/cypher/tck/upstream");
+    let adapter = conformance_support::datafusion::adapter(&corpus);
+    let mut session = adapter.create().await.expect("create isolated graph");
+    adapter.parameters(&mut session, &BTreeMap::new()).await.expect("empty parameters");
+    macro_rules! rows {
+        ($query:expr, $line:expr) => {{
+            adapter.syntax(&mut session, $query).await.expect("syntax");
+            adapter.prepare(&mut session, $query).await.expect("preparation");
+            match adapter.execute(&mut session, $query, $line).await.expect("execution").outcome {
+                QueryOutcome::Rows { columns, rows } => (columns, rows),
+                QueryOutcome::Error(error) => panic!("{} returned diagnostic: {error:?}", $query),
+            }
+        }};
+    }
+
+    rows!("CREATE (a:A {id: 1, name: 'a'})-[:LINK {w: 2}]->(b:B {id: 2})", 1);
+    let (columns, result) = rows!("MATCH (n:A) RETURN n.name AS name, n AS node", 2);
+    assert_eq!(columns, ["name", "node"]);
+    assert!(
+        matches!(result.as_slice(), [row] if matches!(row.as_slice(), [Value::String(name), Value::Node(node)] if name == "a" && node.labels.contains("A"))),
+        "{result:?}"
+    );
+    let (_, result) = rows!("MATCH (:A)-[r:LINK]->() RETURN r", 3);
+    assert!(
+        matches!(result.as_slice(), [row] if matches!(row.as_slice(), [Value::Relationship(edge)] if edge.relationship_type == "LINK" && edge.properties.get("w") == Some(&Value::Integer(2)))),
+        "{result:?}"
+    );
+    let (_, result) = rows!("RETURN [1, 2.5, null] AS list", 4);
+    assert_eq!(
+        result,
+        vec![vec![Value::List(vec![
+            Value::Integer(1),
+            Value::Float(2.5_f64.to_bits()),
+            Value::Null
+        ])]]
+    );
+
+    let state = adapter.observe_graph(&mut session).await.expect("committed graph inspection");
+    assert_eq!(state.nodes.len(), 2);
+    assert_eq!(state.relationships.len(), 1);
+
+    let mut map_parameter = BTreeMap::new();
+    map_parameter.insert("m".to_string(), Value::Map(BTreeMap::new()));
+    let rejection = adapter
+        .parameters(&mut session, &map_parameter)
+        .await
+        .expect_err("map parameters are rejected");
+    assert!(
+        matches!(&rejection, hydradb_cypher_tck_harness::lifecycle::AdapterFailure::Unsupported(reason) if reason.contains("is a map value"))
+    );
+    adapter.close(session).await.expect("close graph");
 }
 
 #[tokio::test]
@@ -360,6 +418,8 @@ fn run_official_corpus_from_environment() {
     let adapter = match engine.as_str() {
         "legacy" => legacy::adapter(corpus.parent().expect("features has tck parent")),
         "experimental" => experimental::adapter(corpus.parent().expect("features has tck parent")),
+        #[cfg(feature = "datafusion-cypher-engine")]
+        "datafusion" => conformance_support::datafusion::adapter(corpus.parent().expect("features has tck parent")),
         other => panic!("unsupported TCK_ENGINE {other}"),
     };
     let mut records = Vec::new();

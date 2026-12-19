@@ -10,9 +10,9 @@ use hydradb_protocol::bolt::{decode_summary, failure, run_extra, sig, success, C
 use hydradb_protocol::boltr::error::BoltError;
 use hydradb_protocol::boltr::types::{BoltDict, BoltValue};
 use hydradb_protocol::{codes, owner::parse_owner_hint};
+use hydradb_proxy_core::types::{Access, NodeId, Operation, Outcome, Protocol, RetryDecision, RouteKey};
+use hydradb_proxy_core::{AdmitError, Permit, Placement, RetryClass, Route, RouteOutcome};
 use tokio::io::{AsyncRead, AsyncWrite};
-use turbolay_proxy_core::types::{Access, NodeId, Operation, Outcome, Protocol, RetryDecision, RouteKey};
-use turbolay_proxy_core::{AdmitError, Permit, Placement, RetryClass, Route, RouteOutcome};
 
 use crate::pool::{release, PooledConn};
 use crate::session::Session;
@@ -50,7 +50,13 @@ impl<P: Placement> BoltProxy<P> {
         };
         let key = match self.resolver.resolve(extra.db.as_deref()) {
             Ok(key) => key,
-            Err(error) => return refuse(session, codes::STATEMENT_INVALID_SYNTAX, &error.to_string()).await,
+            Err(error) => {
+                session
+                    .writer
+                    .send(&crate::resolve::database_failure(error, self.resolver.base_database()))
+                    .await?;
+                return Ok(UnitEnd::Failed);
+            }
         };
         let operation = Operation {
             access: if extra.read { Access::Read } else { Access::Write },

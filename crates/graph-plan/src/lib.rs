@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod compatibility;
+mod display;
 mod error;
 mod explain;
 mod graph_ir;
@@ -18,6 +19,7 @@ mod physical;
 mod planner;
 mod value;
 
+pub use display::public_expression_name;
 pub use error::{GraphPlanError, GraphPlanResult};
 pub use explain::explain_physical_plan;
 pub use graph_ir::{

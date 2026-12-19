@@ -1,6 +1,4 @@
 use super::*;
-use crate::core::memory_diagnostics::MemoryDiagnosticGuard;
-pub(crate) use hydradb_graph_slate::core::lifecycle::GraphWritePermit;
 #[cfg(feature = "datafusion-cypher-engine")]
 use std::sync::OnceLock;
 
@@ -135,10 +133,8 @@ impl GraphShard {
         let operation_metrics = Arc::clone(&db.mutation_state().operation_metrics);
         let hydration_gate = Arc::new(Semaphore::new(cache_policy.hydration_permits()));
         let matrix_compilation_gate = Arc::new(Semaphore::new(memory.matrix_compilation_permits()));
-        let graph_write_permit_capacity = db.mutation_state().graph_write_permit_capacity;
-        let graph_write_gate = Arc::clone(&db.mutation_state().graph_write_gate);
-        let local_write_guard = Arc::clone(&db.mutation_state().local_write_guard);
-        let xlog_floor_ensured = Arc::clone(&db.mutation_state().xlog_floor_ensured);
+
+        let topology_marks = Arc::clone(&db.mutation_state().topology_marks);
         let artifact_build_gate = Arc::new(Semaphore::new(backpressure_policy.max_concurrent_artifact_builds.max(1)));
         let gc_gate = Arc::new(Semaphore::new(backpressure_policy.max_concurrent_gc_jobs.max(1)));
         Ok(Self {
@@ -154,16 +150,13 @@ impl GraphShard {
             operation_metrics,
             hydration_gate,
             matrix_compilation_gate,
-            graph_write_gate,
-            graph_write_permit_capacity,
+
             artifact_build_gate,
             gc_gate,
             index_policy: options.index_policy,
             await_durable_writes: options.durability.await_durable_writes,
             write_authority,
-            local_write_guard,
             local_artifact_guard: Arc::new(Mutex::new(())),
-            writer_lanes: (0..GRAPH_WRITE_LANES).map(|_| Mutex::new(())).collect(),
             matrix_artifact_cache: Mutex::new(BoundedGraphCache::new(cache_policy.max_matrix_artifacts, tenant_quota)),
             graph_index_generations: Mutex::new(BTreeMap::new()),
             matrix_cache: Mutex::new(BoundedGraphCache::new_with_byte_limit(
@@ -180,6 +173,8 @@ impl GraphShard {
             parsed_row_query_cache: Mutex::new(BoundedGraphCache::new(cache_policy.max_parsed_row_queries, tenant_quota)),
             #[cfg(feature = "experimental-cypher-engine")]
             planner_statistics: options.planner_statistics,
+            #[cfg(feature = "experimental-cypher-engine")]
+            experimental_csc_expansion: options.experimental_csc_expansion,
             #[cfg(feature = "experimental-cypher-engine")]
             planner_statistics_cache: Default::default(),
             #[cfg(feature = "experimental-cypher-engine")]
@@ -200,7 +195,7 @@ impl GraphShard {
             native_path_result_cache: Mutex::new(BoundedGraphCache::new_with_byte_limit(
                 cache_policy.max_relationship_row_sets,
                 tenant_quota,
-                memory.max_relationship_rows_bytes,
+                memory.max_native_path_result_bytes,
             )),
             #[cfg(feature = "opencypher")]
             gds_projected_graph_cache: Mutex::new(BoundedGraphCache::new_with_byte_limit(
@@ -211,7 +206,7 @@ impl GraphShard {
             #[cfg(feature = "opencypher")]
             native_path_page_cursors: Mutex::new(Default::default()),
             wal_tail_file_cache: Mutex::new(Default::default()),
-            xlog_floor_ensured,
+            topology_marks,
             #[cfg(feature = "opencypher")]
             self_handle: std::sync::OnceLock::new(),
             #[cfg(feature = "opencypher")]
@@ -267,28 +262,6 @@ impl GraphShard {
         self.index_policy.write_reverse_index()
     }
 
-    pub(crate) fn writer_lane(&self, cell_id: &str) -> &Mutex<()> {
-        &self.writer_lanes[writer_lane_index(cell_id)]
-    }
-
-    pub(crate) async fn acquire_local_write_guard(&self, cell_id: &str, operation: &'static str) -> Result<LocalWriteGuard> {
-        validate_component("cell_id", cell_id)?;
-        validate_component("operation", operation)?;
-        let guard = LocalWriteGuard::new(
-            Arc::clone(&self.local_write_guard)
-                .lock_owned()
-                .instrument(tracing::info_span!("shard.local_write_guard", hydradb.cell_id = %cell_id, hydradb.write.operation = operation))
-                .await,
-        );
-        self.await_prior_write_durability().await?;
-        self.storage.refresh_writer_fence().await?;
-        Ok(guard)
-    }
-
-    pub(crate) async fn acquire_local_write_guard_no_fence(&self, cell_id: &str, operation: &'static str) -> Result<LocalWriteGuard> {
-        self.storage.acquire_local_write_guard_no_fence(cell_id, operation).await
-    }
-
     /// Only for paths that must commit before reporting success. SlateDB fences
     /// a superseded writer at the create-only WAL barrier, so a durable commit
     /// already verifies ownership. A replay/no-op must use the manifest check
@@ -330,6 +303,8 @@ impl GraphShard {
         let relationship_row_sets = self.source_relationship_rows_cache.lock().await.len();
         #[cfg(feature = "opencypher")]
         let relationship_property_row_sets = self.relationship_property_rows_cache.lock().await.len();
+        #[cfg(feature = "opencypher")]
+        let native_path_results = self.native_path_result_cache.lock().await.len();
         GraphCacheEntryCounts {
             matrix_artifacts,
             matrix_adjacencies,
@@ -340,6 +315,8 @@ impl GraphShard {
             relationship_row_sets,
             #[cfg(feature = "opencypher")]
             relationship_property_row_sets,
+            #[cfg(feature = "opencypher")]
+            native_path_results,
         }
     }
 
@@ -356,6 +333,8 @@ impl GraphShard {
         let relationship_property_rows = self.relationship_property_rows_cache.lock().await.resident_bytes();
         #[cfg(feature = "opencypher")]
         let gds_projected_graphs = self.gds_projected_graph_cache.lock().await.resident_bytes();
+        #[cfg(feature = "opencypher")]
+        let native_path_results = self.native_path_result_cache.lock().await.resident_bytes();
         GraphCacheResidentBytes {
             matrix_adjacencies,
             graphblas_matrices,
@@ -367,6 +346,8 @@ impl GraphShard {
             relationship_property_rows,
             #[cfg(feature = "opencypher")]
             gds_projected_graphs,
+            #[cfg(feature = "opencypher")]
+            native_path_results,
         }
     }
 
@@ -387,13 +368,6 @@ impl GraphShard {
 
     pub(crate) fn record_hydration_complete(&self) {
         self.cache_metrics.record_hydration_completed();
-    }
-
-    pub(crate) async fn acquire_graph_write_permit(
-        &self,
-        operation: &'static str,
-    ) -> Result<(GraphWritePermit, MemoryDiagnosticGuard, MemoryDiagnosticGuard)> {
-        self.storage.acquire_graph_write_permit(operation).await
     }
 
     pub(crate) async fn acquire_artifact_build_permit(&self, operation: &'static str) -> Result<OwnedSemaphorePermit> {
@@ -493,7 +467,7 @@ impl GraphShard {
 
     pub(crate) async fn validate_write_fence(&self, cell_id: &str, operation: &'static str) -> Result<()> {
         self.storage.refresh_writer_fence().await?;
-        let txn = self.storage.writer()?.begin(IsolationLevel::SerializableSnapshot)?;
+        let txn = self.storage.begin_scope_txn().await?;
         self.validate_write_fence_txn(&txn, cell_id, operation).await
     }
 
@@ -538,7 +512,6 @@ impl GraphShard {
         &self,
         preflight: std::time::Duration,
         batch_build: std::time::Duration,
-        counter_read: std::time::Duration,
         commit: std::time::Duration,
     ) {
         self.operation_metrics.bulk_import_batches_profiled.fetch_add(1, Ordering::Relaxed);
@@ -549,16 +522,13 @@ impl GraphShard {
             .bulk_import_batch_build_us
             .fetch_add(duration_micros_u64(batch_build), Ordering::Relaxed);
         self.operation_metrics
-            .bulk_import_counter_read_us
-            .fetch_add(duration_micros_u64(counter_read), Ordering::Relaxed);
-        self.operation_metrics
             .bulk_import_commit_us
             .fetch_add(duration_micros_u64(commit), Ordering::Relaxed);
     }
 
     /// The relationship CREATE/MERGE counterpart of
     /// [`Self::record_bulk_import_profile`]: one call per committed
-    /// `import_relationships_batch_txn_locked` transaction, attributing its
+    /// `import_relationships_batch_txn` transaction, attributing its
     /// storage time to the phase that spent it. Recorded only on the attempt
     /// that commits, so every `_us` sum divides by `batches_profiled`; the
     /// per-attempt story, including the attempts that fail or retry, lives on
@@ -591,9 +561,6 @@ impl GraphShard {
         self.operation_metrics
             .relationship_import_segment_neighbors
             .fetch_add(profile.segment_neighbors, Ordering::Relaxed);
-        self.operation_metrics
-            .relationship_import_counter_read_us
-            .fetch_add(duration_micros_u64(profile.counter_read), Ordering::Relaxed);
         self.operation_metrics
             .relationship_import_commit_us
             .fetch_add(duration_micros_u64(profile.commit), Ordering::Relaxed);
@@ -730,25 +697,150 @@ impl GraphShard {
             storage_snapshot,
         })
     }
+}
 
-    /// The writer's state as of now, for a write that holds the cell's local
-    /// write guard and has to read under it.
-    ///
-    /// `snapshot_at` cannot serve that read. It compares against
-    /// `storage.snapshot()`, which is the statement's pinned read snapshot when
-    /// the task has one and the writer's durable snapshot otherwise. Both trail
-    /// the writer's own commits, so asking either for the transaction's epoch
-    /// fails with `SnapshotAhead`, which clients see as `BookmarkTimeout`. The
-    /// guard keeps every other writer off the cell, so the writer's current
-    /// snapshot holds the cell exactly as the transaction does.
-    pub(crate) async fn guarded_writer_snapshot(&self, cell_id: &str, _lock: &LocalWriteGuard) -> Result<GraphSnapshot<'_>> {
-        validate_component("cell_id", cell_id)?;
-        let storage_snapshot = self.storage.writer_snapshot().await?;
-        Ok(GraphSnapshot {
-            shard: self,
-            cell_id: cell_id.to_string(),
-            read_epoch: storage_snapshot.seq(),
-            storage_snapshot,
-        })
+#[cfg(all(test, feature = "opencypher"))]
+mod tests {
+    use super::*;
+    use slatedb::object_store::memory::InMemory;
+
+    #[tokio::test]
+    async fn independent_cache_byte_budgets_for_relationship_rows_and_native_path_results() {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+
+        // Case 1: Relationship rows budget is generous, native path result budget is 1 byte.
+        let memory1 = GraphMemoryConfig {
+            max_relationship_rows_bytes: 8 * 1024 * 1024,
+            max_native_path_result_bytes: 1,
+            ..GraphMemoryConfig::default()
+        };
+        let shard1 = GraphShard::open_standalone_writer_with_memory_options(
+            "graph/independent-budget-rel-generous",
+            object_store.clone(),
+            GraphOpenOptions::default(),
+            memory1,
+        )
+        .await
+        .unwrap();
+
+        shard1
+            .execute_cypher(
+                QueryContext::new("cell-a", "init-1"),
+                "CREATE (a:Entity {id: 1, name: 'alpha'})-[:RELATES]->(b:Entity {id: 2, name: 'beta'})",
+            )
+            .await
+            .unwrap();
+        shard1
+            .set_vertex_metadata(
+                "cell-a",
+                3,
+                VertexMetadata::default()
+                    .with_label("Entity")
+                    .with_property("name", VertexPropertyValue::String("gamma".to_string())),
+            )
+            .await
+            .unwrap();
+        shard1.build_graph_index("cell-a", "RELATES").await.unwrap();
+
+        let rel_result = shard1
+            .execute_cypher_rows(
+                QueryContext::new("cell-a", "rel-q1"),
+                "MATCH ({id: 1})-[:RELATES]->(b) RETURN b.id AS id",
+            )
+            .await
+            .unwrap();
+        assert_eq!(rel_result.rows.len(), 1);
+
+        let path_query = "CALL algo.MSpaths({sourceLabel: 'Entity', sourceProperty: 'name',                           sourceValues: ['alpha', 'gamma'], targetValues: ['alpha', 'gamma'],                           pairwise: true, relTypes: ['RELATES'], maxLen: 2, relDirection: 'outgoing',                           pathCount: 1, resultLimit: 10}) YIELD path RETURN path";
+        let _ = shard1
+            .execute_cypher_rows(QueryContext::new("cell-a", "path-q1"), path_query)
+            .await
+            .unwrap();
+
+        let counts1 = shard1.graph_cache_entry_counts().await;
+        let resident1 = shard1.graph_cache_resident_bytes().await;
+        assert!(counts1.relationship_row_sets >= 1);
+        assert!(resident1.source_relationship_rows > 0);
+        assert_eq!(counts1.native_path_results, 0);
+        assert_eq!(resident1.native_path_results, 0);
+        assert_eq!(
+            resident1.total(),
+            resident1.matrix_adjacencies
+                + resident1.graphblas_matrices
+                + resident1.relationship_rows
+                + resident1.source_relationship_rows
+                + resident1.relationship_property_rows
+                + resident1.gds_projected_graphs
+                + resident1.native_path_results
+        );
+        shard1.close().await.unwrap();
+
+        // Case 2: Relationship rows budget is 1 byte, native path result budget is generous.
+        let memory2 = GraphMemoryConfig {
+            max_relationship_rows_bytes: 1,
+            max_source_relationship_rows_bytes: 1,
+            max_relationship_property_rows_bytes: 1,
+            max_native_path_result_bytes: 8 * 1024 * 1024,
+            ..GraphMemoryConfig::default()
+        };
+        let shard2 = GraphShard::open_standalone_writer_with_memory_options(
+            "graph/independent-budget-path-generous",
+            object_store,
+            GraphOpenOptions::default(),
+            memory2,
+        )
+        .await
+        .unwrap();
+
+        shard2
+            .execute_cypher(
+                QueryContext::new("cell-a", "init-2"),
+                "CREATE (a:Entity {id: 1, name: 'alpha'})-[:RELATES]->(b:Entity {id: 2, name: 'beta'})",
+            )
+            .await
+            .unwrap();
+        shard2
+            .set_vertex_metadata(
+                "cell-a",
+                3,
+                VertexMetadata::default()
+                    .with_label("Entity")
+                    .with_property("name", VertexPropertyValue::String("gamma".to_string())),
+            )
+            .await
+            .unwrap();
+        shard2.build_graph_index("cell-a", "RELATES").await.unwrap();
+
+        let rel_result2 = shard2
+            .execute_cypher_rows(
+                QueryContext::new("cell-a", "rel-q2"),
+                "MATCH ({id: 1})-[:RELATES]->(b) RETURN b.id AS id",
+            )
+            .await
+            .unwrap();
+        assert_eq!(rel_result2.rows.len(), 1);
+
+        let _ = shard2
+            .execute_cypher_rows(QueryContext::new("cell-a", "path-q2"), path_query)
+            .await
+            .unwrap();
+
+        let counts2 = shard2.graph_cache_entry_counts().await;
+        let resident2 = shard2.graph_cache_resident_bytes().await;
+        assert_eq!(counts2.relationship_row_sets, 0);
+        assert_eq!(resident2.source_relationship_rows, 0);
+        assert_eq!(counts2.native_path_results, 1);
+        assert!(resident2.native_path_results > 0);
+        assert_eq!(
+            resident2.total(),
+            resident2.matrix_adjacencies
+                + resident2.graphblas_matrices
+                + resident2.relationship_rows
+                + resident2.source_relationship_rows
+                + resident2.relationship_property_rows
+                + resident2.gds_projected_graphs
+                + resident2.native_path_results
+        );
+        shard2.close().await.unwrap();
     }
 }

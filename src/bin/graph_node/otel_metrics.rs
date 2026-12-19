@@ -138,48 +138,9 @@ pub(crate) mod storage_caches;
 #[cfg(feature = "otlp")]
 use hydradb::DurationHistogramSnapshot;
 
-/// The unit an exported histogram's bounds and sum are **rendered** in.
-///
-/// The kernel measures in microseconds and only ever measures in microseconds.
-/// This is a boundary conversion, and it exists because
-/// `db.client.operation.duration` is a stable semantic convention fixed in
-/// seconds — a series claiming that name in microseconds is worse than a series
-/// with a HydraDB name.
-///
-/// It is deliberately shared by both exports. The names may diverge; the *unit*
-/// must not, or `histogram_quantile` over the Prometheus family and the same
-/// query over the OTLP family answer differently.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ExportUnit {
-    /// Export as the kernel measures. UCUM `us`.
-    Microseconds,
-    /// Divide by 1e6 at the boundary. UCUM `s`.
-    Seconds,
-}
+pub use crate::metrics::{CounterQuantity, CounterSource, ExportUnit, FieldSource};
 
 impl ExportUnit {
-    /// Render one finite bucket bound as an `le` label value.
-    ///
-    /// Character-for-character what `hydradb_telemetry::meter::HistogramUnit`
-    /// does, and it has to be: two renderings of the same bound that differ by
-    /// a trailing zero are two series to every backend downstream. `{}` on
-    /// `f64` is the shortest representation that round-trips, so 100 µs renders
-    /// as `0.0001` and 30 s as `30`.
-    pub fn render_bound(self, bound_us: u64) -> String {
-        match self {
-            Self::Microseconds => bound_us.to_string(),
-            Self::Seconds => (bound_us as f64 / 1_000_000.0).to_string(),
-        }
-    }
-
-    /// Render a microsecond sum in the export unit.
-    pub fn render_sum(self, sum_us: u64) -> String {
-        match self {
-            Self::Microseconds => sum_us.to_string(),
-            Self::Seconds => (sum_us as f64 / 1_000_000.0).to_string(),
-        }
-    }
-
     /// The same choice, spelled the way the meter spells it.
     #[cfg(feature = "otlp")]
     fn meter_unit(self) -> hydradb_telemetry::meter::HistogramUnit {
@@ -189,59 +150,6 @@ impl ExportUnit {
             Self::Seconds => HistogramUnit::Seconds,
         }
     }
-}
-
-/// Whether `graph-node` holds a live source for a metric field, or whether only
-/// some other process does.
-///
-/// # Why the type exists
-///
-/// The kernel enumerates four metrics snapshots. `graph-node` obtains three of
-/// them and cannot obtain the fourth, and before this type said so the fact lived
-/// in three doc comments that a reader had to trust. It is now declared per row
-/// and checked against the kernel's own enumeration, so a name table with more
-/// rows than there are live sources reads as a deliberate shape rather than as an
-/// abandoned migration.
-///
-/// # The evidence, as of `1d66650`
-///
-/// It is **not** a feature gap. `graph-node` requires `server-runtime`
-/// (`Cargo.toml:117`), which implies `query-service-discovery` and therefore
-/// `query-transport` (`Cargo.toml:89-98`), so `TcpQueryServer` and
-/// `TcpQueryCellClient` are compiled into the binary. It is an architectural
-/// fact: nothing constructs one.
-///
-/// - `graph-node`'s query fan-in is Bolt (`ClientBoltServer::bind`,
-///   `src/bin/graph-node.rs:247`) and HTTP (`ClientHttpServer::bind`, `:260`),
-///   both over one `ClientQueryService` whose cell client is
-///   `Arc<ScopedRoutedGraphCluster>` — in-process (`:194-196`).
-/// - Cross-node work is routed at the **Bolt protocol** layer, by handing the
-///   client a routing table (`ObjectStoreBoltRoutingTableProvider`, `:236-241`),
-///   so there is no server-to-server query hop for a transport client to make.
-/// - `QueryTransportMetrics` is owned only by `TcpQueryCellClient`
-///   (`src/query/coordination.rs:1757`) and by `TcpQueryServer` and its runtime
-///   (`:1874`, `:1881`, `:1937`). The only non-test construction of either in the
-///   tree is `MultiCellQueryCoordinator::from_service_directory`
-///   (`src/query/coordination.rs:2799`), which no binary calls — it is a library
-///   facility for an embedder that brings its own fan-out.
-///
-/// So the transport snapshot has no `graph-node` source under any feature set or
-/// configuration, and inventing a transport server to have something to enumerate
-/// would be building production code to satisfy a name table.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FieldSource {
-    /// `graph-node` holds a live snapshot of this field at runtime, so both
-    /// exports carry real series for it.
-    GraphNode,
-    /// Only a process that constructs a `TcpQueryServer` or a
-    /// `TcpQueryCellClient` holds this field's source. See the type's docs for
-    /// why `graph-node` is not such a process.
-    ///
-    /// A row marked this way is named and rendered — the field lives in the
-    /// kernel and an export must not be the thing that decides which binary is
-    /// allowed to have it — but on this binary it renders zeroes from a
-    /// default-constructed snapshot in a test and nothing at all in production.
-    TransportOnly,
 }
 
 /// One row of the OTel name table.
@@ -274,7 +182,7 @@ pub struct OtelHistogram {
     /// Declared per row rather than inferred, and cross-checked against the
     /// kernel's enumeration by
     /// [`tests::only_the_transport_histograms_declare_no_graph_node_source`].
-    /// This column is the answer to "why does the 28-row table have 26 live
+    /// This column is the answer to "why does the 32-row table have 30 live
     /// rows".
     pub source: FieldSource,
 }
@@ -284,10 +192,10 @@ pub struct OtelHistogram {
 /// Adding a histogram to a snapshot type and not adding it here fails
 /// [`tests::every_histogram_field_reaches_both_exports`].
 ///
-/// Twenty-eight rows, twenty-six of them with a `graph-node` source. That is not a table
+/// Thirty-two rows, thirty of them with a `graph-node` source. That is not a table
 /// half-finished: see [`FieldSource`], and
 /// [`tests::only_the_transport_histograms_declare_no_graph_node_source`] for the
-/// assertion that keeps the twenty-six-of-twenty-eight accounting honest.
+/// assertion that keeps the thirty-of-thirty-two accounting honest.
 pub const OTEL_HISTOGRAMS: &[OtelHistogram] = &[
     // Six rows, one instrument: the operation label splits reads from writes
     // and `hydradb.cypher_engine` splits the three engine modes, which the kernel
@@ -511,6 +419,38 @@ pub const OTEL_HISTOGRAMS: &[OtelHistogram] = &[
         source: FieldSource::GraphNode,
     },
     OtelHistogram {
+        field: "graph_index_generation_load_latency",
+        name: "hydradb.graph_index.generation.load.duration",
+        description: "Object-store body load for an indexer-published CSC generation",
+        unit: ExportUnit::Microseconds,
+        operation: None,
+        source: FieldSource::GraphNode,
+    },
+    OtelHistogram {
+        field: "graph_index_generation_decode_latency",
+        name: "hydradb.graph_index.generation.decode.duration",
+        description: "Decode and identity validation of an indexer-published CSC generation",
+        unit: ExportUnit::Microseconds,
+        operation: None,
+        source: FieldSource::GraphNode,
+    },
+    OtelHistogram {
+        field: "graph_index_generation_compile_latency",
+        name: "hydradb.graph_index.generation.compile.duration",
+        description: "Compilation of an indexer-published CSC generation on a query node",
+        unit: ExportUnit::Microseconds,
+        operation: None,
+        source: FieldSource::GraphNode,
+    },
+    OtelHistogram {
+        field: "graph_index_wal_overlay_latency",
+        name: "hydradb.graph_index.wal_overlay.duration",
+        description: "WAL replay and overlay attempts between a compiled generation and the query read epoch",
+        unit: ExportUnit::Microseconds,
+        operation: None,
+        source: FieldSource::GraphNode,
+    },
+    OtelHistogram {
         field: "rpc_latency",
         name: "hydradb.query.transport.rpc.duration",
         description: "Query-transport client RPC round-trip",
@@ -552,79 +492,12 @@ pub fn otel_instrument_groups() -> Vec<(&'static str, Vec<&'static OtelHistogram
     groups
 }
 
-/// Which snapshot type a counter row belongs to.
-///
-/// Every counter table is keyed by `(source, field)` rather than by `field`
-/// alone, because the kernel's identifiers are **not** unique across the three
-/// snapshots: `backpressure_waits` is a field of both
-/// `ClientQueryMetricsSnapshot` and `GraphOperationalMetricsSnapshot`, and they
-/// count different events at different layers. A flat table keyed by the
-/// identifier would silently give one of them the other's name.
-///
-/// There is deliberately **no variant for `QueryTransportMetricsSnapshot`**,
-/// whose twenty-three counters this binary cannot obtain — see [`FieldSource`]
-/// for the evidence and [`TRANSPORT_ONLY_COUNTERS`] for the pinned list. Its two
-/// *histograms* are named in both tables because `graph-node` renders them from a
-/// snapshot handed in by a test, and a name table that decided which binary may
-/// have a field would be the wrong thing -- but a counter with no value to render
-/// and no name to render it under is better absent than invented.
-///
-/// **This enum is the trip-wire.** Both counter name tables are keyed by
-/// `(source, field)` and every renderer in [`crate::admin`] takes a
-/// `CounterSource`, so a transport counter cannot reach either export without a
-/// variant here. Adding one does not compile until
-/// [`CounterSource::field_source`]'s exhaustive match classifies it, and
-/// classifying it as [`FieldSource::TransportOnly`] fails
-/// [`tests::every_counter_source_has_a_graph_node_snapshot`] until the tables and
-/// a renderer exist. That is what stops the series staying quietly missing on the
-/// day a source appears.
-///
-/// `Hash` because [`NodeCounters`] keys its registered instruments by
-/// `(source, field)`; see that type for why the pair and not the field alone.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum CounterSource {
-    /// `ClientQueryMetricsSnapshot`. One per node, not per shard.
-    Client,
-    /// `GraphOperationalMetricsSnapshot`. One per shard.
-    Shard,
-    /// `GraphCacheMetricsSnapshot`. One per shard.
-    ShardCache,
-}
-
-impl CounterSource {
-    /// Every variant, so the tests that must be total over them can be.
-    ///
-    /// Kept in step with the enum by
-    /// [`tests::every_counter_source_has_a_graph_node_snapshot`], which asserts
-    /// the length alongside the classification — the one place a variant added
-    /// without being listed here would otherwise slip through.
-    pub const ALL: &'static [Self] = &[Self::Client, Self::Shard, Self::ShardCache];
-
-    /// Where `graph-node` obtains a snapshot of this source, or that it cannot.
-    ///
-    /// The match is exhaustive on purpose. A variant added to
-    /// [`CounterSource`] stops this compiling until its author decides which
-    /// answer is true, and the accompanying comment is where the runtime
-    /// call site goes.
-    pub const fn field_source(self) -> FieldSource {
-        match self {
-            // `ClientQueryService::metrics()`, held by `graph-node.rs:194` and
-            // read by `admin::metrics` at `admin.rs:648`.
-            Self::Client => FieldSource::GraphNode,
-            // `ScopedRoutedGraphCluster::local_shard_runtime_metrics()`, read by
-            // `admin::metrics` at `admin.rs:668`. Both snapshots arrive on the
-            // same `GraphShardRuntimeMetrics`.
-            Self::Shard | Self::ShardCache => FieldSource::GraphNode,
-        }
-    }
-}
-
 /// Every counter on `QueryTransportMetricsSnapshot`, which `graph-node` has no
 /// source for.
 ///
 /// Written out rather than derived so the *absence* is a thing in the source
-/// tree: a reader who wonders why sixty-five counters are exported when the kernel
-/// declares eighty-eight finds the missing twenty-three named here, with
+/// tree: a reader who wonders why sixty-six counters are exported when the kernel
+/// declares eighty-nine finds the missing twenty-three named here, with
 /// [`FieldSource`] above explaining why. Pinned against the kernel's own
 /// enumeration by [`tests::the_transport_counters_are_pinned_as_sourceless`], so a
 /// counter added to that snapshot fails the build rather than joining a silent
@@ -678,6 +551,8 @@ pub enum OtelCounterExport {
     Global(&'static str),
     /// One sum per `hydradb.cell_id`, summed over every scope open on the node.
     PerCell(&'static str),
+    /// One series per cell and bounded expansion path (`csc`, `adjacency`, `seek`, `page`).
+    PerCellPath(&'static str, &'static str),
     /// Not an instrument of its own. The counter is a restatement of the `.sum`
     /// of the named histogram instruments, which are already exported, so a
     /// second instrument would be a second name for one number.
@@ -688,43 +563,13 @@ impl OtelCounterExport {
     /// The instrument name, or `None` for a derived counter.
     pub fn name(self) -> Option<&'static str> {
         match self {
-            Self::Global(name) | Self::PerCell(name) => Some(name),
+            Self::Global(name) | Self::PerCell(name) | Self::PerCellPath(name, _) => Some(name),
             Self::Derived(_) => None,
         }
     }
 }
 
-/// What an exported counter counts, which is what fixes its unit.
-///
-/// Derived from the kernel's field identifier rather than declared per row, and
-/// the derivation is the `_us` suffix: every cumulative microsecond total the
-/// kernel keeps is named for it — `gc_duration_us`, `bulk_import_commit_us`,
-/// `graph_compute_queue_us` — and nothing else is. A column would be seventy-six
-/// values to distinguish two cases, and it would be free to drift from the names
-/// the *other* export already derives from the same convention: every one of
-/// these rows is spelled `_microseconds` in [`crate::admin::PROMETHEUS_COUNTERS`].
-/// [`tests::the_microsecond_counters_are_named_for_their_unit`] holds the
-/// derivation and both name tables together in all three directions, which is
-/// what a column could not do.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CounterQuantity {
-    /// A count of events. UCUM `1`.
-    Events,
-    /// A cumulative sum of microseconds — the counter an operator divides by the
-    /// matching event count to get a mean. UCUM `us`.
-    Microseconds,
-}
-
 impl CounterQuantity {
-    /// The quantity a kernel counter field measures.
-    pub fn of_field(field: &str) -> Self {
-        if field.ends_with("_us") {
-            Self::Microseconds
-        } else {
-            Self::Events
-        }
-    }
-
     /// The same choice, spelled the way the meter spells it.
     ///
     /// There is no `Seconds` to map onto and that is deliberate on the meter's
@@ -737,6 +582,7 @@ impl CounterQuantity {
         match self {
             Self::Events => CounterUnit::Count,
             Self::Microseconds => CounterUnit::Microseconds,
+            Self::Bytes => CounterUnit::Bytes,
         }
     }
 }
@@ -746,7 +592,7 @@ impl CounterQuantity {
 /// There is no `description` field, and its absence is a decision rather than an
 /// omission. Registration needs one — [`NodeCounters::register`] passes
 /// [`OtelCounter::field`] — and the kernel identifier is the better string than a
-/// sentence would be: seventy-six generated sentences would each restate the
+/// sentence would be: seventy-seven generated sentences would each restate the
 /// metric name in longer words, whereas the identifier is the one thing the name
 /// does *not* carry, and it is the key `/metrics`, the kernel's enumeration and
 /// both name tables are joined on. An operator who finds
@@ -909,11 +755,6 @@ pub const OTEL_COUNTERS: &[OtelCounter] = &[
     },
     OtelCounter {
         source: CounterSource::Shard,
-        field: "bulk_import_counter_read_us",
-        export: OtelCounterExport::PerCell("hydradb.shard.bulk_import.counter_read.duration.sum"),
-    },
-    OtelCounter {
-        source: CounterSource::Shard,
         field: "bulk_import_commit_us",
         export: OtelCounterExport::PerCell("hydradb.shard.bulk_import.commit.duration.sum"),
     },
@@ -961,11 +802,6 @@ pub const OTEL_COUNTERS: &[OtelCounter] = &[
         source: CounterSource::Shard,
         field: "relationship_import_segment_neighbors",
         export: OtelCounterExport::PerCell("hydradb.shard.relationship_import.segment_neighbors"),
-    },
-    OtelCounter {
-        source: CounterSource::Shard,
-        field: "relationship_import_counter_read_us",
-        export: OtelCounterExport::PerCell("hydradb.shard.relationship_import.counter_read.duration.sum"),
     },
     OtelCounter {
         source: CounterSource::Shard,
@@ -1348,6 +1184,31 @@ pub const OTEL_COUNTERS: &[OtelCounter] = &[
         field: "query_graphblas_rebuilt_snapshots",
         export: OtelCounterExport::PerCell("hydradb.shard.query.graphblas.rebuilt_snapshots"),
     },
+    OtelCounter {
+        source: CounterSource::Shard,
+        field: "query_expansion_csc_lookups",
+        export: OtelCounterExport::PerCellPath("hydradb.query.expansion.lookups", "csc"),
+    },
+    OtelCounter {
+        source: CounterSource::Shard,
+        field: "query_expansion_adjacency_lookups",
+        export: OtelCounterExport::PerCellPath("hydradb.query.expansion.lookups", "adjacency"),
+    },
+    OtelCounter {
+        source: CounterSource::Shard,
+        field: "query_expansion_seek_lookups",
+        export: OtelCounterExport::PerCellPath("hydradb.query.expansion.lookups", "seek"),
+    },
+    OtelCounter {
+        source: CounterSource::Shard,
+        field: "query_expansion_page_lookups",
+        export: OtelCounterExport::PerCellPath("hydradb.query.expansion.lookups", "page"),
+    },
+    OtelCounter {
+        source: CounterSource::Shard,
+        field: "graph_index_generation_load_bytes",
+        export: OtelCounterExport::PerCell("hydradb.graph_index.generation.load.bytes"),
+    },
     // The plan-shape family. `hydradb.shard.query.plans` is the denominator the
     // other four are read against; one plan can contribute to more than one of
     // them, so they do not sum to it.
@@ -1406,22 +1267,32 @@ pub const OTEL_COUNTERS: &[OtelCounter] = &[
         field: "backpressure_waits",
         export: OtelCounterExport::PerCell("hydradb.shard.backpressure.waits"),
     },
-    // The graph write permit: acquisitions, queue wait and hold, the
-    // last two as `.duration.sum` like the compute pair above.
+    // The scope's commit order: turns taken, and the wait for them as a
+    // `.duration.sum` like the compute pair above.
     OtelCounter {
         source: CounterSource::Shard,
-        field: "write_permit_acquisitions",
-        export: OtelCounterExport::PerCell("hydradb.shard.write_permit.acquisitions"),
+        field: "commit_turns",
+        export: OtelCounterExport::PerCell("hydradb.shard.commit_turns"),
     },
     OtelCounter {
         source: CounterSource::Shard,
-        field: "write_permit_wait_us",
-        export: OtelCounterExport::PerCell("hydradb.shard.write_permit.wait.duration.sum"),
+        field: "commit_turn_wait_us",
+        export: OtelCounterExport::PerCell("hydradb.shard.commit_turn.wait.duration.sum"),
     },
     OtelCounter {
         source: CounterSource::Shard,
-        field: "write_permit_held_us",
-        export: OtelCounterExport::PerCell("hydradb.shard.write_permit.held.duration.sum"),
+        field: "write_execution_holds",
+        export: OtelCounterExport::PerCell("hydradb.shard.write_execution.holds"),
+    },
+    OtelCounter {
+        source: CounterSource::Shard,
+        field: "write_execution_hold_us",
+        export: OtelCounterExport::PerCell("hydradb.shard.write_execution.hold.duration.sum"),
+    },
+    OtelCounter {
+        source: CounterSource::Shard,
+        field: "write_execution_wait_us",
+        export: OtelCounterExport::PerCell("hydradb.shard.write_execution.wait.duration.sum"),
     },
     // `GraphCacheMetricsSnapshot`, in declaration order.
     OtelCounter {
@@ -1525,7 +1396,7 @@ pub const OTEL_COUNTERS: &[OtelCounter] = &[
 ///
 /// A separate table because the series carry an extra attribute the scalar rows
 /// do not, and folding a `by_class` flag into [`OtelCounter`] would put a
-/// boolean on sixty-five rows to distinguish two.
+/// boolean on sixty-six rows to distinguish two.
 ///
 /// The name is *not* the scalar's. `hydradb.client.queries.failed` with an
 /// `error.class` attribute would be the tidier modelling, but the scalar is also
@@ -1594,18 +1465,13 @@ pub const METERED_COUNTER_SOURCES: &[CounterSource] = &[CounterSource::Shard];
 
 /// The [`OTEL_COUNTERS`] rows that become registered instruments.
 ///
-/// **One row is one instrument**, which is the opposite of
-/// [`otel_instrument_groups`] and is why no grouping happens here: counter names
-/// are unique across both tables, and
-/// [`tests::no_two_metrics_share_an_exported_name`] is what keeps that true. Two
-/// counter rows sharing a name would be the same silent collapse the histograms'
-/// grouping exists to prevent, with nothing to tell the series apart.
+/// Rows sharing a family keep their bounded path label here; [`NodeCounters`]
+/// registers the family once and maps each row to that instrument.
 ///
 /// Three filters, all of them load-bearing:
 ///
 /// - [`METERED_COUNTER_SOURCES`], so a source with no recording path registers no
-///   instrument. An instrument nothing records into exports nothing at all
-///   (`crates/telemetry/tests/meter_export.rs::an_unrecorded_counter_exports_nothing`),
+///   instrument. An instrument nothing records into exports nothing at all,
 ///   so registering the other two sources now would be harmless on the wire and
 ///   dishonest in the code — a callback the collection task never reaches.
 /// - [`OtelCounterExport::name`], which is `None` exactly for the derived rows.
@@ -1830,19 +1696,17 @@ impl NodeHistograms {
 /// and the collision is therefore latent rather than live — which is precisely
 /// when a key is cheap to get right.
 ///
-/// The values are owned rather than `Arc`ed, and that is the difference from
-/// [`NodeHistograms`]: two histogram rows share `db.client.operation.duration` and
-/// are told apart by a label, whereas one counter row is one instrument name.
+/// Rows sharing a family use one instrument and are distinguished by a bounded
+/// label, as in [`NodeHistograms`].
 #[cfg(feature = "otlp")]
 #[derive(Debug)]
 pub struct NodeCounters {
-    registered: std::collections::HashMap<(CounterSource, &'static str), hydradb_telemetry::meter::ObservableCounter>,
+    registered: std::collections::HashMap<(CounterSource, &'static str), std::sync::Arc<hydradb_telemetry::meter::ObservableCounter>>,
 }
 
 #[cfg(feature = "otlp")]
 impl NodeCounters {
-    /// Register one observable counter per [`otel_counter_instruments`] row
-    /// against the process's meter.
+    /// Register one observable counter per family against the process's meter.
     ///
     /// Infallible, and the signature is honest rather than symmetrical with
     /// [`NodeHistograms::register`]: a counter has no ladder to validate, and
@@ -1862,22 +1726,27 @@ impl NodeCounters {
         let meter = providers.meter(METER_NAME);
         let instruments = otel_counter_instruments();
         let mut registered = std::collections::HashMap::with_capacity(instruments.len());
+        let mut families = std::collections::HashMap::new();
         for row in instruments {
             let Some(name) = row.export.name() else {
                 debug_assert!(false, "otel_counter_instruments filters the derived rows");
                 continue;
             };
-            registered.insert(
-                (row.source, row.field),
-                ObservableCounter::register(
+            let counter = families.entry(name).or_insert_with(|| {
+                std::sync::Arc::new(ObservableCounter::register(
                     &meter,
                     CounterSpec {
                         name,
-                        description: row.field,
+                        description: if matches!(row.export, OtelCounterExport::PerCellPath(..)) {
+                            "Completed expansion lookups by path, including empty results"
+                        } else {
+                            row.field
+                        },
                         unit: CounterQuantity::of_field(row.field).meter_unit(),
                     },
-                ),
-            );
+                ))
+            });
+            registered.insert((row.source, row.field), std::sync::Arc::clone(counter));
         }
         Self { registered }
     }
@@ -1907,10 +1776,16 @@ impl NodeCounters {
             );
             return Ok(());
         };
-        counter.record(labels, value)
+        if let Some(OtelCounterExport::PerCellPath(_, path)) = otel_counter(source, field).map(|row| row.export) {
+            let mut labels = labels.to_vec();
+            labels.push((hydradb_telemetry::semconv::L_EXPANSION_PATH, path));
+            counter.record(&labels, value)
+        } else {
+            counter.record(labels, value)
+        }
     }
 
-    /// Every cell's operational counters, labelled by `cell_id` alone.
+    /// Every cell's operational counters, with a bounded path label for expansion lookups.
     ///
     /// Takes the runtime's per-cell totals rather than shard snapshots, and that
     /// is [`shard_counter_totals`]'s doing rather than a convenience: a per-cell
