@@ -82,10 +82,8 @@ collection and the POST. A crash loses any counts not yet delivered.
 
 ## Known gaps
 
-The `charts/hydradb` NetworkPolicy allows HTTPS egress only to the peers in
-`networkPolicy.httpsEgressTo`, so a chart install delivers reports only once
-the report host is allowed there or in `networkPolicy.additionalEgress`. Until
-then the node logs one failed delivery and carries on.
+A network policy that blocks HTTPS egress from the node also blocks the report.
+The node logs one failed delivery and carries on.
 
 Operator totals undercount work done in a scope evicted between two reports.
 This occurs only on nodes at `max_open_scopes`; Prometheus `/metrics` behaves

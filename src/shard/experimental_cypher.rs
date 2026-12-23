@@ -22,12 +22,22 @@ use crate::QueryFailureReason;
 use super::*;
 use crate::shard::query::{IndexedRelationshipBatch, IndexedRelationshipPairMemo};
 
+mod compiled_hop;
+mod neighbor_page;
 mod observability;
 mod ordered_relationship_walk;
 mod ordered_walk;
 mod scope_statistics;
 
-use observability::{PlanIdentity, RequestObservation};
+use observability::{ExpansionPath, PlanIdentity, RequestObservation};
+
+pub(super) fn record_graph_index_profile_stage(stage: GraphIndexProfileStage, elapsed: std::time::Duration) {
+    observability::record_graph_index_profile_stage(stage, elapsed);
+}
+
+pub(super) fn record_graph_index_generation_load_bytes(bytes: u64) {
+    observability::record_graph_index_generation_load_bytes(bytes);
+}
 pub(crate) use scope_statistics::{PlannerStatisticsCache, PlannerStatisticsHintFailure, PlannerStatisticsHints};
 
 /// How many index seeks of one multi-value predicate run at once. Bounded so
@@ -138,7 +148,7 @@ async fn execute_experimental_cypher_rows_inner(
     //     point lookups planning needed, and nothing more. It never executes,
     //     so it issues no scan.
     //
-    // the design asks for the answer "after lowering and planning, before storage
+    //  asks for the answer "after lowering and planning, before storage
     // execution begins", which is what the second tier is: planning needs
     // statistics, and statistics are point lookups. Both tiers are pinned by
     // tests below, because "no storage request" read alone would over-claim the
@@ -146,7 +156,7 @@ async fn execute_experimental_cypher_rows_inner(
     let capability = logical.capability();
     if let Some(kind) = capability.unsupported_kind() {
         // The token, not the query text: bounded cardinality, no literals.
-        // the design owns turning this into a counter; a span field costs
+        //  owns turning this into a counter; a span field costs
         // nothing until somebody is looking.
         tracing::debug!(
             hydradb.query.experimental.unsupported = kind,
@@ -356,11 +366,9 @@ struct HydraDbCypherStorage<'a> {
     budget: QueryBudget,
 }
 
-#[async_trait]
-impl GraphStorage for HydraDbCypherStorage<'_> {
-    async fn begin_read(&self, _request: ReadRequest) -> StorageResult<Box<dyn GraphRead + '_>> {
-        storage_result(self.budget.check("experimental_cypher_begin_read"))?;
-        Ok(Box::new(HydraDbCypherRead {
+impl HydraDbCypherStorage<'_> {
+    fn read_view(&self) -> HydraDbCypherRead<'_> {
+        HydraDbCypherRead {
             shard: self.shard,
             cell_id: self.cell_id,
             read_epoch: self.read_epoch,
@@ -370,8 +378,18 @@ impl GraphStorage for HydraDbCypherStorage<'_> {
             scanned_edges: Arc::new(AtomicU64::new(0)),
             completion_conditions: Vec::new(),
             write_back_present: Arc::default(),
+            relationship_types: None,
             forked: false,
-        }))
+            csc: None,
+        }
+    }
+}
+
+#[async_trait]
+impl GraphStorage for HydraDbCypherStorage<'_> {
+    async fn begin_read(&self, _request: ReadRequest) -> StorageResult<Box<dyn GraphRead + '_>> {
+        storage_result(self.budget.check("experimental_cypher_begin_read"))?;
+        Ok(Box::new(self.read_view()))
     }
 }
 
@@ -434,6 +452,7 @@ struct HydraDbCypherRead<'a> {
     /// [`forked_structural_relationship_id`].
     // All UNION arms read the same immutable cell snapshot.
     write_back_present: Arc<tokio::sync::OnceCell<bool>>,
+    relationship_types: Option<Vec<String>>,
     forked: bool,
     /// Edges visited by every expansion this read has served, not just the
     /// current one. An undirected hop calls `expand_relationships` once per
@@ -443,6 +462,28 @@ struct HydraDbCypherRead<'a> {
     /// GQL completion conditions the engine raised on this read, such as a
     /// null eliminated by an aggregate.
     completion_conditions: Vec<hydradb_cypher_engine::GqlStatus>,
+    /// Present only on a view owned by one expansion operator.
+    csc: Option<compiled_hop::CscExpansionContext>,
+}
+
+impl HydraDbCypherRead<'_> {
+    /// Share query state while giving the new view no operator-local state.
+    fn query_view(&self) -> Self {
+        Self {
+            shard: self.shard,
+            cell_id: self.cell_id,
+            read_epoch: self.read_epoch,
+            snapshot: Arc::clone(&self.snapshot),
+            budget: self.budget.clone(),
+            structural: Arc::clone(&self.structural),
+            scanned_edges: Arc::clone(&self.scanned_edges),
+            completion_conditions: Vec::new(),
+            write_back_present: Arc::clone(&self.write_back_present),
+            relationship_types: self.relationship_types.clone(),
+            forked: self.forked,
+            csc: None,
+        }
+    }
 }
 
 #[async_trait]
@@ -485,18 +526,9 @@ impl GraphRead for HydraDbCypherRead<'_> {
     /// neither multiplies a per-query limit nor renumbers a relationship.
     /// Completion conditions are its own; the engine hands them back.
     fn fork_read(&self) -> Option<Box<dyn GraphRead + '_>> {
-        Some(Box::new(HydraDbCypherRead {
-            shard: self.shard,
-            cell_id: self.cell_id,
-            read_epoch: self.read_epoch,
-            snapshot: Arc::clone(&self.snapshot),
-            budget: self.budget.clone(),
-            structural: Arc::clone(&self.structural),
-            scanned_edges: Arc::clone(&self.scanned_edges),
-            completion_conditions: Vec::new(),
-            write_back_present: Arc::clone(&self.write_back_present),
-            forked: true,
-        }))
+        let mut read = self.query_view();
+        read.forked = true;
+        Some(Box::new(read))
     }
 
     fn take_completion_conditions(&mut self) -> Vec<hydradb_cypher_engine::GqlStatus> {
@@ -1045,10 +1077,11 @@ impl GraphRead for HydraDbCypherRead<'_> {
                 if !self.budget.try_add_scanned_index_candidates(index_entries as u64, index_limit) {
                     return Ok(None);
                 }
-                if !self.try_charge_scanned_edges(pairs.len(), self.shard.limits.max_query_scan_edges) {
+                if !self.try_charge_scanned_edges(pairs.len() as u64, self.shard.limits.max_query_scan_edges) {
                     self.budget.release_scanned_index_candidates(index_entries as u64);
                     return Ok(None);
                 }
+                observability::record_expansion_lookups(&self.shard.operation_metrics, ExpansionPath::Seek, sources.len());
                 self.seeked_relationship_records(relationship_type, pending).map(Some)
             },
             |result| result.as_ref().ok().and_then(Option::as_ref).map_or(0, Vec::len),
@@ -1203,7 +1236,7 @@ impl GraphRead for HydraDbCypherRead<'_> {
                 // would reject a query the fallback admits, which is the one
                 // thing an access path chosen on a guess must never do. A
                 // declined probe stays uncharged, as ever.
-                if !self.try_charge_scanned_edges(pairs.len(), self.shard.limits.max_query_scan_edges) {
+                if !self.try_charge_scanned_edges(pairs.len() as u64, self.shard.limits.max_query_scan_edges) {
                     return Ok(None);
                 }
                 let shard = self.shard;
@@ -1266,7 +1299,23 @@ impl GraphRead for HydraDbCypherRead<'_> {
         .await
     }
 
+    fn expansion_read<'provider>(
+        &self,
+        types: &[String],
+        directions: &[ExpandDirection],
+    ) -> StorageResult<Option<Box<dyn GraphRead + 'provider>>>
+    where
+        Self: 'provider,
+    {
+        Ok(self
+            .csc_expansion_view(types, directions)
+            .map(|read| Box::new(read) as Box<dyn GraphRead + 'provider>))
+    }
+
     async fn expand_relationships(&mut self, request: &ExpandRequest) -> StorageResult<Vec<EngineRelationshipRecord>> {
+        if !request.input_vertex_ids.is_empty() {
+            self.ensure_csc_initialized().await?;
+        }
         traced_operator(
             "expand_relationships",
             operator_span("expand_relationships"),
@@ -1283,6 +1332,9 @@ impl GraphRead for HydraDbCypherRead<'_> {
     /// expansion that reads relationship records only for the neighbours its
     /// `LIMIT` still needs.
     async fn expand_neighbors(&mut self, request: &ExpandRequest) -> StorageResult<Option<Vec<ExpandNeighbor>>> {
+        if !request.input_vertex_ids.is_empty() {
+            self.ensure_csc_initialized().await?;
+        }
         traced_operator(
             "expand_neighbors",
             operator_span("expand_neighbors"),
@@ -1299,31 +1351,20 @@ impl GraphRead for HydraDbCypherRead<'_> {
         after: Option<VertexId>,
         size: usize,
     ) -> StorageResult<Option<Vec<VertexId>>> {
-        traced_operator(
-            "outgoing_neighbor_page",
-            operator_span("outgoing_neighbor_page"),
-            async {
-                let result = storage_result(
-                    self.shard
-                        .out_neighbor_page(&self.snapshot, self.cell_id, edge_type, input, after, size, &self.budget)
-                        .await,
-                )?;
-                if let Some(page) = &result {
-                    if after.is_none() {
-                        self.shard.operation_metrics.record_experimental_relationship_expand();
-                    }
-                    let scanned = self.charge_scanned_edges(page.len());
-                    storage_result(ensure_limit(
-                        "experimental_cypher_expand_scanned_edges",
-                        scanned,
-                        self.shard.limits.max_query_scan_edges,
-                    ))?;
-                }
-                Ok(result)
-            },
-            |result| result.as_ref().ok().and_then(Option::as_ref).map_or(0, Vec::len),
-        )
-        .await
+        self.read_neighbor_page(ExpandDirection::Outgoing, input, edge_type, after, size, after.is_none())
+            .await
+    }
+
+    async fn incoming_neighbor_page(
+        &mut self,
+        input: VertexId,
+        edge_type: &str,
+        after: Option<VertexId>,
+        size: usize,
+        first_page: bool,
+    ) -> StorageResult<Option<Vec<VertexId>>> {
+        self.read_neighbor_page(ExpandDirection::Incoming, input, edge_type, after, size, first_page)
+            .await
     }
 
     async fn expand_relationships_between(
@@ -1447,18 +1488,50 @@ enum SeekScope<'a> {
 }
 
 impl HydraDbCypherRead<'_> {
-    /// The neighbours each input reaches over each requested type: one
-    /// adjacency read per `(input, type)`, charged to the read's scanned-edge
-    /// allowance. Neighbours come back input by input, type by type, in the
-    /// order the adjacency stores them.
+    /// The neighbours each input reaches over each requested type, using the
+    /// operator's prepared CSC or pinned adjacency and one shared scan budget.
+    /// Each batch visits CSC types first, then reads storage-only types. Each
+    /// input/type listing retains its sorted neighbours for batched hydration.
     async fn list_expand_neighbors(&mut self, request: &ExpandRequest) -> StorageResult<Vec<ExpandNeighbor>> {
-        if request.relationship_types.is_empty() {
-            return Err(StorageError::new(
-                "relationship expansion without an explicit type is not supported yet",
-            ));
-        }
         self.shard.operation_metrics.record_experimental_relationship_expand();
         self.check_intermediate_rows("experimental_cypher_expand_inputs", request.input_vertex_ids.len())?;
+        if request.relationship_types.is_empty() && self.relationship_types.is_none() {
+            let prefix = keys::matrix_dirty_prefix(self.cell_id);
+            let mut iter = storage_result(
+                self.budget
+                    .read_only_io("experimental_cypher_relationship_types", async {
+                        Ok::<_, GraphError>(
+                            self.snapshot
+                                .scan_prefix_with_options(prefix.as_bytes(), .., &remote_bulk_scan_options())
+                                .await?,
+                        )
+                    })
+                    .await,
+            )?;
+            let mut types = Vec::new();
+            while let Some(kv) = storage_result(
+                self.budget
+                    .read_only_io("experimental_cypher_relationship_types", async {
+                        Ok::<_, GraphError>(iter.next().await?)
+                    })
+                    .await,
+            )? {
+                storage_result(
+                    self.shard
+                        .charge_query_index_candidates("experimental_cypher_relationship_types", &self.budget, 1),
+                )?;
+                let key = String::from_utf8_lossy(&kv.key);
+                if let Some(edge_type) = key.strip_prefix(&prefix).filter(|edge_type| !edge_type.is_empty()) {
+                    types.push(edge_type.to_owned());
+                }
+            }
+            self.relationship_types = Some(types);
+        }
+        let edge_types = if request.relationship_types.is_empty() {
+            self.relationship_types.as_deref().unwrap_or_default()
+        } else {
+            &request.relationship_types
+        };
         let shard = self.shard;
         let cell_id = self.cell_id;
         let read_epoch = self.read_epoch;
@@ -1472,54 +1545,131 @@ impl HydraDbCypherRead<'_> {
         // the reads in flight exist at once. A borrowing `flat_map`
         // would do the same but fails the `Send` bound `async_trait`
         // requires of this future.
-        let inputs = &request.input_vertex_ids;
-        let edge_types = &request.relationship_types;
-        let mut neighbor_reads = stream::iter(0..inputs.len() * edge_types.len())
-            .map(|pair| {
-                let input = inputs[pair / edge_types.len()];
-                let edge_type = edge_types[pair % edge_types.len()].clone();
-                let budget = budget.clone();
-                let snapshot = Arc::clone(&snapshot);
-                async move {
-                    storage_result(budget.check("experimental_cypher_expand"))?;
-                    let neighbors = match direction {
-                        ExpandDirection::Outgoing => storage_result(
-                            shard
-                                .out_neighbors_in_storage_snapshot_for_query(
-                                    snapshot.as_ref(),
-                                    cell_id,
-                                    &edge_type,
-                                    input,
-                                    read_epoch,
-                                    &budget,
-                                )
-                                .await,
-                        )?,
-                        ExpandDirection::Incoming => storage_result(
-                            SlateGraphStore::scope_snapshot(
-                                snapshot,
-                                shard.in_neighbors_at_for_query(cell_id, &edge_type, input, read_epoch, &budget),
-                            )
-                            .await,
-                        )?,
-                    };
-                    Ok((input, edge_type, neighbors))
-                }
-            })
-            .buffered(RELATIONSHIP_EXPAND_CONCURRENCY);
-        let mut listed = Vec::new();
-        while let Some((input, edge_type, neighbors)) = neighbor_reads.try_next().await? {
-            let scanned = self.charge_scanned_edges(neighbors.len());
+        let read = &*self;
+        // Route storage work once per call, without cloning type strings or
+        // looking up the prepared matrix for every source's storage job.
+        let storage_types = edge_types
+            .iter()
+            .filter(|edge_type| read.compiled_expansion_type(edge_type).is_none())
+            .collect::<Vec<_>>();
+        let charge_csc_edges = |edges: usize| -> StorageResult<()> {
+            if edges == 0 {
+                return Ok(());
+            }
             storage_result(ensure_limit(
                 "experimental_cypher_expand_scanned_edges",
-                scanned,
-                self.shard.limits.max_query_scan_edges,
-            ))?;
-            listed.extend(neighbors.into_iter().map(|neighbor| ExpandNeighbor {
-                input,
-                neighbor,
-                relationship_type: edge_type.clone(),
-            }));
+                read.charge_scanned_edges(edges),
+                shard.limits.max_query_scan_edges,
+            ))
+        };
+        let mut listed = Vec::new();
+        // Allocate only if a compiled type is used; reuse across edge batches, source
+        // windows, and types. Each positional slot contains only two offsets.
+        let mut csc_offsets = Vec::new();
+        for inputs in request.input_vertex_ids.chunks(compiled_hop::CSC_SOURCE_BATCH_SIZE) {
+            storage_result(budget.check("experimental_cypher_expand"))?;
+            tokio::task::consume_budget().await;
+            // Share the 4,096-base-entry edge batch across sources and types.
+            let mut csc_edges = 0;
+            let mut csc_lookups = 0;
+            let mut adjacency_lookups = 0;
+            // Flush completed lookups once per batch, including work completed
+            // before a later read or budget check fails. Empty listings count.
+            let result: StorageResult<()> = async {
+                for edge_type in edge_types {
+                    let Some(topology) = read.compiled_expansion_type(edge_type) else {
+                        continue;
+                    };
+                    if csc_offsets.is_empty() {
+                        csc_offsets.resize(request.input_vertex_ids.len().min(compiled_hop::CSC_SOURCE_BATCH_SIZE), (0, 0));
+                    }
+                    let (mut cursor, overlay) = topology.neighbor_batch_cursor(inputs, direction)?;
+                    let mut overlay_cursor = None;
+                    while !cursor.is_complete() {
+                        let (edges, completed_sources) = compiled_hop::scan_edge_batch(
+                            &mut cursor,
+                            compiled_hop::CSC_EDGE_BATCH_SIZE - csc_edges,
+                            &mut csc_offsets,
+                            overlay,
+                            &mut overlay_cursor,
+                            &mut listed,
+                            edge_type,
+                        );
+                        csc_edges += edges;
+                        csc_lookups += completed_sources;
+                        if csc_edges == compiled_hop::CSC_EDGE_BATCH_SIZE {
+                            charge_csc_edges(std::mem::take(&mut csc_edges))?;
+                            tokio::task::yield_now().await;
+                            storage_result(budget.check("experimental_cypher_expand"))?;
+                        }
+                    }
+                }
+
+                // Settle the partial edge batch before storage fallback spends the
+                // same query-wide allowance. No estimates or overlay charges.
+                charge_csc_edges(std::mem::take(&mut csc_edges))?;
+                if storage_types.is_empty() {
+                    return Ok(());
+                }
+                let mut neighbor_reads = stream::iter(0..inputs.len() * storage_types.len())
+                    .map(|pair| {
+                        let input = inputs[pair / storage_types.len()];
+                        let edge_type = storage_types[pair % storage_types.len()];
+                        let budget = &budget;
+                        let snapshot = &snapshot;
+                        async move {
+                            storage_result(budget.check("experimental_cypher_expand"))?;
+                            tokio::task::consume_budget().await;
+                            let neighbors = match direction {
+                                ExpandDirection::Outgoing => storage_result(
+                                    shard
+                                        .out_neighbors_in_storage_snapshot_for_query(
+                                            snapshot.as_ref(),
+                                            cell_id,
+                                            edge_type,
+                                            input,
+                                            read_epoch,
+                                            budget,
+                                        )
+                                        .await,
+                                )?,
+                                ExpandDirection::Incoming => storage_result(
+                                    SlateGraphStore::scope_snapshot(
+                                        Arc::clone(snapshot),
+                                        shard.in_neighbors_at_for_query(cell_id, edge_type, input, read_epoch, budget),
+                                    )
+                                    .await,
+                                )?,
+                            };
+                            Ok((input, edge_type, neighbors))
+                        }
+                    })
+                    .buffered(RELATIONSHIP_EXPAND_CONCURRENCY);
+                while let Some((input, edge_type, neighbors)) = neighbor_reads.try_next().await? {
+                    adjacency_lookups += 1;
+                    storage_result(ensure_limit(
+                        "experimental_cypher_expand_scanned_edges",
+                        self.charge_scanned_edges(neighbors.len()),
+                        self.shard.limits.max_query_scan_edges,
+                    ))?;
+                    for neighbor in neighbors {
+                        listed.push(ExpandNeighbor {
+                            input,
+                            neighbor,
+                            relationship_type: edge_type.clone(),
+                        });
+                    }
+                }
+                Ok(())
+            }
+            .await;
+            // Preserve completed work if a later cursor could not be opened.
+            let accounting = charge_csc_edges(csc_edges);
+            observability::record_expansion_lookups(&shard.operation_metrics, ExpansionPath::Csc, csc_lookups);
+            observability::record_expansion_lookups(&shard.operation_metrics, ExpansionPath::Adjacency, adjacency_lookups);
+            result?;
+            accounting?;
+            storage_result(budget.check("experimental_cypher_expand"))?;
         }
         Ok(listed)
     }
@@ -1771,7 +1921,7 @@ impl HydraDbCypherRead<'_> {
                 // they read: a seek that would make more probes than the
                 // query has index entries left declines before making any.
                 // Empty probes are not kept, and nothing is reserved for the
-                // source-value product (Mira on #522).
+                // source-value product.
                 if sources.len().saturating_mul(values.len()) > max_index_entries {
                     return Ok(None);
                 }
@@ -2089,8 +2239,7 @@ impl HydraDbCypherRead<'_> {
     }
 
     /// Charges `edges` only if the total stays within `limit`.
-    fn try_charge_scanned_edges(&self, edges: usize, limit: u64) -> bool {
-        let edges = edges as u64;
+    fn try_charge_scanned_edges(&self, edges: u64, limit: u64) -> bool {
         self.scanned_edges
             .try_update(Ordering::AcqRel, Ordering::Acquire, |scanned| {
                 scanned.checked_add(edges).filter(|charged| *charged <= limit)
@@ -2122,7 +2271,37 @@ fn engine_result_to_hydradb(
 fn engine_value_to_hydradb(value: EngineQueryValue) -> Result<QueryValue> {
     match value {
         EngineQueryValue::Null => Ok(QueryValue::Null),
-        EngineQueryValue::VertexId(id) => Ok(QueryValue::VertexId(id)),
+        EngineQueryValue::Node(node) => {
+            encode_engine_entity(hydradb_graph_types::CypherValue::NodeEntity(hydradb_graph_types::NodeEntity {
+                id: hydradb_graph_types::NodeId(node.id),
+                labels: node.labels.into_iter().collect(),
+                properties: engine_entity_properties(node.properties)?,
+            }))
+        }
+        EngineQueryValue::Relationship(edge) => encode_engine_entity(hydradb_graph_types::CypherValue::RelationshipEntity(
+            hydradb_graph_types::RelationshipEntity {
+                identity: if edge.id >= crate::GENERATED_RELATIONSHIP_ID_FLOOR {
+                    hydradb_graph_types::RelationshipRef::structural(
+                        hydradb_graph_types::NodeId(edge.source),
+                        hydradb_graph_types::NodeId(edge.target),
+                        edge.relationship_type,
+                    )
+                } else {
+                    hydradb_graph_types::RelationshipRef::identified(
+                        hydradb_graph_types::RelationshipId(edge.id),
+                        hydradb_graph_types::NodeId(edge.source),
+                        hydradb_graph_types::NodeId(edge.target),
+                        edge.relationship_type,
+                    )
+                },
+                properties: engine_entity_properties(edge.properties)?,
+            },
+        )),
+        EngineQueryValue::VertexId(_) => Err(GraphError::CorruptValue {
+            key: "query/experimental/entity".into(),
+            reason: "returned node has not been materialized".into(),
+        }),
+        EngineQueryValue::Identity(id) => Ok(QueryValue::VertexId(id)),
         EngineQueryValue::RelationshipId(id) => Ok(QueryValue::Property(VertexPropertyValue::Integer(id))),
         EngineQueryValue::Count(value) => Ok(QueryValue::Count(value)),
         EngineQueryValue::Scalar(value) => scalar_to_query_value(&value),
@@ -2139,6 +2318,28 @@ fn engine_value_to_hydradb(value: EngineQueryValue) -> Result<QueryValue> {
             .map(QueryValue::Record),
         EngineQueryValue::Temporal(value) => engine_temporal_to_hydradb(value).map(QueryValue::Temporal),
     }
+}
+
+fn encode_engine_entity(value: hydradb_graph_types::CypherValue) -> Result<QueryValue> {
+    hydradb_graph_types::encode_value(&value)
+        .map(QueryValue::GraphValue)
+        .map_err(|error| GraphError::CorruptValue {
+            key: "query/experimental/entity".into(),
+            reason: error.to_string(),
+        })
+}
+
+fn engine_entity_properties(
+    properties: std::collections::BTreeMap<String, ScalarValue>,
+) -> Result<std::collections::BTreeMap<String, hydradb_graph_types::CypherValue>> {
+    properties
+        .into_iter()
+        .filter(|(_, value)| !matches!(value, ScalarValue::Null))
+        .map(|(key, value)| {
+            let property = scalar_to_property(&value).map_err(|error| experimental_query_error(QueryFailureReason::Evaluation, error))?;
+            Ok((key, hydradb_graph_slate::property_to_cypher(&property)))
+        })
+        .collect()
 }
 
 /// A GQL temporal value (§4.16.6) as the fields Bolt sends and the literal
@@ -2233,7 +2434,7 @@ fn engine_path_to_hydradb(path: hydradb_cypher_engine::PathValue) -> Result<crat
             .into_iter()
             .map(|relationship| {
                 Ok(QueryPathRelationship {
-                    id: Some(relationship.id),
+                    id: (relationship.id < crate::GENERATED_RELATIONSHIP_ID_FLOOR).then_some(relationship.id),
                     edge_type: relationship.relationship_type,
                     src: relationship.source,
                     dst: relationship.target,

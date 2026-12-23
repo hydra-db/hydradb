@@ -254,7 +254,8 @@ impl GraphShard {
                     edge_count: rows.live_edges,
                 };
 
-                let lock = self.acquire_local_write_guard(cell_id, "build_matrix_tiles").await?;
+                self.storage.await_prior_write_durability().await?;
+                self.storage.refresh_writer_fence().await?;
                 let publish_result = async {
                     let ending_epoch = self.read_counter(&keys::adjacency_generation(cell_id, edge_type)).await?;
                     if ending_epoch > base_epoch {
@@ -276,10 +277,11 @@ impl GraphShard {
                         graphblas_csc_key(cell_id, edge_type, base_epoch),
                         encode_graphblas_csc_manifest(&graphblas_manifest),
                     );
-                    publish_matrix_artifact_manifests(self, cell_id, "build_matrix_tiles", edge_type, base_epoch, manifest_batch).await
+                    publish_current_matrix_artifact_manifests(self, cell_id, "build_matrix_tiles", edge_type, base_epoch, manifest_batch)
+                        .await
                 }
                 .await;
-                crate::finish_local_write(lock, publish_result).await?;
+                publish_result?;
 
                 Ok(artifact)
             }
@@ -468,7 +470,7 @@ impl GraphShard {
     ) -> Result<Option<MatrixArtifact>> {
         validate_component("cell_id", cell_id)?;
         validate_component("edge_type", edge_type)?;
-        if let Some(cached) = self.matrix_artifact_cache.lock().await.get_latest_by(
+        if let Some((_, cached)) = self.matrix_artifact_cache.lock().await.get_latest_entry_by(
             |key, _| key.cell_id == cell_id && key.edge_type == edge_type && key.base_epoch <= read_epoch,
             |key, _| key.base_epoch,
         ) {
@@ -544,7 +546,11 @@ async fn prepare_matrix_artifact_build(shard: &GraphShard, cell_id: &str, edge_t
     .await
 }
 
-async fn publish_matrix_artifact_manifests(
+/// Publishes the manifests of an artifact built from the current rows, not
+/// from a snapshot: it is valid only while the adjacency generation is still
+/// at most `base_epoch`, which the publishing transaction checks, so a write
+/// that lands after the build's last read and before the publish rejects it.
+async fn publish_current_matrix_artifact_manifests(
     shard: &GraphShard,
     cell_id: &str,
     operation: &'static str,
@@ -552,14 +558,11 @@ async fn publish_matrix_artifact_manifests(
     base_epoch: StorageSequence,
     batch: GraphWriteBatch,
 ) -> Result<()> {
-    publish_artifact_records_guarded(
-        shard,
-        cell_id,
-        operation,
-        &[matrix_cleanup_marker_key(cell_id, edge_type, base_epoch)],
-        batch,
-    )
-    .await
+    let guards = vec![
+        GraphWriteGuard::absent(matrix_cleanup_marker_key(cell_id, edge_type, base_epoch)),
+        GraphWriteGuard::at_most(keys::adjacency_generation(cell_id, edge_type), base_epoch),
+    ];
+    shard.write_graph_batch_strict_guarded(cell_id, operation, guards, batch).await
 }
 
 async fn publish_matrix_artifact_manifests_with_cell_lock(

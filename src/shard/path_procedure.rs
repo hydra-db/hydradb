@@ -7,8 +7,9 @@ use tracing::Instrument as _;
 use super::topology_tail::GraphTopologyOverlay;
 use super::*;
 use crate::engine::remote_io::RemoteIoWindow;
+use crate::query::native_procedure::NativeProcedure;
 use crate::query::path_procedure::{
-    NativePathDirection, NativePathNodeSelector, NativePathProcedure, NativePathProcedureKind, NativePathProjection, NativeProcedure,
+    NativePathDirection, NativePathNodeSelector, NativePathProcedure, NativePathProcedureKind, NativePathProjection,
 };
 use crate::QueryFailureReason;
 use crate::{QueryCursorToken, QueryPath, QueryPathNode, QueryPathRelationship, QueryResultPage, QueryResultSet, QueryRow, QueryValue};
@@ -23,6 +24,9 @@ const NATIVE_PATH_PAGE_CURSOR_TTL: std::time::Duration = std::time::Duration::fr
 // cost seconds of S3 latency per call.
 const NATIVE_PATH_HYDRATION_CONCURRENCY: usize = 64;
 const NATIVE_PATH_SELECTOR_HYDRATION_BATCH_SIZE: usize = 256;
+// Keep large batches on the matrix planner. This bounds the estimated first-hop
+// page entries per direction when choosing ordered storage over a cold matrix.
+const NATIVE_PATH_DIRECT_LOOKUP_ENTRIES: usize = 256;
 
 pub(super) enum PathTopologySource {
     Compiled {
@@ -117,6 +121,12 @@ struct NativePathRead<'a> {
     budget: &'a QueryBudget,
 }
 
+#[derive(Clone, Copy)]
+enum NativeNeighborFilter<'a> {
+    Intersect(&'a BTreeSet<VertexId>),
+    Prefix(usize),
+}
+
 struct NativePathFrontier {
     vertices: BTreeSet<VertexId>,
     seen: BTreeSet<VertexId>,
@@ -168,6 +178,7 @@ impl GraphShard {
             read_epoch: _,
             storage_sequence: _,
             statuses: _,
+            mutation_counters: _,
         } = result;
         let mut rows = VecDeque::from(rows);
         let page_rows = take_native_path_page_rows(&mut rows, page_size);
@@ -376,9 +387,6 @@ impl GraphShard {
         }
         tracing::Span::current().record("hydradb.query.result_cache", "miss");
 
-        let topologies = self
-            .native_path_topologies(&context.cell_id, &procedure.rel_types, read_epoch, &budget)
-            .await?;
         let read = NativePathRead {
             snapshot: snapshot.as_ref(),
             cell_id: &context.cell_id,
@@ -396,6 +404,26 @@ impl GraphShard {
                     .await?,
             ),
             None => procedure.target.map(|target| vec![target]),
+        };
+        // A small capped lookup can use ordered ranges in the pinned snapshot
+        // directly. Loading a cold, scope-wide matrix and replaying its overlay
+        // would cost more than the lookup itself. Never replace an indexed
+        // incoming lookup with an outbound-only store scan.
+        let topologies = if (self.writes_reverse_index() || procedure.direction == NativePathDirection::Outgoing)
+            && bounded_neighbor_prefix(&procedure, targets.is_some()).is_some_and(|size| {
+                sources.len().saturating_mul(procedure.rel_types.len()).saturating_mul(size) <= NATIVE_PATH_DIRECT_LOOKUP_ENTRIES
+            }) {
+            let mut topologies = Vec::with_capacity(procedure.rel_types.len());
+            for edge_type in &procedure.rel_types {
+                topologies.push(TypedPathTopology {
+                    edge_type: edge_type.clone(),
+                    source: self.resident_path_topology_or_storage(read, edge_type).await?,
+                });
+            }
+            topologies
+        } else {
+            self.native_path_topologies(&context.cell_id, &procedure.rel_types, read_epoch, &budget)
+                .await?
         };
         let mut relationship_cache = BTreeMap::new();
         let mut relationship_choices_cache = BTreeMap::new();
@@ -763,6 +791,38 @@ impl GraphShard {
         Ok(())
     }
 
+    async fn resident_path_topology_or_storage(&self, read: NativePathRead<'_>, edge_type: &str) -> Result<PathTopologySource> {
+        let resident = self.graphblas_cache.lock().await.peek_latest_entry_by(
+            |key, _| key.cell_id == read.cell_id && key.edge_type == edge_type && key.base_epoch <= read.read_epoch,
+            |key, _| key.base_epoch,
+        );
+        if let Some((key, matrix)) = resident {
+            // The index can predate writes to unrelated types. The change stamp
+            // in this snapshot proves whether this type still has the same edges.
+            let current = if key.base_epoch == read.read_epoch {
+                true
+            } else {
+                let stamp_key = keys::matrix_dirty(read.cell_id, edge_type);
+                let value = read
+                    .budget
+                    .read_only_io("native_path_change_stamp", async {
+                        Ok::<_, GraphError>(read.snapshot.get_with_options(stamp_key.as_bytes(), &remote_read_options()).await?)
+                    })
+                    .await?;
+                value
+                    .map(|value| decode_u64(&stamp_key, &value))
+                    .transpose()?
+                    .is_some_and(|stamp| stamp <= key.base_epoch)
+            };
+            if current {
+                // Only a matrix this read uses earns recency.
+                self.graphblas_cache.lock().await.get(&key);
+                return Ok(PathTopologySource::Compiled { matrix, overlay: None });
+            }
+        }
+        Ok(PathTopologySource::Storage)
+    }
+
     pub(super) async fn native_path_topologies(
         &self,
         cell_id: &str,
@@ -835,13 +895,19 @@ impl GraphShard {
                 limit: self.limits.max_query_intermediate_rows as u64,
             });
         }
+        // For at most two undirected hops between the same seed set, every
+        // qualifying edge touches a seed. Its incident list provides both
+        // the first hop from that seed and the last hop back to it.
+        let mirror_seed_edges =
+            procedure.max_len == 2 && procedure.direction == NativePathDirection::Both && source.vertices == target.vertices;
+        let neighbor_limit = bounded_neighbor_prefix(procedure, targets.is_some());
         for layer in 0..procedure.max_len {
             // An exhausted side has already provided every edge reachable from
             // that side, so every possible source-target path is represented.
             if source.vertices.is_empty() || (targets.is_some() && target.vertices.is_empty()) {
                 break;
             }
-            let reverse = if targets.is_some() {
+            let reverse = if targets.is_some() && !mirror_seed_edges {
                 let source_cost = self.native_path_frontier_scan_cost(read, &mut source, topologies).await?;
                 let target_cost = self.native_path_frontier_scan_cost(read, &mut target, topologies).await?;
                 target_cost < source_cost || (target_cost == source_cost && target.depth <= source.depth)
@@ -852,12 +918,21 @@ impl GraphShard {
             // Only the last layer must meet the other ball. Filtering earlier
             // would lose paths through vertices not reached by the other side.
             let allowed = (targets.is_some() && layer + 1 == procedure.max_len).then_some(&other.seen);
+            let filter = allowed
+                .map(NativeNeighborFilter::Intersect)
+                .or_else(|| neighbor_limit.map(NativeNeighborFilter::Prefix));
             let mut next = BTreeSet::new();
             for vertex in std::mem::take(&mut active.vertices) {
                 read.budget.check("native_path_frontier")?;
                 let edges = self
-                    .native_path_successors(read, vertex, active.direction, topologies, allowed, &mut edge_visits)
+                    .native_path_successors(read, vertex, active.direction, topologies, filter, &mut edge_visits)
                     .await?;
+                // Untargeted unweighted enumeration is breadth first. In a two-hop
+                // search a seed with enough one-hop candidates never consumes any
+                // of their adjacency lists. Other seeds still enqueue the vertices
+                // they need, even if they share neighbors with this seed.
+                let needs_next_layer = layer + 1 < procedure.max_len
+                    && !(procedure.max_len == 2 && targets.is_none() && direct_paths_satisfy(procedure, &edges));
                 for edge in edges {
                     let neighbor = far_endpoint(vertex, &edge).expect("successor touches frontier");
                     if allowed.is_some_and(|vertices| !vertices.contains(&neighbor)) {
@@ -867,7 +942,7 @@ impl GraphShard {
                     // they never enter another frontier. Edge scans and candidate
                     // enumeration have their own limits, so do not charge these
                     // endpoints against the frontier-vertex allowance.
-                    if layer + 1 < procedure.max_len {
+                    if needs_next_layer {
                         vertices.insert(neighbor);
                         if vertices.len() > self.limits.max_query_intermediate_rows {
                             return Err(GraphError::AdmissionRejected {
@@ -876,12 +951,15 @@ impl GraphShard {
                                 limit: self.limits.max_query_intermediate_rows as u64,
                             });
                         }
-                        if active.seen.insert(neighbor) {
+                        if !mirror_seed_edges && active.seen.insert(neighbor) {
                             next.insert(neighbor);
                         }
                     }
                     // Target expansion walks backwards; enumeration still
                     // needs adjacency in the query's forward direction.
+                    if mirror_seed_edges {
+                        adjacency.entry(neighbor).or_default().insert(edge.clone());
+                    }
                     let from = if reverse { neighbor } else { vertex };
                     adjacency.entry(from).or_default().insert(edge);
                 }
@@ -955,9 +1033,13 @@ impl GraphShard {
         vertex: VertexId,
         direction: NativePathDirection,
         topologies: &[TypedPathTopology],
-        allowed: Option<&BTreeSet<VertexId>>,
+        filter: Option<NativeNeighborFilter<'_>>,
         edge_visits: &mut u64,
     ) -> Result<Vec<PathEdge>> {
+        let allowed = match filter {
+            Some(NativeNeighborFilter::Intersect(vertices)) => Some(vertices),
+            _ => None,
+        };
         let mut edges = BTreeSet::new();
         for topology in topologies {
             for incoming in [false, true] {
@@ -965,7 +1047,18 @@ impl GraphShard {
                     continue;
                 }
                 read.budget.check("native_path_neighbors")?;
-                let neighbors = match topology.neighbor_access(vertex, incoming, self.writes_reverse_index()) {
+                let mut access = topology.neighbor_access(vertex, incoming, self.writes_reverse_index());
+                // Spending more on an early resident hub than its indexed
+                // prefix can starve a later edge type or seed of scan budget.
+                let remaining = self.limits.max_query_scan_edges.saturating_sub(*edge_visits);
+                if (!incoming || self.writes_reverse_index())
+                    && matches!((filter, &access),
+                        (Some(NativeNeighborFilter::Prefix(limit)), NativePathNeighborAccess::Compiled { scan_work, .. })
+                        if *scan_work > remaining.min(limit as u64))
+                {
+                    access = NativePathNeighborAccess::Storage;
+                }
+                let neighbors = match access {
                     NativePathNeighborAccess::Compiled {
                         matrix,
                         overlay,
@@ -1022,31 +1115,46 @@ impl GraphShard {
                             .await?
                     }
                     NativePathNeighborAccess::Storage => {
-                        // This snapshot includes WAL additions/deletions. Applying
-                        // the compiled artifact's overlay here would count it twice.
-                        let neighbors = if incoming {
-                            read.budget
-                                .read_only_io(
-                                    "native_path_storage_neighbors",
-                                    self.in_neighbors_in_storage_snapshot(read.snapshot, read.cell_id, &topology.edge_type, vertex),
+                        let limit = match filter {
+                            Some(NativeNeighborFilter::Prefix(limit)) => Some(limit),
+                            _ => None,
+                        };
+                        if incoming {
+                            let neighbors = self
+                                .in_neighbors_in_storage_snapshot_for_query(
+                                    read.snapshot,
+                                    read.cell_id,
+                                    &topology.edge_type,
+                                    vertex,
+                                    limit,
+                                    read.budget,
                                 )
-                                .await?
+                                .await?;
+                            self.charge_native_path_edges(edge_visits, neighbors.len() as u64)?;
+                            neighbors
                         } else {
+                            // Segments and tombstones are read whole even under a
+                            // canonical prefix, so charge every record as it is read.
                             read.budget
                                 .read_only_io(
                                     "native_path_storage_neighbors",
-                                    self.out_neighbors_in_storage_snapshot(
+                                    self.out_neighbors_in_storage_snapshot_inner(
                                         read.snapshot,
                                         read.cell_id,
                                         &topology.edge_type,
                                         vertex,
                                         read.read_epoch,
+                                        Some(super::query::StorageNeighborScanBudget {
+                                            query: read.budget,
+                                            scanned_records: &mut *edge_visits,
+                                            operation: "native_path_edges",
+                                            limit_rows: false,
+                                        }),
+                                        limit,
                                     ),
                                 )
                                 .await?
-                        };
-                        self.charge_native_path_edges(edge_visits, neighbors.len() as u64)?;
-                        neighbors
+                        }
                     }
                 };
                 edges.extend(neighbors.into_iter().map(|neighbor| PathEdge {
@@ -1114,7 +1222,9 @@ impl GraphShard {
                             query: read.budget,
                             scanned_records: visits,
                             operation: "native_path_edges",
+                            limit_rows: false,
                         }),
+                        None,
                     ),
                 )
                 .await?;
@@ -1679,6 +1789,36 @@ fn fair_relationship_variant_candidates(groups: Vec<Vec<CandidatePath>>, limit: 
         }
     }
     selected
+}
+
+fn bounded_neighbor_prefix(procedure: &NativePathProcedure, targeted: bool) -> Option<usize> {
+    // For an untargeted, unweighted search BFS consumes ordered path prefixes.
+    // In two hops at most the source and current vertex are excluded by the
+    // simple-path rule. In each ordered (type, direction) list the first
+    // K + 2 distinct neighbors therefore contain every edge BFS can use
+    // before its Kth answer, even when several seeds share a list.
+    (!targeted
+        && procedure.max_len == 2
+        && procedure.path_count > 0
+        && procedure.weight_property.is_none()
+        && procedure.cost_property.is_none()
+        && procedure.max_cost.is_none())
+    .then(|| usize::try_from(procedure.path_count).unwrap_or(usize::MAX).saturating_add(2))
+}
+
+fn direct_paths_satisfy(procedure: &NativePathProcedure, edges: &[PathEdge]) -> bool {
+    if procedure.weight_property.is_some() || procedure.cost_property.is_some() || procedure.max_cost.is_some() {
+        return false;
+    }
+    // pathCount=0 asks for all shortest paths. Self loops are excluded by
+    // the simple-path check during enumeration.
+    let needed = procedure.path_count.max(1);
+    edges
+        .iter()
+        .filter(|edge| edge.src != edge.dst)
+        .take(usize::try_from(needed).unwrap_or(usize::MAX))
+        .count() as u64
+        >= needed
 }
 
 fn far_endpoint(current: VertexId, edge: &PathEdge) -> Option<VertexId> {

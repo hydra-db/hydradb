@@ -14,7 +14,7 @@ pub(crate) fn invalid(feature: impl Into<String>) -> GraphError {
 }
 
 pub(crate) fn is_owned_relationship_set_call(query: &str) -> Result<bool> {
-    use super::path_procedure::{lex, Token};
+    use super::procedure_lexer::{lex, Token};
     const PREFIX: &str = "call hydra.replace_owned_relationship_set";
     if !query
         .trim_start()

@@ -8,10 +8,13 @@ use slatedb::db_cache::{CacheFetch, CacheLoader, CachedEntry, CachedKey, DbCache
 use slatedb::object_store::ObjectStore;
 
 use crate::core::cache_observe::{
-    CacheObserveSnapshot, CacheObserver, EntryKind, EpisodeContext, LoadMeasurement, ObserveConfig, PublicationGuard, RemovalReason,
-    Residency, ScopeHandle,
+    CacheObserveProfile, CacheObserveSnapshot, CacheObserver, EntryKind, EpisodeContext, LoadMeasurement, ObserveConfig, PublicationGuard,
+    RemovalReason, Residency, ScopeHandle,
 };
 use crate::{GraphError, Result};
+
+/// The resident filter budget is this fraction of the cache's capacity.
+const RESIDENT_FILTER_SHARE: u64 = 4;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SharedSlateDbCacheConfig {
@@ -36,12 +39,16 @@ impl SharedSlateDbCacheConfig {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct SlateDbCacheMetricsSnapshot {
+pub struct SlateDbCacheMetricsSnapshot<O = CacheObserveSnapshot> {
     pub capacity_bytes: u64,
     /// Accounted payload bytes, excluding cache and observer metadata.
     pub resident_bytes: u64,
     pub entries: u64,
-    pub observe: CacheObserveSnapshot,
+    /// Bytes of decoded SST filters kept resident on SST handles, outside
+    /// `resident_bytes`, and their budget.
+    pub resident_filter_bytes: u64,
+    pub resident_filter_capacity_bytes: u64,
+    pub observe: O,
 }
 
 struct ObservedEntry {
@@ -115,6 +122,20 @@ fn record_admission(observer: &CacheObserver<CachedKey>, key: &CachedKey, entry:
     }
 }
 
+fn record_resident_hit(
+    observer: &CacheObserver<CachedKey>,
+    key: &CachedKey,
+    entry: &foyer::CacheEntry<CachedKey, ObservedEntry>,
+    kind: EntryKind,
+) {
+    if let Some(residency) = &entry.value().residency {
+        observer.resident_hit(key, residency, kind, || !entry.is_outdated());
+    } else {
+        record_admission(observer, key, entry);
+        observer.hit(key, None, kind);
+    }
+}
+
 enum CacheBackend {
     Disabled,
     Plain(foyer::Cache<CachedKey, CachedEntry>),
@@ -131,6 +152,9 @@ struct Observation {
 pub struct SharedSlateDbCache {
     backend: Arc<CacheBackend>,
     capacity_bytes: u64,
+    /// Decoded SST filters every database on this cache keeps resident on
+    /// its SST handles. One budget per process cache.
+    resident_filters: Arc<slatedb::ResidentFilterBudget>,
     observe_config: Option<ObserveConfig>,
     observation: Option<Observation>,
     // Retain the registered process handle while scoped facades exist. The
@@ -138,41 +162,45 @@ pub struct SharedSlateDbCache {
     process_root: Option<Arc<SharedSlateDbCache>>,
 }
 
-struct LoaderMeasurementGuard {
-    observer: Arc<CacheObserver<CachedKey>>,
+struct LoaderMeasurementGuard<'a> {
+    observer: &'a CacheObserver<CachedKey>,
     kind: EntryKind,
     episode: Option<EpisodeContext>,
     started: Instant,
     finished: bool,
 }
 
-impl LoaderMeasurementGuard {
-    fn start(observer: Arc<CacheObserver<CachedKey>>, key: &CachedKey, kind: EntryKind) -> Self {
+impl<'a> LoaderMeasurementGuard<'a> {
+    async fn load(
+        observer: &'a CacheObserver<CachedKey>,
+        key: &CachedKey,
+        kind: EntryKind,
+        loader: CacheLoader,
+    ) -> (std::result::Result<CachedEntry, slatedb::Error>, Option<EpisodeContext>) {
         let episode = observer.loader_episode(key);
-        Self {
+        let mut guard = Self {
             observer,
             kind,
             episode,
             started: Instant::now(),
             finished: false,
-        }
-    }
-
-    fn finish(&mut self, result: &std::result::Result<CachedEntry, slatedb::Error>) {
-        let elapsed = self.started.elapsed();
-        let measurement = match result {
+        };
+        let result = loader().await;
+        let elapsed = guard.started.elapsed();
+        let measurement = match &result {
             Ok(value) => LoadMeasurement::Success {
                 bytes: value.size() as u64,
                 elapsed,
             },
             Err(_) => LoadMeasurement::Failed { elapsed },
         };
-        self.observer.loaded(self.kind, self.episode.as_ref(), measurement);
-        self.finished = true;
+        observer.loaded(kind, guard.episode.as_ref(), measurement);
+        guard.finished = true;
+        (result, guard.episode.take())
     }
 }
 
-impl Drop for LoaderMeasurementGuard {
+impl Drop for LoaderMeasurementGuard<'_> {
     fn drop(&mut self) {
         if !self.finished {
             self.observer.loaded(
@@ -212,10 +240,20 @@ impl SharedSlateDbCache {
         Self {
             backend: Arc::new(backend),
             capacity_bytes: config.capacity_bytes as u64,
+            resident_filters: slatedb::ResidentFilterBudget::new(config.capacity_bytes as u64 / RESIDENT_FILTER_SHARE),
             observe_config: config.observe,
             observation,
             process_root: None,
         }
+    }
+
+    /// The budget for decoded SST filters kept resident on SST handles, a
+    /// quarter of the cache's capacity on top of it. Every graph database
+    /// opened on this cache shares it, so a node has one cap for all scopes.
+    /// A probe of a resident filter skips the cache lookup, which on a busy
+    /// writer costs more than the bloom check itself.
+    pub fn resident_filter_budget(&self) -> Arc<slatedb::ResidentFilterBudget> {
+        Arc::clone(&self.resident_filters)
     }
 
     /// Attach a bounded diagnostic owner without creating another cache or
@@ -227,6 +265,7 @@ impl SharedSlateDbCache {
         Arc::new(Self {
             backend: Arc::clone(&self.backend),
             capacity_bytes: self.capacity_bytes,
+            resident_filters: Arc::clone(&self.resident_filters),
             observe_config: self.observe_config.clone(),
             observation: Some(Observation {
                 observer: Arc::clone(&observation.observer),
@@ -237,6 +276,25 @@ impl SharedSlateDbCache {
     }
 
     pub fn snapshot(&self) -> SlateDbCacheMetricsSnapshot {
+        self.observed_snapshot(true)
+    }
+
+    pub fn aggregate_snapshot(&self) -> SlateDbCacheMetricsSnapshot {
+        self.observed_snapshot(false)
+    }
+
+    pub fn profile(&self) -> SlateDbCacheMetricsSnapshot<Option<CacheObserveProfile>> {
+        self.snapshot_with(|observer, _| Some(observer.profile()))
+    }
+
+    fn observed_snapshot(&self, include_scopes: bool) -> SlateDbCacheMetricsSnapshot {
+        self.snapshot_with(|observer, envelope_metadata_bytes| CacheObserveSnapshot {
+            envelope_metadata_bytes,
+            ..observer.collect_snapshot(include_scopes)
+        })
+    }
+
+    fn snapshot_with<O: Default>(&self, observe: impl FnOnce(&CacheObserver<CachedKey>, u64) -> O) -> SlateDbCacheMetricsSnapshot<O> {
         let (resident_bytes, entries, envelope_metadata_bytes) = match self.backend.as_ref() {
             CacheBackend::Disabled => (0, 0, 0),
             CacheBackend::Plain(cache) => (cache.usage() as u64, cache.entries() as u64, 0),
@@ -253,13 +311,12 @@ impl SharedSlateDbCache {
             capacity_bytes: self.capacity_bytes,
             resident_bytes,
             entries,
+            resident_filter_bytes: self.resident_filters.used_bytes(),
+            resident_filter_capacity_bytes: self.resident_filters.capacity_bytes(),
             observe: self
                 .observation
                 .as_ref()
-                .map_or_else(CacheObserveSnapshot::default, |context| CacheObserveSnapshot {
-                    envelope_metadata_bytes,
-                    ..context.observer.snapshot()
-                }),
+                .map_or_else(O::default, |context| observe(&context.observer, envelope_metadata_bytes)),
         }
     }
 
@@ -291,9 +348,7 @@ impl SharedSlateDbCache {
                 };
                 context.observer.record_fetch_start(kind);
                 context.observer.miss(&key, &context.owner, kind);
-                let mut measurement = LoaderMeasurementGuard::start(Arc::clone(&context.observer), &key, kind);
-                let result = loader().await;
-                measurement.finish(&result);
+                let (result, _) = LoaderMeasurementGuard::load(&context.observer, &key, kind, loader).await;
                 result.map(CacheFetch::miss)
             }
             CacheBackend::Observed(cache) => {
@@ -307,18 +362,15 @@ impl SharedSlateDbCache {
                 let loader_key = key.clone();
                 let fetch = cache.get_or_fetch(&key, move || async move {
                     flag.store(true, Ordering::Relaxed);
-                    let mut measurement = LoaderMeasurementGuard::start(Arc::clone(&loader_observer), &loader_key, kind);
-                    let result = loader().await;
-                    measurement.finish(&result);
-                    result.map(|value| ObservedEntry::new(&loader_observer, &loader_key, owner, kind, value, measurement.episode.as_ref()))
+                    let (result, episode) = LoaderMeasurementGuard::load(&loader_observer, &loader_key, kind, loader).await;
+                    result.map(|value| ObservedEntry::new(&loader_observer, &loader_key, owner, kind, value, episode.as_ref()))
                 });
                 // Foyer exposes whether this exact operation found a resident
                 // entry, avoiding a racy preliminary contains lookup.
                 let entry = match fetch.try_unwrap() {
                     Ok(entry) => {
                         observer.record_fetch_resident(kind);
-                        record_admission(&observer, &key, &entry);
-                        observer.hit(&key, entry.value().residency.as_ref(), kind);
+                        record_resident_hit(&observer, &key, &entry, kind);
                         return Ok(CacheFetch::hit(entry.value().value.clone()));
                     }
                     Err(fetch) => {
@@ -358,8 +410,7 @@ impl SharedSlateDbCache {
                 context.observer.record_get_start(kind);
                 match cache.get(key) {
                     Some(entry) => {
-                        record_admission(&context.observer, key, &entry);
-                        context.observer.hit(key, entry.value().residency.as_ref(), kind);
+                        record_resident_hit(&context.observer, key, &entry, kind);
                         Ok(Some(entry.value().value.clone()))
                     }
                     None => {

@@ -1,5 +1,6 @@
 use hydradb_cypher_ast::{GqlStatus, QueryFailureReason};
-use std::cell::Cell;
+use hydradb_cypher_numeric::cypher_float_string;
+use std::cell::{Cell, OnceCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
@@ -16,9 +17,11 @@ use crate::{
 mod conditions;
 mod connected_match;
 mod functions;
+mod ordered_neighbor;
 mod time;
 mod types;
 mod vertex_scan;
+mod windowed_expand;
 
 use conditions::{DeferredConditions, ExecutionRead};
 use hydradb_cypher_ast::{GqlStatusObject, NullOrdering, PathSearchKind, QueryConjunction};
@@ -27,7 +30,8 @@ use crate::capability::{
     nested_projection_name, shape_error, NESTED_PROJECT_UNNAMED, RESULT_PLAN_ROOT, UNION_COLUMN_MISMATCH, UNION_EMPTY,
 };
 use crate::hydration::{plan_reuses_hydration, HydrationIdentityMap};
-use crate::model::{compare_property_values, scalar_value_rank};
+use crate::model::{compare_property_values, scalar_value_is_nan, scalar_value_rank};
+use crate::plan::ordering::{parse_float, PredicateOrdering};
 
 use crate::{
     scalar_values_equal, EngineError, EngineResult, ExpandDirection, ExpandNeighbor, ExpandRequest, GraphRead, GraphStorage,
@@ -276,6 +280,19 @@ struct ExpandSpec<'a> {
     /// the value instead of the inputs' whole adjacency. A narrowing hint,
     /// never a filter: the Filter still runs over every row.
     relationship_equality: Option<&'a crate::PropertyEqualityCandidate>,
+    /// A lower bound the enclosing Filter puts on the target's id
+    /// (`to.id > $after`), when the hop has one input: a windowed hop may then
+    /// start listing that input's neighbours after it instead of from the
+    /// first one. A narrowing hint, never a filter: the Filter still runs
+    /// over every row.
+    target_after: Option<VertexId>,
+    /// The caller reads a window of this one-input hop in target order (an
+    /// ordered neighbour page), so the hop pages its neighbours whatever the
+    /// window's size rather than listing them all.
+    ordered_window: bool,
+    /// Emit only the first passing row of each target, for a `DISTINCT`
+    /// page whose rows differ exactly when their targets do.
+    one_row_per_target: bool,
 }
 
 struct ResidualPredicate<'a> {
@@ -324,6 +341,7 @@ struct TraversalState {
 enum EvaluatedValue {
     Null,
     Vertex(VertexId),
+    Identity(VertexId),
     Relationship(RelationshipId),
     Scalar(ScalarValue),
     Truth(Option<bool>),
@@ -832,7 +850,63 @@ async fn execute_project(read: &mut ExecutionRead<'_>, plan: &GraphPhysicalPlan)
     if let Some(limit) = limit {
         rows.truncate(limit);
     }
+    let vertices = OnceCell::new();
+    let relationships = OnceCell::new();
+    for row in &mut rows {
+        for value in &mut row.values {
+            materialize_result_entity(value, &record, &binding_rows, &vertices, &relationships)?;
+        }
+    }
     Ok(QueryResult { columns, rows })
+}
+
+fn materialize_result_entity<'a>(
+    value: &mut QueryValue,
+    fixed: &'a BindingRow,
+    rows: &'a [BindingRow],
+    vertices: &OnceCell<BTreeMap<VertexId, &'a VertexRecord>>,
+    relationships: &OnceCell<BTreeMap<RelationshipId, &'a RelationshipRecord>>,
+) -> EngineResult<()> {
+    match value {
+        QueryValue::VertexId(id) => {
+            let node = vertices
+                .get_or_init(|| {
+                    std::iter::once(fixed)
+                        .chain(rows)
+                        .flat_map(row_vertex_records)
+                        .map(|node| (node.id, node))
+                        .collect()
+                })
+                .get(id)
+                .ok_or_else(|| shape_error(RESULT_PLAN_ROOT, "returned node has no record"))?;
+            *value = QueryValue::Node(Box::new((*node).clone()));
+        }
+        QueryValue::RelationshipId(id) => {
+            let edge = relationships
+                .get_or_init(|| {
+                    std::iter::once(fixed)
+                        .chain(rows)
+                        .flat_map(row_relationship_records)
+                        .map(|edge| (edge.id, edge))
+                        .collect()
+                })
+                .get(id)
+                .ok_or_else(|| shape_error(RESULT_PLAN_ROOT, "returned relationship has no record"))?;
+            *value = QueryValue::Relationship(Box::new((*edge).clone()));
+        }
+        QueryValue::List(values) => {
+            for value in values {
+                materialize_result_entity(value, fixed, rows, vertices, relationships)?;
+            }
+        }
+        QueryValue::Record(fields) => {
+            for (_, value) in fields {
+                materialize_result_entity(value, fixed, rows, vertices, relationships)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Project binding rows into a new scope.
@@ -1059,7 +1133,6 @@ fn project_row_item(row: &BindingRow, item: &crate::PhysicalProjection, output: 
     let name = projected_symbol(item)?;
     match &item.expression {
         PhysicalExpression::Binding(source) => carry_binding(row, source, name, output),
-        PhysicalExpression::Identity(source) if identity_is_binding(row, source) => carry_binding(row, source, name, output),
         expression => {
             let value = to_query_value(evaluate_expression(expression, row)?);
             if let Some(records) = retain_relationship_records(std::iter::once(row), &value) {
@@ -1166,7 +1239,7 @@ fn retain_vertex_records<'a>(
 ) {
     fn identities(value: &QueryValue, into: &mut BTreeSet<VertexId>) {
         match value {
-            QueryValue::VertexId(id) => {
+            QueryValue::VertexId(id) | QueryValue::Identity(id) => {
                 into.insert(*id);
             }
             QueryValue::List(values) => values.iter().for_each(|value| identities(value, into)),
@@ -1192,7 +1265,7 @@ fn retain_vertex_records<'a>(
 /// identity in a value whose record the row carries.
 fn row_vertex<'a>(row: &'a BindingRow, binding: &Symbol) -> Option<&'a VertexRecord> {
     row.vertices.get(binding).or_else(|| match row.values.get(binding) {
-        Some(QueryValue::VertexId(id)) => row_vertex_records(row).find(|record| record.id == *id),
+        Some(QueryValue::VertexId(id) | QueryValue::Identity(id)) => row_vertex_records(row).find(|record| record.id == *id),
         _ => None,
     })
 }
@@ -1330,9 +1403,6 @@ fn project_group_column(
 ) -> EngineResult<()> {
     match (&item.expression, group.first()) {
         (PhysicalExpression::Binding(source), Some(first)) => carry_binding(first, source, name, output),
-        (PhysicalExpression::Identity(source), Some(first)) if identity_is_binding(first, source) => {
-            carry_binding(first, source, name, output)
-        }
         _ => {
             let value = value()?;
             if let Some(records) = retain_relationship_records(group.iter().copied().chain(std::iter::once(scope)), &value) {
@@ -1423,7 +1493,7 @@ fn expression_requires_row(expression: &PhysicalExpression) -> bool {
 }
 
 /// Whether `expression`, outside its aggregates, reads a name `read` accepts.
-fn row_reads(expression: &PhysicalExpression, read: &dyn Fn(&Symbol) -> bool) -> bool {
+pub(crate) fn row_reads(expression: &PhysicalExpression, read: &dyn Fn(&Symbol) -> bool) -> bool {
     match expression {
         PhysicalExpression::Binding(binding) | PhysicalExpression::Identity(binding) | PhysicalExpression::Property { binding, .. } => {
             read(binding)
@@ -1542,6 +1612,15 @@ fn evaluate_group_expression_in_scope(
                 records.relationship_lists.insert(Symbol::from("__hydradb_field_edges"), found);
             }
             stored_record_field(query_value_to_evaluated(value)?, &Symbol::from("id"), &records).map(to_query_value)
+        }
+        PhysicalExpression::Function { function, arguments } if function.reads_element_record() => {
+            let value = evaluate_group_expression_in_scope(&arguments[0], rows, eliminated, scope)?;
+            let mut records = BindingRow::default();
+            retain_vertex_records(rows.iter().copied().chain(scope), &value, &mut records.vertex_records);
+            if let Some(found) = retain_relationship_records(rows.iter().copied().chain(scope), &value) {
+                records.relationship_lists.insert(Symbol::from("__hydradb_field_edges"), found);
+            }
+            evaluate_element_record_function(*function, query_value_to_evaluated(value)?, &records).map(to_query_value)
         }
         PhysicalExpression::Function { function, arguments } => {
             if *function == ScalarFunction::Coalesce {
@@ -2031,6 +2110,7 @@ impl std::hash::Hash for AggregateDistinctKey<'_> {
 /// cannot disagree.
 #[derive(Eq, Hash, PartialEq)]
 enum DistinctKey<'a> {
+    Vertex(VertexId),
     Null,
     /// An integer, or a float of integral value: exact.
     Exact(i128),
@@ -2055,6 +2135,8 @@ impl<'a> DistinctKey<'a> {
     fn of(value: &'a QueryValue) -> Self {
         match value {
             QueryValue::Null | QueryValue::Scalar(ScalarValue::Null) => Self::Null,
+            QueryValue::VertexId(id) => Self::Vertex(*id),
+            QueryValue::Identity(id) => Self::Exact(i128::from(*id)),
             QueryValue::Count(count) => Self::Exact(i128::from(*count)),
             QueryValue::Scalar(ScalarValue::Integer(value)) => Self::Exact(*value),
             QueryValue::Scalar(ScalarValue::Float(text)) => match text.parse::<f64>() {
@@ -2098,12 +2180,14 @@ impl<'a> DistinctKey<'a> {
 /// float has to say so.
 fn contains_nan(value: &QueryValue) -> bool {
     match value {
-        QueryValue::Scalar(ScalarValue::Float(value)) => value.parse::<f64>().is_ok_and(f64::is_nan),
-        QueryValue::Scalar(_) => false,
+        QueryValue::Scalar(value) => scalar_value_is_nan(value),
         QueryValue::List(values) => values.iter().any(contains_nan),
         QueryValue::Record(fields) => fields.iter().any(|(_, value)| contains_nan(value)),
         QueryValue::Null
+        | QueryValue::Node(_)
+        | QueryValue::Relationship(_)
         | QueryValue::VertexId(_)
+        | QueryValue::Identity(_)
         | QueryValue::RelationshipId(_)
         | QueryValue::Count(_)
         | QueryValue::Path(_)
@@ -2255,7 +2339,6 @@ impl NumericSum {
     }
 
     fn finish(self, function: AggregateFunction, count: u64) -> EngineResult<QueryValue> {
-        let overflow = |message: &str| EngineError::data(GqlStatus::NUMERIC_VALUE_OUT_OF_RANGE, message);
         Ok(QueryValue::Scalar(match self {
             Self::Decimal(sum) => ScalarValue::Decimal(if function == AggregateFunction::Average {
                 // Divide the widened total before the only rounding.
@@ -2266,12 +2349,10 @@ impl NumericSum {
             Self::Integer(sum) if function == AggregateFunction::Average => {
                 ScalarValue::Float(((sum as f64) / count as f64).to_string().into())
             }
-            Self::Integer(sum) => {
-                if i64::try_from(sum).is_err() {
-                    return Err(overflow("integer sum is outside the 64-bit INTEGER range"));
-                }
-                ScalarValue::Integer(sum)
-            }
+            Self::Integer(sum) => match i64::try_from(sum) {
+                Ok(_) => ScalarValue::Integer(sum),
+                Err(_) => ScalarValue::Float((sum as f64).to_string().into()),
+            },
             Self::Float(sum) => ScalarValue::Float(
                 (if function == AggregateFunction::Average {
                     sum / count as f64
@@ -2327,6 +2408,15 @@ fn compare_projected_sort_keys(left: &[QueryValue], right: &[QueryValue], items:
 }
 
 fn compare_query_values(left: &QueryValue, right: &QueryValue) -> Ordering {
+    if let (QueryValue::Identity(left), QueryValue::Identity(right)) = (left, right) {
+        return left.cmp(right);
+    }
+    if let QueryValue::Identity(id) = left {
+        return compare_query_values(&QueryValue::Scalar(ScalarValue::Integer(i128::from(*id))), right);
+    }
+    if let QueryValue::Identity(id) = right {
+        return compare_query_values(left, &QueryValue::Scalar(ScalarValue::Integer(i128::from(*id))));
+    }
     match (left, right) {
         (QueryValue::Null, QueryValue::Null) => Ordering::Equal,
         (QueryValue::Null, _) => Ordering::Greater,
@@ -2365,8 +2455,8 @@ fn compare_query_values(left: &QueryValue, right: &QueryValue) -> Ordering {
 
 fn query_value_rank(value: &QueryValue) -> u8 {
     match value {
-        QueryValue::VertexId(_) => 0,
-        QueryValue::RelationshipId(_) => 1,
+        QueryValue::VertexId(_) | QueryValue::Identity(_) | QueryValue::Node(_) => 0,
+        QueryValue::RelationshipId(_) | QueryValue::Relationship(_) => 1,
         QueryValue::Count(_) => 2,
         QueryValue::Scalar(_) => 3,
         QueryValue::List(_) => 4,
@@ -2632,6 +2722,9 @@ fn dispatch_binding_plan<'a>(
                 Ok(rows)
             }
             GraphPhysicalPlan::VertexScan { scan } => vertex_scan::execute(&mut **read, scan, row_limit, seed).await,
+            GraphPhysicalPlan::OrderedNeighborPage { .. } => {
+                ordered_neighbor::ordered_neighbor_rows(read, plan, row_limit, seed, fixed).await
+            }
             GraphPhysicalPlan::OrderedRelationshipPropertyScan {
                 from,
                 source_labels,
@@ -2896,6 +2989,9 @@ fn dispatch_binding_plan<'a>(
                         to,
                         target_labels,
                         relationship_equality: None,
+                        target_after: None,
+                        ordered_window: false,
+                        one_row_per_target: false,
                     },
                     row_limit,
                     &[],
@@ -3333,7 +3429,7 @@ fn dispatch_binding_plan<'a>(
                     {
                         // A folded inner Filter keeps its own shortcut: a
                         // constant false rejects every row before the hop
-                        // reads anything, as it does unfolded (Mira on #522).
+                        // reads anything, as it does unfolded.
                         if is_constant_false(predicate) {
                             initialize_fixed_record(read, input, seed, fixed).await?;
                             return Ok(Vec::new());
@@ -3384,6 +3480,9 @@ fn dispatch_binding_plan<'a>(
                                     to,
                                     target_labels,
                                     relationship_equality: equality.as_ref(),
+                                    target_after: None,
+                                    ordered_window: false,
+                                    one_row_per_target: false,
                                 },
                                 None,
                                 &residuals,
@@ -3585,6 +3684,9 @@ async fn windowed_hop_dispatch<'a>(
                 to,
                 target_labels,
                 relationship_equality: None,
+                target_after: None,
+                ordered_window: false,
+                one_row_per_target: false,
             };
             expand_rows(&mut **read, rows, spec, Some(limit), residuals).await
         }
@@ -3976,7 +4078,7 @@ async fn ordered_relationship_window_rows(
                 }
             }
             previous = Some(position.clone());
-            if relationship.relationship_type != request.relationship_type || !request.accepts(&position.0) {
+            if relationship.relationship_type != request.relationship_type || !request.accepts(&position.0)? {
                 continue;
             }
             candidates.push((position.0, relationship));
@@ -4309,6 +4411,15 @@ fn compare_sort_keys(left: &[EvaluatedValue], right: &[EvaluatedValue], items: &
 }
 
 fn compare_evaluated_values(left: &EvaluatedValue, right: &EvaluatedValue) -> Ordering {
+    if let (EvaluatedValue::Identity(left), EvaluatedValue::Identity(right)) = (left, right) {
+        return left.cmp(right);
+    }
+    if let EvaluatedValue::Identity(id) = left {
+        return compare_evaluated_values(&EvaluatedValue::Scalar(ScalarValue::Integer(i128::from(*id))), right);
+    }
+    if let EvaluatedValue::Identity(id) = right {
+        return compare_evaluated_values(left, &EvaluatedValue::Scalar(ScalarValue::Integer(i128::from(*id))));
+    }
     match (left, right) {
         (EvaluatedValue::Null | EvaluatedValue::Truth(None), EvaluatedValue::Null | EvaluatedValue::Truth(None)) => Ordering::Equal,
         (EvaluatedValue::Null | EvaluatedValue::Truth(None), _) => Ordering::Greater,
@@ -4361,7 +4472,7 @@ fn path_identities(path: &PathValue) -> Vec<u64> {
 fn evaluated_value_rank(value: &EvaluatedValue) -> u8 {
     match value {
         EvaluatedValue::Truth(Some(_)) => 1,
-        EvaluatedValue::Vertex(_) => 2,
+        EvaluatedValue::Vertex(_) | EvaluatedValue::Identity(_) => 2,
         EvaluatedValue::Relationship(_) => 3,
         EvaluatedValue::List(_) => 0,
         EvaluatedValue::Scalar(value) => 4 + scalar_value_rank(value),
@@ -4409,6 +4520,43 @@ fn residual_row_accepts(residual: Option<&PhysicalExpression>, row: &BindingRow)
         evaluate_expression(residual, row)?,
         "ordered scan residual did not evaluate to a boolean",
     )
+}
+
+/// Selects a provider's operator-scoped view only for expansion calls.
+#[derive(Default)]
+struct ExpansionDelegate<'provider> {
+    read: Option<Box<dyn GraphRead + 'provider>>,
+}
+
+impl<'provider> ExpansionDelegate<'provider> {
+    fn new(read: &(dyn GraphRead + 'provider), types: &[Symbol], directions: &[ExpandDirection]) -> EngineResult<Self> {
+        let types = types.iter().map(ToString::to_string).collect::<Vec<_>>();
+        Ok(Self {
+            read: read.expansion_read(&types, directions)?,
+        })
+    }
+
+    async fn expand_relationships(
+        &mut self,
+        fallback: &mut dyn GraphRead,
+        request: &ExpandRequest,
+    ) -> EngineResult<Vec<RelationshipRecord>> {
+        match self.read.as_mut() {
+            Some(read) => Ok(read.expand_relationships(request).await?),
+            None => Ok(fallback.expand_relationships(request).await?),
+        }
+    }
+
+    async fn expand_neighbors(
+        &mut self,
+        fallback: &mut dyn GraphRead,
+        request: &ExpandRequest,
+    ) -> EngineResult<Option<Vec<ExpandNeighbor>>> {
+        match self.read.as_mut() {
+            Some(read) => Ok(read.expand_neighbors(request).await?),
+            None => Ok(fallback.expand_neighbors(request).await?),
+        }
+    }
 }
 
 /// Expand `rows` over one hop. `residuals` are the predicates of the Filters
@@ -4461,8 +4609,13 @@ async fn expand_rows(
     } else {
         None
     };
+    let mut expansion = if seeked.is_none() {
+        ExpansionDelegate::new(read, spec.relationship_types, directions)?
+    } else {
+        ExpansionDelegate::default()
+    };
     if seeked.is_none() && (row_limit.is_some() || !residuals.is_empty()) {
-        if let Some(expanded) = expand_rows_windowed(read, &rows, &spec, row_limit, residuals).await? {
+        if let Some(expanded) = windowed_expand::expand_rows_windowed(read, &rows, &spec, row_limit, residuals, &mut expansion).await? {
             return Ok(expanded);
         }
     }
@@ -4483,7 +4636,7 @@ async fn expand_rows(
         };
         let returned = match seeked.take() {
             Some(seeked) => seeked,
-            None => read.expand_relationships(&request).await?,
+            None => expansion.expand_relationships(read, &request).await?,
         };
         let relationships = canonical_relationships(read, returned)?;
         for relationship in relationships.into_values() {
@@ -4539,8 +4692,12 @@ async fn expand_rows(
         let Some(input) = row.vertices.get(spec.from).map(|vertex| vertex.id) else {
             continue;
         };
+        let mut emitted_target = None;
         for (target_id, relationship) in by_input.get(&input).into_iter().flatten() {
             read.checkpoint("cypher_expand_output_rows")?;
+            if spec.one_row_per_target && emitted_target == Some(*target_id) {
+                continue;
+            }
             let Some(target) = targets.get(target_id) else {
                 continue;
             };
@@ -4550,6 +4707,7 @@ async fn expand_rows(
             if !residuals_hold(&result, residuals)? {
                 continue;
             }
+            emitted_target = Some(*target_id);
             expanded.push(result);
             read.check_intermediate_rows("cypher_expand_intermediate_rows", expanded.len())?;
             if row_limit.is_some_and(|limit| expanded.len() >= limit) {
@@ -4702,6 +4860,9 @@ async fn emit_in_target_batches(
             continue;
         };
         let relationships = by_input.get(&input).map(Vec::as_slice).unwrap_or_default();
+        // As the eager path does: under `one_row_per_target`, only a target's
+        // first relationship that passes the residuals counts toward the window.
+        let mut emitted_target = None;
         let mut start = 0;
         while start < relationships.len() {
             // The batch ends where its distinct targets would pass the bound;
@@ -4733,6 +4894,9 @@ async fn emit_in_target_batches(
             let targets = hydrated.into_iter().map(|vertex| (vertex.id, vertex)).collect::<BTreeMap<_, _>>();
             for (target_id, relationship) in batch {
                 read.checkpoint("cypher_expand_output_rows")?;
+                if spec.one_row_per_target && emitted_target == Some(*target_id) {
+                    continue;
+                }
                 let Some(target) = targets.get(target_id) else {
                     continue;
                 };
@@ -4742,6 +4906,7 @@ async fn emit_in_target_batches(
                 if !residuals_hold(&result, residuals)? {
                     continue;
                 }
+                emitted_target = Some(*target_id);
                 expanded.push(result);
                 read.check_intermediate_rows("cypher_expand_intermediate_rows", expanded.len())?;
                 if row_limit.is_some_and(|limit| expanded.len() >= limit) {
@@ -4835,319 +5000,10 @@ fn residuals_hold(row: &BindingRow, residuals: &[ResidualPredicate<'_>]) -> Engi
     Ok(true)
 }
 
-/// The neighbours of one input that share a target, and the storage
-/// orientations and types that reach it. A target is the unit a windowed
-/// expansion reads: every relationship to it is read together, because the
-/// hop orders an input's rows by target and then by relationship identity.
-struct NeighborGroup {
-    target: VertexId,
-    /// `(index into storage_directions, relationship type)`.
-    via: Vec<(usize, String)>,
-}
-
-/// Fewest inputs a windowed expansion lists neighbours for at once, so a hop
-/// over many inputs that each reach little does not pay a round trip per
-/// input.
-const WINDOWED_EXPAND_MIN_LIST_INPUTS: usize = 64;
-
 // Bound the record/hydration working set of an unwindowed filtered hop by
 // target pairs. Parallel relationships on one pair still share the existing
 // relationship work cap; matching output retains the ordinary result limits.
 const FILTERED_EXPAND_BATCH_TARGETS: usize = 64;
-
-/// [`expand_rows`] under a `LIMIT`: the same rows in the same order, reading
-/// only the relationships and targets the window needs.
-///
-/// The eager hop reads every relationship of every input and hydrates every
-/// target before emitting its first row, so `LIMIT 50` from a vertex with
-/// ten thousand relationships paid for all ten thousand. Here neighbours are
-/// listed first -- the cheap adjacency read -- and relationship records are
-/// read target by target in output order: by input row, then by target, which
-/// is the order the eager hop sorts into. Each round reads the next `batch`
-/// targets, emits what it can, and stops once `limit` rows passed `residuals`.
-/// With a finite window, `batch` starts at the window and doubles each round.
-/// With no window, all matching rows are returned, but records are read in
-/// fixed-size batches and released after filtering. The adjacency/identity
-/// bookkeeping and matching output still obey the existing query work caps;
-/// one target pair may contain multiple parallel relationships.
-///
-/// `None` when the backend cannot list neighbours on their own; the caller
-/// then runs the eager hop.
-async fn expand_rows_windowed(
-    read: &mut dyn GraphRead,
-    rows: &[BindingRow],
-    spec: &ExpandSpec<'_>,
-    limit: Option<usize>,
-    residuals: &[ResidualPredicate<'_>],
-) -> EngineResult<Option<Vec<BindingRow>>> {
-    let storage_directions = spec.direction.storage_directions();
-    let requested_types = spec.relationship_types.iter().map(Symbol::as_str).collect::<BTreeSet<_>>();
-    let row_inputs = rows
-        .iter()
-        .map(|row| binding_vertex(row, spec.from).map(|vertex| vertex.id))
-        .collect::<EngineResult<Vec<_>>>()?;
-    // Listed inputs, each with its targets in ascending order.
-    let mut groups = BTreeMap::<VertexId, Vec<NeighborGroup>>::new();
-    // Read groups, keyed by `(input, target)`, relationships by identity.
-    let mut fetched = BTreeMap::<(VertexId, VertexId), Vec<RelationshipRecord>>::new();
-    // A self-loop is returned by both orientations; see the eager hop.
-    let mut seen = BTreeSet::<(VertexId, RelationshipId)>::new();
-    let mut targets = BTreeMap::<VertexId, Option<VertexRecord>>::new();
-    let mut relationship_rows = 0_usize;
-    // Latched: once a hop has listed more targets than one batch, it stays
-    // transient. Re-summing every listed group per batch made a hop over N
-    // small inputs quadratic (Mira on #522); the latch sums at most one
-    // batch's worth of groups, then never again.
-    let mut transient_hydration = false;
-    // Unwindowed reads discard heavy records after each batch. Remember only
-    // identities across batches so repeated input bindings do not spend the
-    // unique-relationship allowance twice when their records are re-read.
-    let mut counted = BTreeSet::new();
-    let mut output = Vec::new();
-    let (mut row_index, mut group_index) = (0_usize, 0_usize);
-    let mut batch = limit.unwrap_or(FILTERED_EXPAND_BATCH_TARGETS).max(1);
-    // A single ordered stream can resume by target id. Multiple inputs, types
-    // or directions still use the merged listing below.
-    let mut paged = rows.len() == 1
-        && storage_directions == [ExpandDirection::Outgoing]
-        && spec.relationship_types.len() == 1
-        && limit.is_none_or(|limit| limit <= 64);
-    let mut after = None;
-    while row_index < rows.len() {
-        read.checkpoint("cypher_expand_window")?;
-        if paged && !groups.contains_key(&row_inputs[row_index]) {
-            let input = row_inputs[row_index];
-            let edge_type = spec.relationship_types[0].as_str();
-            let size = batch.clamp(1, 64);
-            match read.outgoing_neighbor_page(input, edge_type, after, size).await? {
-                Some(ids) => {
-                    if ids.len() > size
-                        || ids.windows(2).any(|pair| pair[0] >= pair[1])
-                        || after.zip(ids.first()).is_some_and(|(a, first)| *first <= a)
-                    {
-                        return Err(EngineError::InvalidStorageResponse(
-                            "outgoing neighbor page violated cursor order or size".to_string(),
-                        ));
-                    }
-                    after = if ids.len() == size { ids.last().copied() } else { None };
-                    groups.insert(
-                        input,
-                        ids.into_iter()
-                            .map(|target| NeighborGroup {
-                                target,
-                                via: vec![(0, edge_type.to_owned())],
-                            })
-                            .collect(),
-                    );
-                }
-                None if after.is_none() => paged = false,
-                None => {
-                    return Err(EngineError::InvalidStorageResponse(
-                        "backend declined a continuation of an outgoing neighbor page".to_string(),
-                    ))
-                }
-            }
-        }
-        // List the next inputs, in row order, when the cursor reaches one
-        // that is not listed yet.
-        if !groups.contains_key(&row_inputs[row_index]) {
-            let chunk_size = batch.max(WINDOWED_EXPAND_MIN_LIST_INPUTS);
-            let mut chunk = BTreeSet::new();
-            for input in &row_inputs[row_index..] {
-                if chunk.len() >= chunk_size {
-                    break;
-                }
-                if !groups.contains_key(input) {
-                    chunk.insert(*input);
-                }
-            }
-            let mut listed = BTreeMap::<VertexId, BTreeMap<VertexId, BTreeSet<(usize, String)>>>::new();
-            for (direction_index, direction) in storage_directions.iter().copied().enumerate() {
-                let request = ExpandRequest {
-                    input_vertex_ids: chunk.iter().copied().collect(),
-                    direction,
-                    relationship_types: spec.relationship_types.iter().map(ToString::to_string).collect(),
-                };
-                let Some(neighbors) = read.expand_neighbors(&request).await? else {
-                    if groups.is_empty() && direction_index == 0 {
-                        return Ok(None);
-                    }
-                    return Err(EngineError::InvalidStorageResponse(
-                        "the backend stopped listing neighbours partway through an expansion".to_string(),
-                    ));
-                };
-                for neighbor in neighbors {
-                    read.checkpoint("cypher_expand_neighbors")?;
-                    if !chunk.contains(&neighbor.input)
-                        || (!requested_types.is_empty() && !requested_types.contains(neighbor.relationship_type.as_str()))
-                    {
-                        continue;
-                    }
-                    listed
-                        .entry(neighbor.input)
-                        .or_default()
-                        .entry(neighbor.neighbor)
-                        .or_default()
-                        .insert((direction_index, neighbor.relationship_type));
-                }
-            }
-            for input in chunk {
-                let input_groups = listed
-                    .remove(&input)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(target, via)| NeighborGroup {
-                        target,
-                        via: via.into_iter().collect(),
-                    })
-                    .collect();
-                groups.insert(input, input_groups);
-            }
-        }
-
-        // The unread targets among the next `batch`, in output order. The
-        // walk stops at an input not listed yet; the next round lists it.
-        // `(input, target)` to the target's position among the input's groups.
-        let mut planned = BTreeMap::<(VertexId, VertexId), usize>::new();
-        let (mut walk_row, mut walk_group, mut walked) = (row_index, group_index, 0_usize);
-        while walk_row < rows.len() && walked < batch {
-            let input = row_inputs[walk_row];
-            let Some(input_groups) = groups.get(&input) else {
-                break;
-            };
-            let Some(group) = input_groups.get(walk_group) else {
-                walk_row += 1;
-                walk_group = 0;
-                continue;
-            };
-            if !fetched.contains_key(&(input, group.target)) {
-                planned.insert((input, group.target), walk_group);
-            }
-            walk_group += 1;
-            walked += 1;
-        }
-
-        if !planned.is_empty() {
-            let mut read_now = BTreeMap::<(VertexId, VertexId), Vec<RelationshipRecord>>::new();
-            for (direction_index, direction) in storage_directions.iter().copied().enumerate() {
-                let neighbors = planned
-                    .iter()
-                    .flat_map(|(&(input, target), &position)| {
-                        groups[&input][position]
-                            .via
-                            .iter()
-                            .filter(move |(index, _)| *index == direction_index)
-                            .map(move |(_, relationship_type)| ExpandNeighbor {
-                                input,
-                                neighbor: target,
-                                relationship_type: relationship_type.clone(),
-                            })
-                    })
-                    .collect::<Vec<_>>();
-                if neighbors.is_empty() {
-                    continue;
-                }
-                let returned = read.expand_relationships_between(direction, &neighbors).await?;
-                for relationship in canonical_relationships(read, returned)?.into_values() {
-                    read.checkpoint("cypher_expand_relationships")?;
-                    if !requested_types.is_empty() && !requested_types.contains(relationship.relationship_type.as_str()) {
-                        continue;
-                    }
-                    let (input, target) = match direction {
-                        ExpandDirection::Outgoing => (relationship.source, relationship.target),
-                        ExpandDirection::Incoming => (relationship.target, relationship.source),
-                    };
-                    if !planned.contains_key(&(input, target)) || !seen.insert((input, relationship.id)) {
-                        continue;
-                    }
-                    if limit.is_some() || counted.insert((input, relationship.id)) {
-                        relationship_rows = relationship_rows.saturating_add(1);
-                        read.check_intermediate_rows("cypher_expand_relationship_rows", relationship_rows)?;
-                    }
-                    read_now.entry((input, target)).or_default().push(relationship);
-                }
-            }
-            let mut unhydrated = BTreeSet::new();
-            for key in planned.into_keys() {
-                let mut relationships = read_now.remove(&key).unwrap_or_default();
-                relationships.sort_by_key(|relationship| relationship.id);
-                if !relationships.is_empty() && !targets.contains_key(&key.1) {
-                    unhydrated.insert(key.1);
-                }
-                fetched.insert(key, relationships);
-            }
-            if !unhydrated.is_empty() {
-                let unhydrated = unhydrated.into_iter().collect::<Vec<_>>();
-                // Small hops keep normal cross-operator hydration reuse.
-                // A multi-batch hop must not accumulate all of its discarded
-                // targets in the query's identity map behind our batch cache.
-                transient_hydration = transient_hydration
-                    || (limit.is_none()
-                        && (after.is_some() || groups.values().map(Vec::len).sum::<usize>() > FILTERED_EXPAND_BATCH_TARGETS));
-                let vertices = if transient_hydration {
-                    read.hydrate_vertices_transient(&unhydrated).await?
-                } else {
-                    read.hydrate_vertices(&unhydrated).await?
-                };
-                for vertex in vertices {
-                    targets.entry(vertex.id).or_insert(Some(vertex));
-                }
-                for id in unhydrated {
-                    targets.entry(id).or_insert(None);
-                }
-            }
-        }
-
-        // Emit from the cursor until a target or an input is not read yet.
-        while let Some(&input) = row_inputs.get(row_index) {
-            let Some(input_groups) = groups.get(&input) else {
-                break;
-            };
-            let Some(group) = input_groups.get(group_index) else {
-                if paged && after.is_some() {
-                    groups.remove(&input);
-                    group_index = 0;
-                    break;
-                }
-                row_index += 1;
-                group_index = 0;
-                continue;
-            };
-            let Some(relationships) = fetched.get(&(input, group.target)) else {
-                break;
-            };
-            if let Some(Some(target)) = targets.get(&group.target) {
-                for relationship in relationships {
-                    read.checkpoint("cypher_expand_output_rows")?;
-                    let Some(result) = expanded_row(&rows[row_index], spec, target, relationship) else {
-                        continue;
-                    };
-                    if !residuals_hold(&result, residuals)? {
-                        continue;
-                    }
-                    output.push(result);
-                    read.check_intermediate_rows("cypher_expand_intermediate_rows", output.len())?;
-                    if limit.is_some_and(|limit| output.len() >= limit) {
-                        return Ok(Some(output));
-                    }
-                }
-            }
-            group_index += 1;
-        }
-        if limit.is_none() {
-            // The cursor has consumed this batch. Keeping these records would
-            // eventually retain the entire high-degree neighbourhood even when
-            // the predicate rejects every row. Repeated inputs may re-read the
-            // same immutable records, preserving their multiplicity and order.
-            fetched.clear();
-            targets.clear();
-            seen.clear();
-        } else {
-            batch = batch.saturating_mul(2);
-        }
-    }
-    Ok(Some(output))
-}
 
 /// Fewest frontier states a windowed variable-length walk reads
 /// relationships for at once; see [`variable_expand_rows`].
@@ -5165,7 +5021,7 @@ const WINDOWED_WALK_MIN_STATES: usize = 64;
 /// window that fills inside a depth therefore never reads the rest of that
 /// depth, nor any deeper one.
 ///
-/// The unit is a whole input, not a target as in [`expand_rows_windowed`]:
+/// The unit is a whole input, not a target as in [`windowed_expand::expand_rows_windowed`]:
 /// a walk orders an input's candidates by relationship identity, storage
 /// orientation first, and identity is what an adjacency listing cannot
 /// supply -- it lists targets, and a structural relationship's identity is
@@ -5246,6 +5102,7 @@ async fn variable_expand_rows(
     let storage_directions = direction.storage_directions();
     let requested_types = relationship_types.iter().map(Symbol::as_str).collect::<BTreeSet<_>>();
 
+    let mut expansion = ExpansionDelegate::new(&**read, relationship_types, storage_directions)?;
     let mut depth: u32 = 0;
     loop {
         depth += 1;
@@ -5282,7 +5139,7 @@ async fn variable_expand_rows(
                         direction: storage_direction,
                         relationship_types: relationship_types.iter().map(ToString::to_string).collect(),
                     };
-                    let returned = read.expand_relationships(&request).await?;
+                    let returned = expansion.expand_relationships(&mut **read, &request).await?;
                     let relationships = canonical_relationships(&**read, returned)?;
                     for relationship in relationships.into_values() {
                         read.checkpoint("cypher_variable_expand_relationships")?;
@@ -5489,17 +5346,6 @@ fn merge_compatible_rows(left: &BindingRow, right: &BindingRow) -> Option<Bindin
     Some(merged)
 }
 
-/// Whether `source.id` projects as `source` itself: a node's identity is the
-/// node, and a null or a subquery's mark is carried as it is (so the mark's
-/// exception is raised). A relationship's `.id` is its stored property and a
-/// record's its `id` field, values `evaluate_expression` reads.
-fn identity_is_binding(row: &BindingRow, source: &Symbol) -> bool {
-    row.vertices.contains_key(source)
-        || matches!(row.values.get(source), Some(QueryValue::VertexId(_)))
-        || row.is_null(source)
-        || row.deferred.contains_key(source)
-}
-
 /// §20.14 General Rule 1: the path `PATH[...]` enumerates, which has to
 /// alternate nodes and edges, start and end on a node, and have each edge
 /// join the nodes either side of it.
@@ -5518,7 +5364,7 @@ fn construct_path<'a>(
     };
     for (index, element) in elements.iter().enumerate() {
         match (index % 2, element) {
-            (0, EvaluatedValue::Vertex(id)) => path.nodes.push(vertex(*id)?.clone()),
+            (0, EvaluatedValue::Vertex(id) | EvaluatedValue::Identity(id)) => path.nodes.push(vertex(*id)?.clone()),
             (1, EvaluatedValue::Relationship(id)) => path.relationships.push(relationship(*id)?.clone()),
             _ => return Err(malformed()),
         }
@@ -5687,8 +5533,9 @@ fn evaluate_expression(expression: &PhysicalExpression, row: &BindingRow) -> Eng
         // internal counter, and the client's `id` is its stored property --
         // however the relationship reached this name.
         PhysicalExpression::Identity(binding) => {
+            row.read_mark(binding)?;
             if let Some(vertex) = row_vertex(row, binding) {
-                EvaluatedValue::Vertex(vertex.id)
+                EvaluatedValue::Identity(vertex.id)
             } else if let Some(relationship) = bound_relationship(row, binding) {
                 match relationship.properties.get(RELATIONSHIP_ID_PROPERTY) {
                     None | Some(ScalarValue::Null) => EvaluatedValue::Null,
@@ -5769,6 +5616,10 @@ fn evaluate_expression(expression: &PhysicalExpression, row: &BindingRow) -> Eng
         } => {
             let value = evaluate_expression(&arguments[0], row)?;
             stored_record_field(value, &Symbol::from("id"), row)?
+        }
+        PhysicalExpression::Function { function, arguments } if function.reads_element_record() => {
+            let value = evaluate_expression(&arguments[0], row)?;
+            evaluate_element_record_function(*function, value, row)?
         }
         PhysicalExpression::Function { function, arguments } => {
             if *function == ScalarFunction::Coalesce {
@@ -6136,7 +5987,7 @@ enum ElementIdentity {
 
 fn element_identity(function: ScalarFunction, value: &EvaluatedValue) -> EngineResult<ElementIdentity> {
     match value {
-        EvaluatedValue::Vertex(id) => Ok(ElementIdentity::Node(*id)),
+        EvaluatedValue::Vertex(id) | EvaluatedValue::Identity(id) => Ok(ElementIdentity::Node(*id)),
         EvaluatedValue::Relationship(id) => Ok(ElementIdentity::Edge(*id)),
         value if is_null(value) => Err(EngineError::data(
             GqlStatus::NULL_VALUE_NOT_ALLOWED,
@@ -6156,7 +6007,15 @@ fn evaluate_element_function(function: ScalarFunction, arguments: Vec<EvaluatedV
         // A node's identity is its `id`; an edge's an internal counter, so the
         // two are told apart by a prefix.
         ScalarFunction::Id => Ok(match arguments.first() {
-            Some(EvaluatedValue::Vertex(id) | EvaluatedValue::Relationship(id)) => {
+            // The row evaluators answer a structural edge from its record;
+            // see `evaluate_element_record_function`.
+            Some(EvaluatedValue::Relationship(id)) if *id >= GENERATED_RELATIONSHIP_ID_FLOOR => {
+                return Err(EngineError::data(
+                    GqlStatus::FEATURE_NOT_SUPPORTED,
+                    "id() of a structural edge needs the row's edge record",
+                ));
+            }
+            Some(EvaluatedValue::Vertex(id) | EvaluatedValue::Identity(id) | EvaluatedValue::Relationship(id)) => {
                 EvaluatedValue::Scalar(ScalarValue::Integer(i128::from(*id)))
             }
             Some(value) if !is_null(value) => {
@@ -6168,7 +6027,9 @@ fn evaluate_element_function(function: ScalarFunction, arguments: Vec<EvaluatedV
             _ => EvaluatedValue::Null,
         }),
         ScalarFunction::ElementId => Ok(match arguments.first() {
-            Some(EvaluatedValue::Vertex(id)) => EvaluatedValue::Scalar(ScalarValue::String(format!("node:{id}").into())),
+            Some(EvaluatedValue::Vertex(id) | EvaluatedValue::Identity(id)) => {
+                EvaluatedValue::Scalar(ScalarValue::String(format!("node:{id}").into()))
+            }
             Some(EvaluatedValue::Relationship(id)) => EvaluatedValue::Scalar(ScalarValue::String(format!("edge:{id}").into())),
             Some(value) if !is_null(value) => {
                 return Err(EngineError::data(
@@ -6239,6 +6100,17 @@ fn evaluate_element_function(function: ScalarFunction, arguments: Vec<EvaluatedV
             }
             _ => EvaluatedValue::Null,
         }),
+        // These read the element's record, which only the row evaluators
+        // have; they dispatch them before reaching here.
+        ScalarFunction::Labels
+        | ScalarFunction::Type
+        | ScalarFunction::Keys
+        | ScalarFunction::Properties
+        | ScalarFunction::StoredKeys
+        | ScalarFunction::StoredProperties => Err(EngineError::data(
+            GqlStatus::FEATURE_NOT_SUPPORTED,
+            format!("{} needs the row's element records", function.name()),
+        )),
         other => unreachable!("{} is not an element function", other.name()),
     }
 }
@@ -6337,6 +6209,12 @@ fn evaluate_cypher_conversion(function: ScalarFunction, arguments: Vec<Evaluated
     if is_null(&argument) {
         return Ok(EvaluatedValue::Null);
     }
+    if function == ScalarFunction::Head {
+        return match argument {
+            EvaluatedValue::List(items) => Ok(items.into_iter().next().unwrap_or(EvaluatedValue::Null)),
+            _ => Err(EngineError::data(GqlStatus::INVALID_VALUE_TYPE, "head requires a list argument")),
+        };
+    }
     if let (ScalarFunction::Size, EvaluatedValue::List(items)) = (function, &argument) {
         return Ok(EvaluatedValue::Scalar(ScalarValue::Integer(items.len() as i128)));
     }
@@ -6407,12 +6285,6 @@ fn evaluate_cypher_conversion(function: ScalarFunction, arguments: Vec<Evaluated
     }
 }
 
-fn parse_float(spelling: &str) -> EngineResult<f64> {
-    spelling
-        .parse::<f64>()
-        .map_err(|_| EngineError::data(GqlStatus::INVALID_VALUE_TYPE, "invalid float value"))
-}
-
 /// A float toward zero as a 64-bit integer, the range Cypher integers have.
 fn truncate_float(value: f64) -> EngineResult<EvaluatedValue> {
     const I64_EXCLUSIVE_UPPER: f64 = 9_223_372_036_854_775_808.0;
@@ -6424,33 +6296,6 @@ fn truncate_float(value: f64) -> EngineResult<EvaluatedValue> {
         ));
     }
     Ok(EvaluatedValue::Scalar(ScalarValue::Integer(truncated as i128)))
-}
-
-/// A float spelled the way Cypher spells one, which is Java's
-/// `Double.toString`: plain decimal with at least one fractional digit for
-/// magnitudes in `[1e-3, 1e7)`, otherwise `d.dddE±n`, both using the shortest
-/// digits that round-trip. So `1.0`, `0.1` and `-0.0`, but `1.0E8` and
-/// `1.0E21` where Rust would print `100000000` and `1e21`.
-fn cypher_float_string(value: f64) -> String {
-    if value.is_nan() {
-        return "NaN".to_string();
-    }
-    if value.is_infinite() {
-        return if value > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
-    }
-    let magnitude = value.abs();
-    if magnitude == 0.0 || (1e-3..1e7).contains(&magnitude) {
-        // Rust's `Debug` is shortest round-trip and keeps a `.0`, and inside
-        // this range it never switches to an exponent.
-        return format!("{value:?}");
-    }
-    let scientific = format!("{value:e}");
-    let (mantissa, exponent) = scientific.split_once('e').expect("`{:e}` always writes an exponent");
-    if mantissa.contains('.') {
-        format!("{mantissa}E{exponent}")
-    } else {
-        format!("{mantissa}.0E{exponent}")
-    }
 }
 
 /// Cypher membership, which is three-valued.
@@ -6493,10 +6338,10 @@ fn evaluate_binary(operator: PhysicalBinaryOperator, left: EvaluatedValue, right
     Ok(match operator {
         PhysicalBinaryOperator::Equal => EvaluatedValue::Truth(evaluate_equal(left, right)),
         PhysicalBinaryOperator::NotEqual => EvaluatedValue::Truth(evaluate_equal(left, right).map(|value| !value)),
-        PhysicalBinaryOperator::LessThan => EvaluatedValue::Truth(evaluate_ordering(left, right).map(Ordering::is_lt)),
-        PhysicalBinaryOperator::LessThanOrEqual => EvaluatedValue::Truth(evaluate_ordering(left, right).map(Ordering::is_le)),
-        PhysicalBinaryOperator::GreaterThan => EvaluatedValue::Truth(evaluate_ordering(left, right).map(Ordering::is_gt)),
-        PhysicalBinaryOperator::GreaterThanOrEqual => EvaluatedValue::Truth(evaluate_ordering(left, right).map(Ordering::is_ge)),
+        PhysicalBinaryOperator::LessThan => EvaluatedValue::Truth(evaluate_ordering(left, right)?.test(Ordering::is_lt)),
+        PhysicalBinaryOperator::LessThanOrEqual => EvaluatedValue::Truth(evaluate_ordering(left, right)?.test(Ordering::is_le)),
+        PhysicalBinaryOperator::GreaterThan => EvaluatedValue::Truth(evaluate_ordering(left, right)?.test(Ordering::is_gt)),
+        PhysicalBinaryOperator::GreaterThanOrEqual => EvaluatedValue::Truth(evaluate_ordering(left, right)?.test(Ordering::is_ge)),
         PhysicalBinaryOperator::And => {
             EvaluatedValue::Truth(evaluate_and(as_truth(left, "AND operands")?, as_truth(right, "AND operands")?))
         }
@@ -6563,6 +6408,9 @@ fn query_value_to_evaluated(value: QueryValue) -> EngineResult<EvaluatedValue> {
     match value {
         QueryValue::Null => Ok(EvaluatedValue::Null),
         QueryValue::VertexId(id) => Ok(EvaluatedValue::Vertex(id)),
+        QueryValue::Identity(id) => Ok(EvaluatedValue::Identity(id)),
+        QueryValue::Node(node) => Ok(EvaluatedValue::Vertex(node.id)),
+        QueryValue::Relationship(edge) => Ok(EvaluatedValue::Relationship(edge.id)),
         QueryValue::RelationshipId(id) => Ok(EvaluatedValue::Relationship(id)),
         QueryValue::Count(value) => Ok(EvaluatedValue::Scalar(ScalarValue::Integer(i128::from(value)))),
         QueryValue::Scalar(value) => Ok(EvaluatedValue::Scalar(value)),
@@ -6590,9 +6438,9 @@ fn binding_vertex<'a>(row: &'a BindingRow, binding: &Symbol) -> EngineResult<&'a
 /// record is null. Anything else has no fields.
 fn record_field(value: EvaluatedValue, field: &Symbol, row: &BindingRow) -> EngineResult<EvaluatedValue> {
     // Legacy managed semantics for computed property access.
-    if let EvaluatedValue::Vertex(id) = value {
+    if let EvaluatedValue::Vertex(id) | EvaluatedValue::Identity(id) = value {
         if field.as_str() == "id" {
-            return Ok(EvaluatedValue::Vertex(id));
+            return Ok(EvaluatedValue::Identity(id));
         }
     }
     stored_record_field(value, field, row)
@@ -6611,7 +6459,7 @@ fn stored_record_field(value: EvaluatedValue, field: &Symbol, row: &BindingRow) 
             .into_iter()
             .find(|(name, _)| name.as_ref() == field.as_str())
             .map_or(EvaluatedValue::Null, |(_, value)| value)),
-        EvaluatedValue::Vertex(id) => Ok(property(
+        EvaluatedValue::Vertex(id) | EvaluatedValue::Identity(id) => Ok(property(
             row_vertex_records(row)
                 .find(|record| record.id == id)
                 .map(|record| &record.properties),
@@ -6629,6 +6477,128 @@ fn stored_record_field(value: EvaluatedValue, field: &Symbol, row: &BindingRow) 
     }
 }
 
+/// The first relationship id the storage adapter generates for an edge stored
+/// without one (a structural edge), for the length of one query. Below it
+/// every id is stored and stable; at or above it an id names the edge only
+/// within its query. Mirrors `graph_slate::GENERATED_RELATIONSHIP_ID_FLOOR`,
+/// which the root crate's tests hold it to.
+pub const GENERATED_RELATIONSHIP_ID_FLOOR: RelationshipId = 1 << 63;
+
+/// The first integer `id(r)` gives a structural edge. Stored relationship ids
+/// are a counter from zero and never reach it; every answer is below 2^63, so
+/// it fits Bolt's signed 64-bit integer.
+pub const STRUCTURAL_RELATIONSHIP_NUMBER_BASE: u64 = 1 << 62;
+
+/// `id(r)` of a structural edge, an edge stored without an id: a 64-bit
+/// FNV-1a hash of its source, target and type, folded into
+/// `[2^62, 2^63)`. It is the same in every query and on every node, so it
+/// matches the edge again (`WHERE id(r) = $i`). Two structural edges share
+/// one only on a 62-bit hash collision. FNV-1a is spelled out here rather
+/// than taken from `std`, whose hasher output is not promised to stay the
+/// same between Rust releases.
+fn structural_relationship_number(record: &RelationshipRecord) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let identity = format!("{}:{}:{}", record.source, record.target, record.relationship_type);
+    for byte in identity.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    STRUCTURAL_RELATIONSHIP_NUMBER_BASE + hash % STRUCTURAL_RELATIONSHIP_NUMBER_BASE
+}
+
+/// `labels`, `type`, `keys`, `properties`, `id` and `elementId`: the functions that
+/// read an element's record, which `row` holds for every node and edge it
+/// reaches. Null in, null out, as Neo4j's do.
+fn evaluate_element_record_function(function: ScalarFunction, value: EvaluatedValue, row: &BindingRow) -> EngineResult<EvaluatedValue> {
+    let string = |text: &str| EvaluatedValue::Scalar(ScalarValue::String(text.into()));
+    let wrong_type = |wanted: &str| EngineError::data(GqlStatus::INVALID_VALUE_TYPE, format!("{} takes {wanted}", function.name()));
+    let vertex = |id: VertexId| {
+        row_vertex_records(row).find(|record| record.id == id).ok_or_else(|| {
+            EngineError::data(
+                GqlStatus::FEATURE_NOT_SUPPORTED,
+                format!("{} reads only nodes the row binds", function.name()),
+            )
+        })
+    };
+    let relationship = |id: RelationshipId| {
+        row_relationship_records(row).find(|record| record.id == id).ok_or_else(|| {
+            EngineError::data(
+                GqlStatus::FEATURE_NOT_SUPPORTED,
+                format!("{} reads only edges the row binds", function.name()),
+            )
+        })
+    };
+    // A property set to null is a removed one: it is not a key.
+    let stored = |properties: &BTreeMap<String, ScalarValue>| -> BTreeMap<Box<str>, EvaluatedValue> {
+        properties
+            .iter()
+            .filter(|(_, value)| !matches!(value, ScalarValue::Null))
+            .map(|(name, value)| (Box::from(name.as_str()), evaluated_from_scalar(value)))
+            .collect()
+    };
+    if is_null(&value) {
+        return Ok(EvaluatedValue::Null);
+    }
+    let fields = match (function, value) {
+        (ScalarFunction::ElementId, EvaluatedValue::Vertex(id)) => return Ok(string(&format!("node:{id}"))),
+        // A stored edge is named by its stored id. A structural edge has none,
+        // and the id the adapter gives it lasts one query, so it is named by
+        // what identifies it instead: its endpoints and type.
+        (ScalarFunction::ElementId, EvaluatedValue::Relationship(id)) if id < GENERATED_RELATIONSHIP_ID_FLOOR => {
+            return Ok(string(&format!("edge:{id}")))
+        }
+        (ScalarFunction::ElementId, EvaluatedValue::Relationship(id)) => {
+            let record = relationship(id)?;
+            return Ok(string(&format!(
+                "edge:{}:{}:{}",
+                record.source, record.target, record.relationship_type
+            )));
+        }
+        (ScalarFunction::ElementId, _) => return Err(wrong_type("a node or a relationship")),
+        (ScalarFunction::Id, EvaluatedValue::Vertex(id)) => return Ok(EvaluatedValue::Scalar(ScalarValue::Integer(i128::from(id)))),
+        (ScalarFunction::Id, EvaluatedValue::Relationship(id)) if id < GENERATED_RELATIONSHIP_ID_FLOOR => {
+            return Ok(EvaluatedValue::Scalar(ScalarValue::Integer(i128::from(id))))
+        }
+        // The adapter's id for a structural edge lasts one query, so the
+        // answer is derived from what identifies the edge instead.
+        (ScalarFunction::Id, EvaluatedValue::Relationship(id)) => {
+            return Ok(EvaluatedValue::Scalar(ScalarValue::Integer(i128::from(
+                structural_relationship_number(relationship(id)?),
+            ))))
+        }
+        (ScalarFunction::Id, _) => return Err(wrong_type("a node or a relationship")),
+        (ScalarFunction::Labels, EvaluatedValue::Vertex(id)) => {
+            return Ok(EvaluatedValue::List(vertex(id)?.labels.iter().map(|label| string(label)).collect()))
+        }
+        (ScalarFunction::Labels, _) => return Err(wrong_type("a node")),
+        (ScalarFunction::Type, EvaluatedValue::Relationship(id)) => return Ok(string(&relationship(id)?.relationship_type)),
+        (ScalarFunction::Type, _) => return Err(wrong_type("a relationship")),
+        (_, EvaluatedValue::Vertex(id)) => {
+            let record = vertex(id)?;
+            let mut fields = stored(&record.properties);
+            // Every node has `id`: with managed identity it is the node's
+            // identity, not a stored property.
+            if matches!(function, ScalarFunction::Keys | ScalarFunction::Properties) {
+                fields.insert(Box::from("id"), EvaluatedValue::Scalar(ScalarValue::Integer(i128::from(id))));
+            }
+            fields
+        }
+        (_, EvaluatedValue::Relationship(id)) => stored(&relationship(id)?.properties),
+        // A map's keys, and a map is its own properties.
+        (_, EvaluatedValue::Record(fields)) => fields.into_iter().collect(),
+        _ => return Err(wrong_type("a node, a relationship or a map")),
+    };
+    Ok(match function {
+        ScalarFunction::Keys | ScalarFunction::StoredKeys => EvaluatedValue::List(
+            fields
+                .into_keys()
+                .map(|name| EvaluatedValue::Scalar(ScalarValue::String(name)))
+                .collect(),
+        ),
+        _ => EvaluatedValue::Record(fields.into_iter().collect()),
+    })
+}
+
 /// §19.3's `=` of two values: `None` when it is unknown. Matched on the
 /// left value's kind with no catch-all, so a new kind of value has to say
 /// how it compares instead of comparing unequal unnoticed; values of two
@@ -6640,19 +6610,22 @@ fn evaluate_equal(left: EvaluatedValue, right: EvaluatedValue) -> Option<bool> {
     }
     match left {
         V::Null | V::Truth(None) => None,
+        V::Identity(left) => match right {
+            V::Identity(right) => Some(left == right),
+            V::Scalar(right) => Some(scalar_values_equal(&ScalarValue::Integer(i128::from(left)), &right)),
+            _ => Some(false),
+        },
         V::Vertex(left) => match right {
             V::Vertex(right) => Some(left == right),
-            V::Scalar(ScalarValue::Integer(right)) => u64::try_from(right).ok().map(|right| left == right),
             _ => Some(false),
         },
         V::Relationship(left) => match right {
             V::Relationship(right) => Some(left == right),
-            V::Scalar(ScalarValue::Integer(right)) => u64::try_from(right).ok().map(|right| left == right),
             _ => Some(false),
         },
         V::Scalar(left) => match (left, right) {
             (left, V::Scalar(right)) => Some(scalar_values_equal(&left, &right)),
-            (ScalarValue::Integer(left), V::Vertex(right) | V::Relationship(right)) => u64::try_from(left).ok().map(|left| left == right),
+            (left, V::Identity(right)) => Some(scalar_values_equal(&left, &ScalarValue::Integer(i128::from(right)))),
             (ScalarValue::Boolean(left), V::Truth(Some(right))) => Some(left == right),
             _ => Some(false),
         },
@@ -6717,27 +6690,35 @@ fn same_field_names(left: &[(Box<str>, EvaluatedValue)], right: &[(Box<str>, Eva
 
 /// Pairs ordered one by one: the first that differs decides, an unknown
 /// pair before it leaves it unknown, and `tie` when every pair is equal.
-fn lexicographic(pairs: impl IntoIterator<Item = (EvaluatedValue, EvaluatedValue)>, tie: Ordering) -> Option<Ordering> {
+fn lexicographic(pairs: impl IntoIterator<Item = (EvaluatedValue, EvaluatedValue)>, tie: Ordering) -> EngineResult<PredicateOrdering> {
     for (left, right) in pairs {
         match evaluate_ordering(left, right)? {
-            Ordering::Equal => {}
-            comparison => return Some(comparison),
+            PredicateOrdering::Ordered(Ordering::Equal) => {}
+            PredicateOrdering::Ordered(ordering) => return Ok(PredicateOrdering::Ordered(ordering)),
+            PredicateOrdering::Unknown | PredicateOrdering::Unordered => return Ok(PredicateOrdering::Unknown),
         }
     }
-    Some(tie)
+    Ok(PredicateOrdering::Ordered(tie))
 }
 
-/// §19.3's `<` of two values: `None` when it is unknown, or when the values
-/// cannot be compared (deviation N1). Matched on the left value's kind with
+/// §19.3's ordering of two values: unknown for null or incomparable values,
+/// unordered for numeric NaN. Matched on the left value's kind with
 /// no catch-all, so a new kind of value has to say how it orders instead of
 /// comparing as unknown unnoticed.
-fn evaluate_ordering(left: EvaluatedValue, right: EvaluatedValue) -> Option<Ordering> {
+fn evaluate_ordering(left: EvaluatedValue, right: EvaluatedValue) -> EngineResult<PredicateOrdering> {
     use EvaluatedValue as V;
     if matches!(right, V::Null | V::Truth(None)) {
-        return None;
+        return Ok(PredicateOrdering::Unknown);
     }
-    match left {
+    let ordering = match left {
         V::Null | V::Truth(None) => None,
+        V::Identity(left) => match right {
+            V::Identity(right) => Some(left.cmp(&right)),
+            V::Scalar(right @ (ScalarValue::Integer(_) | ScalarValue::Float(_) | ScalarValue::Decimal(_))) => {
+                return ScalarValue::Integer(i128::from(left)).predicate_cmp(&right)
+            }
+            _ => None,
+        },
         V::Vertex(left) => match right {
             V::Vertex(right) => Some(left.cmp(&right)),
             V::Scalar(ScalarValue::Integer(right)) => i128::from(left).partial_cmp(&right),
@@ -6749,19 +6730,23 @@ fn evaluate_ordering(left: EvaluatedValue, right: EvaluatedValue) -> Option<Orde
             _ => None,
         },
         V::Scalar(left) => match (left, right) {
-            (left, V::Scalar(right)) => Some(compare_property_values(&left, &right)),
+            (left, V::Scalar(right)) => return left.predicate_cmp(&right),
+            (left @ (ScalarValue::Integer(_) | ScalarValue::Float(_) | ScalarValue::Decimal(_)), V::Identity(right)) => {
+                return left.predicate_cmp(&ScalarValue::Integer(i128::from(right)))
+            }
             (ScalarValue::Integer(left), V::Vertex(right) | V::Relationship(right)) => left.partial_cmp(&i128::from(right)),
-            (ScalarValue::Boolean(left), V::Truth(Some(right))) => Some(left.cmp(&right)),
+            (left, V::Truth(Some(right))) => return left.predicate_cmp(&ScalarValue::Boolean(right)),
             _ => None,
         },
         V::Truth(Some(left)) => match right {
-            V::Truth(Some(right)) | V::Scalar(ScalarValue::Boolean(right)) => Some(left.cmp(&right)),
+            V::Truth(Some(right)) => Some(left.cmp(&right)),
+            V::Scalar(right) => return ScalarValue::Boolean(left).predicate_cmp(&right),
             _ => None,
         },
         V::List(left) => match right {
             V::List(right) => {
                 let length = left.len().cmp(&right.len());
-                lexicographic(left.into_iter().zip(right), length)
+                return lexicographic(left.into_iter().zip(right), length);
             }
             _ => None,
         },
@@ -6773,19 +6758,22 @@ fn evaluate_ordering(left: EvaluatedValue, right: EvaluatedValue) -> Option<Orde
         },
         // §19.3 General Rule 2 b) iii) leaves `<` of records with the same
         // field names implementation-defined (IV002): their values in name
-        // order, as a sort orders them. Other records cannot be compared.
+        // order, using predicate comparability. Other records cannot be compared.
         V::Record(left) => match right {
-            V::Record(right) if same_field_names(&left, &right) => lexicographic(
-                left.into_iter().zip(right).map(|((_, left), (_, right))| (left, right)),
-                Ordering::Equal,
-            ),
+            V::Record(right) if same_field_names(&left, &right) => {
+                return lexicographic(
+                    left.into_iter().zip(right).map(|((_, left), (_, right))| (left, right)),
+                    Ordering::Equal,
+                )
+            }
             _ => None,
         },
         V::Temporal(left) => match right {
             V::Temporal(right) => crate::temporal::compare(&left, &right),
             _ => None,
         },
-    }
+    };
+    Ok(ordering.into())
 }
 
 fn evaluate_string_predicate(
@@ -6870,6 +6858,9 @@ fn evaluated_from_query_value(value: &QueryValue) -> EvaluatedValue {
     match value {
         QueryValue::Null => EvaluatedValue::Null,
         QueryValue::VertexId(id) => EvaluatedValue::Vertex(*id),
+        QueryValue::Identity(id) => EvaluatedValue::Identity(*id),
+        QueryValue::Node(node) => EvaluatedValue::Vertex(node.id),
+        QueryValue::Relationship(edge) => EvaluatedValue::Relationship(edge.id),
         QueryValue::RelationshipId(id) => EvaluatedValue::Relationship(*id),
         QueryValue::Count(count) => EvaluatedValue::Scalar(ScalarValue::Integer(i128::from(*count))),
         QueryValue::Scalar(scalar) => evaluated_from_scalar(scalar),
@@ -6911,6 +6902,7 @@ fn to_query_value(value: EvaluatedValue) -> QueryValue {
     match value {
         EvaluatedValue::Null | EvaluatedValue::Truth(None) => QueryValue::Null,
         EvaluatedValue::Vertex(id) => QueryValue::VertexId(id),
+        EvaluatedValue::Identity(id) => QueryValue::Identity(id),
         EvaluatedValue::Relationship(id) => QueryValue::RelationshipId(id),
         EvaluatedValue::Scalar(value) => QueryValue::Scalar(value),
         EvaluatedValue::Truth(Some(value)) => QueryValue::Scalar(ScalarValue::Boolean(value)),
@@ -6941,13 +6933,6 @@ fn seek_value(value: &BoundValue) -> EngineResult<&ScalarValue> {
         ));
     }
     Ok(&value.value)
-}
-
-fn vertex_id_value(value: &BoundValue) -> EngineResult<VertexId> {
-    let ScalarValue::Integer(value) = value.value else {
-        return Err(EngineError::data(GqlStatus::INVALID_VALUE_TYPE, "vertex id must be an integer"));
-    };
-    VertexId::try_from(value).map_err(|_| EngineError::data(GqlStatus::INVALID_VALUE_TYPE, "vertex id must be non-negative and fit u64"))
 }
 
 fn window_count(value: &BoundValue, field: &'static str) -> EngineResult<usize> {

@@ -15,6 +15,7 @@ pub struct TemplateKey {
     pub semantic_codec_version: u32,
     pub capability_fingerprint: [u8; 32],
     pub mutation_policy: MutationPolicy,
+    pub id_properties: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -114,7 +115,13 @@ impl TemplateKey {
             semantic_codec_version,
             capability_fingerprint,
             mutation_policy,
+            id_properties: false,
         }
+    }
+
+    pub(crate) fn with_id_properties(mut self, id_properties: bool) -> Self {
+        self.id_properties = id_properties;
+        self
     }
 }
 

@@ -18,6 +18,10 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MIN_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 
+/// How long a subscription must last before its peer counts as healthy again.
+/// A peer that accepts and then drops sooner than this is still failing.
+const HEALTHY_AFTER: Duration = MAX_BACKOFF;
+
 /// The most one event may hold before it is complete. A full batch of 512
 /// feed events is about 80 KB, so this is far above any real event, and
 /// bounds what a faulty peer can make this node buffer.
@@ -119,12 +123,29 @@ impl SessionEnd {
     }
 }
 
+/// The delay before each reconnect: doubling from [`MIN_BACKOFF`] to
+/// [`MAX_BACKOFF`], and starting over once a subscription proved healthy.
+struct Backoff(Duration);
+
+impl Backoff {
+    /// The delay after a subscription that was accepted for `lasted`, or
+    /// never accepted.
+    fn after(&mut self, lasted: Option<Duration>) -> Duration {
+        if lasted.is_some_and(|lasted| lasted >= HEALTHY_AFTER) {
+            self.0 = MIN_BACKOFF;
+        }
+        let delay = self.0;
+        self.0 = (delay * 2).min(MAX_BACKOFF);
+        delay
+    }
+}
+
 /// Follow `peer`'s feed into `board` until `stopping` resolves.
 ///
 /// Whenever a subscription ends, for any reason, the board stops vouching for
 /// what this peer reported, so readers fall back to object storage until the
 /// next subscription catches up. Reconnects back off from 100 ms to 5 s, and
-/// reset once a subscription is accepted.
+/// reset once an accepted subscription has lasted [`HEALTHY_AFTER`].
 pub async fn follow_peer(
     peer: Peer,
     token: Arc<str>,
@@ -134,10 +155,10 @@ pub async fn follow_peer(
     stopping: impl Future<Output = ()>,
 ) {
     let mut stopping = std::pin::pin!(stopping);
-    let mut backoff = MIN_BACKOFF;
+    let mut backoff = Backoff(MIN_BACKOFF);
     metrics.peer_connected(&peer.node_id, false);
     loop {
-        let mut accepted = false;
+        let mut accepted = None;
         let end = tokio::select! {
             () = &mut stopping => {
                 board.forget(&peer.node_id);
@@ -148,15 +169,12 @@ pub async fn follow_peer(
         };
         board.forget(&peer.node_id);
         metrics.peer_session_ended(&peer.node_id, end.reason());
-        if accepted {
-            backoff = MIN_BACKOFF;
-        }
+        let backoff = backoff.after(accepted.map(|at: tokio::time::Instant| at.elapsed()));
         tracing::debug!(peer = %peer.node_id, error = %end, ?backoff, "buddy WAL feed subscription ended; reconnecting");
         tokio::select! {
             () = &mut stopping => return,
             () = tokio::time::sleep(backoff) => {}
         }
-        backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 }
 
@@ -167,7 +185,7 @@ async fn subscribe(
     board: &FrontierBoard,
     client: &reqwest::Client,
     metrics: &BuddyWalMetrics,
-    accepted: &mut bool,
+    accepted: &mut Option<tokio::time::Instant>,
 ) -> SessionEnd {
     // Bounded like the stream itself, so a peer that accepts the connection
     // and stalls before answering is retried rather than waited on forever;
@@ -179,7 +197,7 @@ async fn subscribe(
         Ok(Ok(response)) => return SessionEnd::Refused(response.status()),
         Ok(Err(error)) => return error.into(),
     };
-    *accepted = true;
+    *accepted = Some(tokio::time::Instant::now());
     metrics.peer_connected(&peer.node_id, true);
     let mut decoder = SseDecoder::default();
     loop {

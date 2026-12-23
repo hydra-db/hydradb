@@ -1,4 +1,5 @@
 [package]
+license = "Elastic-2.0"
 name = "hydradb-graph-types"
 version = "0.1.0"
 edition = "2021"
@@ -11,6 +12,7 @@ arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
 chrono = { workspace = true }
 hydradb-cypher-date = { path = "../cypher-date" }
+hydradb-cypher-numeric = { path = "../cypher-numeric" }
 thiserror = { workspace = true }
 
 [dev-dependencies]

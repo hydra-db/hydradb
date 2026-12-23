@@ -162,7 +162,15 @@ impl NamespacePath {
     /// The HTTP `x-graph-namespace` header and the bookmark both carry this
     /// form. Every segment is validated as a [`NamespaceId`] and the depth
     /// limit applies, so an empty segment (`a//b`) is refused.
-    pub fn parse(value: &str) -> ScopeResult<Self> {
+    pub fn parse(value: &(impl AsRef<[u8]> + ?Sized)) -> ScopeResult<Self> {
+        Self::parse_bytes(value.as_ref())
+    }
+
+    fn parse_bytes(value: &[u8]) -> ScopeResult<Self> {
+        let value = std::str::from_utf8(value).map_err(|_| ScopeError::InvalidKeyComponent {
+            component: "namespace_id",
+            value: String::from_utf8_lossy(value).into_owned(),
+        })?;
         Self::new(
             value
                 .split('/')

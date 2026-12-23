@@ -11,6 +11,7 @@ use crate::{GraphError, GraphId, GraphScope, NamespaceId, NamespacePath, Result}
 
 const SCOPE_MARKER_VERSION: &str = "graph-scope-directory1";
 const SCOPE_MARKER_NAME: &str = "__scope__";
+
 const SCOPE_CHANGE_SEQUENCE_VERSION: &str = "graph-scope-change2";
 const SCOPE_CHANGE_SEQUENCE_PREFIX: &str = "v2";
 const SCOPE_CHANGE_ACK_ATTEMPTS: usize = 8;

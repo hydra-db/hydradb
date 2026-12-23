@@ -22,8 +22,8 @@ use hydradb_protocol::bolt::{failure, sig, strict_decode_client_message, success
 use hydradb_protocol::boltr::error::BoltError;
 use hydradb_protocol::boltr::types::{BoltDict, BoltValue};
 use hydradb_protocol::codes;
+use hydradb_proxy_core::Placement;
 use tokio::io::{AsyncRead, AsyncWrite};
-use turbolay_proxy_core::Placement;
 
 use crate::session::{invalid_in_state, Continue, Session};
 use crate::unit::UnitEnd;

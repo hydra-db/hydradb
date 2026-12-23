@@ -1,4 +1,5 @@
 [package]
+license = "Elastic-2.0"
 name = "hydradb-scope"
 version = "0.1.0"
 edition = "2021"
@@ -7,7 +8,7 @@ description = "Graph scope identity for HydraDB: ids, namespace paths and the cl
 publish = false
 
 # No dependency on `hydradb`, so anything outside the kernel, such as the
-# turbolay proxy, names a tenant exactly as a graph-node does without linking
+# HydraDB proxy, names a tenant exactly as a graph-node does without linking
 # slatedb, the planner or the native graph libraries. The kernel re-exports
 # every public item, so kernel call sites do not name this crate.
 [dependencies]

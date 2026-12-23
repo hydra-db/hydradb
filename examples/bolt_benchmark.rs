@@ -13,10 +13,9 @@ use boltr::types::{BoltDict, BoltValue};
 use bytes::BytesMut;
 use hydradb::{
     local_object_store, BoltServerConfig, BoltServerHandle, ClientBoltServer, ClientQueryService, ClientQueryServiceConfig,
-    ClientQueryTarget, GraphBackpressurePolicy, GraphCacheConfig, GraphCachePolicy, GraphIndexPolicy, GraphLimits, GraphOpenOptions,
-    GraphScope, ObjectStoreNodeDirectory, PlacementConfig, PlacementView, QueryContext, QueryRow, QueryTransportAction,
-    QueryTransportScopeGrant, QueryValue, RoutedGraphCluster, StaticClientDatabaseResolver, StaticQueryTransportScopeAuthorizer,
-    VertexMetadata, VertexPropertyValue,
+    ClientQueryTarget, GraphCacheConfig, GraphCachePolicy, GraphIndexPolicy, GraphLimits, GraphOpenOptions, GraphScope,
+    ObjectStoreNodeDirectory, PlacementConfig, PlacementView, QueryContext, QueryRow, QueryTransportAction, QueryTransportScopeGrant,
+    QueryValue, RoutedGraphCluster, StaticClientDatabaseResolver, StaticQueryTransportScopeAuthorizer, VertexMetadata, VertexPropertyValue,
 };
 use slatedb::object_store::ObjectStore;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -562,10 +561,6 @@ fn graph_options(fanout: u64, max_hop: u8, cache_dir: std::path::PathBuf) -> Gra
                     max_concurrent_hydrations: 32,
                     ..cache_policy
                 }
-            },
-            backpressure_policy: GraphBackpressurePolicy {
-                max_concurrent_graph_writes: 1,
-                ..Default::default()
             },
             index_policy: GraphIndexPolicy::Full,
             ..options

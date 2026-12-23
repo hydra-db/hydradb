@@ -56,12 +56,6 @@ export PGHYDRADB_TEST_PSQL="$PG_BINDIR/psql" PGHYDRADB_TEST_ROOT="$ROOT" PGHYDRA
 "$PG_BINDIR/pg_ctl" -D "$ROOT/data" -l "$ROOT/server.log" -w start
 "$PG_BINDIR/psql" -X --set=ON_ERROR_STOP=1 --file=crates/pg-hydradb/tests/fixture.sql
 "$PYTHON" crates/pg-hydradb/tests/integration.py
-if [[ "${PGHYDRADB_QUERY_BENCHMARK:-0}" == 1 ]]; then
-  "$PYTHON" crates/pg-hydradb/tests/query_benchmark.py --iterations "${PGHYDRADB_QUERY_BENCHMARK_ITERATIONS:-7}"
-fi
-if [[ "${PGHYDRADB_WRITE_BENCHMARK:-0}" == 1 ]]; then
-  "$PYTHON" crates/pg-hydradb/tests/write_benchmark.py
-fi
 "$PG_BINDIR/pg_ctl" -D "$ROOT/data" -m immediate -w stop
 "$PG_BINDIR/pg_ctl" -D "$ROOT/data" -l "$ROOT/server.log" -w start
 "$PYTHON" crates/pg-hydradb/tests/integration.py --recovery

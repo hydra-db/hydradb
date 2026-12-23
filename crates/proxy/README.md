@@ -21,8 +21,6 @@ heavy deps sit in leaves that rarely change
 - `http`: the pingora `ProxyHttp` adapter. the only crate that builds
   pingora's http side and boringssl
 - `bin`: config, the pingora server, admin endpoint, tls
-- `testkit`: fake graph-nodes, a bolt client, a process spawner, the load
-  generator, the null relay
 
 shared with graph-node, in `crates/`: `scope` (scope identity and its
 spellings), `protocol` (bolt framing, handshakes, codes, the owner hint),
@@ -32,20 +30,8 @@ spellings), `protocol` (bolt framing, handshakes, codes, the owner hint),
 
 none of this needs native graph libraries
 
-- `just test-proxy`: unit tests, every bolt branch in process, and the multi
-  replica tests that spawn real proxy processes in front of fake nodes. the
-  replica set comes from a file the tests rewrite, which is what EndpointSlice
-  events do in k8s
-- `just proxy-e2e`: three real graph-nodes in docker with RustFS, two proxies
-  on the host, driven by the official neo4j driver under both read policies.
-  needs colima and a python 3.10+ (`PYTHON=...`)
-  Storage images use the shared digest pins. Override them with
-  `GRAPH_RUSTFS_IMAGE` and `GRAPH_RC_IMAGE`.
-- `just proxy-bench`: throughput and cpu against a fake fleet, with a direct
-  and a null relay baseline
-- `just proxy-bench-sweep`: relay against proxy, repeated with alternating
-  order, bolt and http at 2, 4 and 8 threads
-- `just proxy-microbench`: per unit cost of the decisions and the framing
+- `just test-proxy`: clippy and the unit tests for the proxy crates
+- `just test-proxy-image`: the k8s source and the image feature set
 
 ## config
 
@@ -55,7 +41,7 @@ shared names keep graph-node's spelling and defaults:
 `GRAPH_TLS_CERTIFICATE`, `GRAPH_TLS_PRIVATE_KEY`. a blank value counts as
 unset, as on graph-node
 
-proxy only, all `TURBOLAY_PROXY_`:
+proxy only, all `HYDRADB_PROXY_`:
 
 - `BOLT_ADDR`, `HTTP_ADDR`, `ADMIN_ADDR`, `ADVERTISED_BOLT_ADDR`
 - `HTTP_NODE_ADDRESSES`: same `id=host:port` format and ids as the bolt map.

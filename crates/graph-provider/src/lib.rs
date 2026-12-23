@@ -27,8 +27,8 @@ pub use mutation::{
 pub use provider::{validate_mutation_begin, validate_read_open, validate_read_open_for, GraphCatalog, GraphProvider};
 pub use read::{
     BatchBounds, ContinuationToken, EntityKind, ExpansionDepth, ExpansionInput, ExpansionRequest, GraphBatchStream, GraphReadView,
-    IndexDescriptor, IndexSeekKey, MissingEntityPolicy, NodeFetchKey, NodeFetchRequest, NodeScanSpec, PageOrder, PageRequest, PathMode,
-    Predicate, PredicateAcceptance, PreparedGraphScan, PropertyProjection, PropertySelection, RelationshipConstraints,
-    RelationshipDirection, RelationshipFetchKey, RelationshipFetchRequest, RelationshipScanSpec, RelationshipUniqueness, ScanAcceptance,
-    ScanAccessPath, ScanFetch, ScanOrder, ScanOrderKey, ScanRequest, ScanSource, SeekSpec,
+    IndexDescriptor, IndexSeekKey, MissingEntityPolicy, NodeFetchKey, NodeFetchRequest, NodeScanSpec, OrderedRelationshipScanRequest,
+    PageOrder, PageRequest, PathMode, Predicate, PredicateAcceptance, PreparedGraphScan, PropertyProjection, PropertySelection,
+    RelationshipConstraints, RelationshipDirection, RelationshipFetchKey, RelationshipFetchRequest, RelationshipScanSpec,
+    RelationshipUniqueness, ScanAcceptance, ScanAccessPath, ScanFetch, ScanOrder, ScanOrderKey, ScanRequest, ScanSource, SeekSpec,
 };

@@ -232,7 +232,7 @@ impl GraphShard {
         while let Some(kv) = iter.next().await? {
             let key = String::from_utf8_lossy(&kv.key).into_owned();
             let (src, dst) = parse_relationship_count_key(&key)?;
-            let count = decode_u64(&key, &kv.value)?;
+            let count = hydradb_graph_slate::counter::decode_counter(&key, &kv.value)?;
             if count > 0 {
                 counters.insert((src, dst), count);
             }
@@ -303,7 +303,7 @@ impl GraphShard {
         while let Some(kv) = iter.next().await? {
             let key = String::from_utf8_lossy(&kv.key).into_owned();
             let vertex = parse_last_key_component(&key, "degree_vertex")?;
-            let degree = decode_u64(&key, &kv.value)?;
+            let degree = hydradb_graph_slate::counter::decode_counter(&key, &kv.value)?;
             counters.insert(vertex, degree);
         }
         Ok(counters)

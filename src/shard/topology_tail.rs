@@ -7,9 +7,22 @@ pub(crate) struct GraphTopologyOverlay {
     states: BTreeMap<VertexId, BTreeMap<VertexId, bool>>,
 }
 
+#[derive(Debug)]
 pub(crate) enum GraphTopologyTail {
     Complete(GraphTopologyOverlay),
     Unavailable,
+    Oversized { affected_edges: u64, limit: u64 },
+}
+
+#[cfg(feature = "experimental-cypher-engine")]
+pub(crate) fn is_graph_index_wal_overlay_limit(error: &GraphError) -> bool {
+    matches!(
+        error,
+        GraphError::AdmissionRejected {
+            operation: "graph_index_wal_files" | "graph_index_wal_affected_edges",
+            ..
+        }
+    )
 }
 
 impl GraphTopologyOverlay {
@@ -19,6 +32,17 @@ impl GraphTopologyOverlay {
 
     pub(crate) fn state(&self, src: VertexId, dst: VertexId) -> Option<bool> {
         self.states.get(&src).and_then(|destinations| destinations.get(&dst)).copied()
+    }
+
+    #[cfg(feature = "experimental-cypher-engine")]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.states.is_empty()
+    }
+
+    /// Borrow the sorted, unique neighbor changes for one input.
+    #[cfg(feature = "experimental-cypher-engine")]
+    pub(crate) fn out_changes(&self, src: VertexId) -> Option<std::collections::btree_map::Iter<'_, VertexId, bool>> {
+        self.states.get(&src).map(BTreeMap::iter)
     }
 
     /// Flat iteration over every `(src, dst, exists)` delta in the overlay.
@@ -189,6 +213,20 @@ enum WalFileFetch {
     Unavailable,
 }
 
+/// Record an actual overlay attempt, including errors and cancelled futures.
+/// Freshness-only checks return before this guard is constructed.
+struct WalOverlayTimer<'a> {
+    shard: &'a GraphShard,
+    started: std::time::Instant,
+}
+
+impl Drop for WalOverlayTimer<'_> {
+    fn drop(&mut self) {
+        self.shard
+            .record_graph_index_profile_stage(GraphIndexProfileStage::WalOverlay, self.started.elapsed());
+    }
+}
+
 impl GraphShard {
     pub(crate) async fn topology_tail_since(
         &self,
@@ -197,14 +235,43 @@ impl GraphShard {
         read_sequence: StorageSequence,
         budget: &QueryBudget,
     ) -> Result<GraphTopologyTail> {
+        match self
+            .topology_tail_since_for_query(generation, snapshot, read_sequence, budget, false)
+            .await
+        {
+            Err(GraphError::AdmissionRejected {
+                operation: "graph_index_wal_files",
+                ..
+            }) => Ok(GraphTopologyTail::Unavailable),
+            result => result,
+        }
+    }
+
+    /// Preserve the file-limit reason for query fallback diagnostics. Resolve
+    /// canonical pairs, indexing the result by destination when requested.
+    pub(crate) async fn topology_tail_since_for_query(
+        &self,
+        generation: &crate::GraphIndexGeneration,
+        snapshot: &GraphStorageSnapshot,
+        read_sequence: StorageSequence,
+        budget: &QueryBudget,
+        reverse_overlay: bool,
+    ) -> Result<GraphTopologyTail> {
         if snapshot.seq() != read_sequence {
+            tracing::Span::current().record("hydradb.fallback.reason", "snapshot_mismatch");
             return Ok(GraphTopologyTail::Unavailable);
         }
-        if generation.base_sequence >= read_sequence {
+        if generation.base_sequence > read_sequence {
+            tracing::Span::current().record("hydradb.fallback.reason", "generation_after_snapshot");
+            return Ok(GraphTopologyTail::Unavailable);
+        }
+        if generation.base_sequence == read_sequence {
+            tracing::Span::current().record("hydradb.wal_tail.mode", "current_generation");
             return Ok(GraphTopologyTail::Complete(GraphTopologyOverlay::default()));
         }
         let last_wal_id = self.storage.last_durable_wal_id().await?;
         if generation.last_wal_id >= last_wal_id {
+            tracing::Span::current().record("hydradb.wal_tail.mode", "current_wal");
             return Ok(GraphTopologyTail::Complete(GraphTopologyOverlay::default()));
         }
 
@@ -223,12 +290,18 @@ impl GraphShard {
         match snapshot.get_with_options(stamp_key.as_bytes(), &remote_read_options()).await? {
             Some(value) => {
                 if decode_u64(&stamp_key, &value)? <= generation.base_sequence {
+                    tracing::Span::current().record("hydradb.wal_tail.mode", "unchanged_type");
                     return Ok(GraphTopologyTail::Complete(GraphTopologyOverlay::default()));
                 }
             }
             None => warn_generation_without_change_stamp(generation),
         }
 
+        tracing::Span::current().record("hydradb.wal_tail.mode", "replay");
+        let _timer = WalOverlayTimer {
+            shard: self,
+            started: std::time::Instant::now(),
+        };
         // The cost gate. The span counts object-store round trips, and it
         // scales with write activity since the generation — not with the
         // size of the delta, which may be a handful of edges. Past the cap,
@@ -236,6 +309,7 @@ impl GraphShard {
         // a full rebuild and the read path to snapshot adjacency.
         let span = last_wal_id.saturating_sub(generation.last_wal_id);
         if span > self.limits.max_wal_tail_files {
+            tracing::Span::current().record("hydradb.fallback.reason", "wal_file_limit");
             tracing::debug!(
                 span,
                 limit = self.limits.max_wal_tail_files,
@@ -243,7 +317,11 @@ impl GraphShard {
                 last_wal_id,
                 "graph index WAL tail span exceeds the file cap; declining"
             );
-            return Ok(GraphTopologyTail::Unavailable);
+            return Err(GraphError::AdmissionRejected {
+                operation: "graph_index_wal_files",
+                actual: span,
+                limit: self.limits.max_wal_tail_files,
+            });
         }
 
         let wal_ids = (generation.last_wal_id.saturating_add(1)..=last_wal_id).collect::<Vec<u64>>();
@@ -290,7 +368,10 @@ impl GraphShard {
             while let Some(fetched) = fetches.next().await {
                 let (wal_id, fetch) = fetched?;
                 match fetch {
-                    WalFileFetch::Unavailable => return Ok(GraphTopologyTail::Unavailable),
+                    WalFileFetch::Unavailable => {
+                        tracing::Span::current().record("hydradb.fallback.reason", "wal_unavailable");
+                        return Ok(GraphTopologyTail::Unavailable);
+                    }
                     WalFileFetch::Parsed(parsed) => {
                         files.insert(wal_id, Arc::new(parsed));
                     }
@@ -315,11 +396,11 @@ impl GraphShard {
                     continue;
                 };
                 affected.insert(edge);
-                ensure_limit(
-                    "graph_index_wal_affected_edges",
-                    affected.len() as u64,
-                    self.limits.max_query_scan_edges,
-                )?;
+                let affected_edges = affected.len() as u64;
+                let limit = self.limits.max_query_scan_edges;
+                if affected_edges > limit {
+                    return Ok(GraphTopologyTail::Oversized { affected_edges, limit });
+                }
             }
         }
 
@@ -342,7 +423,11 @@ impl GraphShard {
             let mut resolves = std::pin::pin!(resolves);
             while let Some(resolved) = resolves.next().await {
                 let (src, dst, exists) = resolved?;
-                overlay.set(src, dst, exists);
+                if reverse_overlay {
+                    overlay.set(dst, src, exists);
+                } else {
+                    overlay.set(src, dst, exists);
+                }
             }
         }
         Ok(GraphTopologyTail::Complete(overlay))
@@ -436,16 +521,15 @@ pub(crate) fn expand_range_with_overlay(
     max_hops: u8,
 ) -> Result<crate::sparse_kernel::SparseTraversal> {
     let mut frontier = starts.iter().copied().collect::<BTreeSet<_>>();
-    let mut reachable = BTreeSet::new();
+    let mut reachable = if min_hops == 0 { frontier.clone() } else { BTreeSet::new() };
     let mut edge_visits = 0_u64;
-    let empty = BTreeMap::new();
 
     for hop in 1..=max_hops {
         if frontier.is_empty() {
             break;
         }
         let frontier_values = frontier.iter().copied().collect::<Vec<_>>();
-        let base = crate::sparse_kernel::expand_compiled_graphblas(compiled, &empty, &frontier_values, 1)?;
+        let base = crate::sparse_kernel::expand_one_hop_compiled_graphblas(compiled, &frontier_values)?;
         edge_visits = edge_visits.saturating_add(base.edge_visits);
         let mut next = base.vertices.into_iter().collect::<BTreeSet<_>>();
 

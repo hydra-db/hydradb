@@ -6,14 +6,14 @@
 //! per unit. Flat per-unit cost as threads rise means no shared lock or
 //! contended cache line on the decision path.
 //!
-//! `cargo run --release -p turbolay-proxy-core --example decision_bench`
+//! `cargo run --release -p hydradb-proxy-core --example decision_bench`
 
 use std::sync::Arc;
 use std::time::Instant;
 
+use hydradb_proxy_core::types::{Access, NodeId, NodeInfo, Operation, Outcome, Protocol, Roles, RouteKey, RouteSnapshot};
+use hydradb_proxy_core::{ReadPolicy, RendezvousPlacement, RouteOutcome, Router, RouterConfig};
 use hydradb_scope::{GraphId, GraphScope, NamespacePath};
-use turbolay_proxy_core::types::{Access, NodeId, NodeInfo, Operation, Outcome, Protocol, Roles, RouteKey, RouteSnapshot};
-use turbolay_proxy_core::{ReadPolicy, RendezvousPlacement, RouteOutcome, Router, RouterConfig};
 
 fn main() {
     let snapshot = Arc::new(RouteSnapshot {
@@ -119,7 +119,7 @@ fn http_request_path(snapshot: &Arc<RouteSnapshot>, max_threads: usize) {
                     runtime.block_on(async move {
                         for request in 0..requests_per_thread {
                             let header = &headers[(request * 7 + thread * 131) % headers.len()];
-                            let scope = hydradb_scope::http::http_graph_scope(Some(header), "knowledge", false).unwrap();
+                            let scope = hydradb_scope::http::http_graph_scope(NamespacePath::parse(header).unwrap(), "knowledge").unwrap();
                             let key = RouteKey::new(&scope, "cell-0").unwrap();
                             let operation = Operation {
                                 access: if request % 2 == 0 { Access::Read } else { Access::Write },

@@ -20,9 +20,9 @@
 //!
 //! Defaults: 13008 vertices (a realistic :Source cardinality), 20
 //! iterations, in-memory object store. Pass an env file (`AWS_ENDPOINT`,
-//! `AWS_BUCKET`, ... — the format `scripts/minio_smoke.sh` writes) as the third
-//! argument to run against a real object store, where the label scan also pays
-//! per-read network latency and the gap widens.
+//! `AWS_BUCKET`, ...) as the third argument to run against a real object
+//! store, where the label scan also pays per-read network latency and the gap
+//! widens.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

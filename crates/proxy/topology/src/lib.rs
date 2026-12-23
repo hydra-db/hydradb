@@ -18,8 +18,8 @@ mod sources;
 
 use std::sync::Arc;
 
+use hydradb_proxy_types::{NodeInfo, RouteSnapshot};
 use tokio::sync::watch;
-use turbolay_proxy_types::{NodeInfo, RouteSnapshot};
 
 pub use config::{static_nodes, TopologyError};
 pub use hydradb_placement::{NodeAddresses, NodeAddressesError};

@@ -13,7 +13,7 @@ use crate::{
 pub use hydradb_graph_slate::core::state::*;
 #[cfg(feature = "opencypher")]
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock as StdRwLock};
+use std::sync::Arc;
 #[cfg(feature = "datafusion-cypher-engine")]
 use std::sync::{OnceLock, Weak};
 #[cfg(feature = "opencypher")]
@@ -118,16 +118,13 @@ pub struct GraphShard {
     pub(crate) operation_metrics: Arc<GraphOperationalMetrics>,
     pub(crate) hydration_gate: Arc<Semaphore>,
     pub(crate) matrix_compilation_gate: Arc<Semaphore>,
-    pub(crate) graph_write_gate: Arc<Semaphore>,
-    pub(crate) graph_write_permit_capacity: usize,
+
     pub(crate) artifact_build_gate: Arc<Semaphore>,
     pub(crate) gc_gate: Arc<Semaphore>,
     pub(crate) index_policy: GraphIndexPolicy,
     pub(crate) await_durable_writes: bool,
     pub(crate) write_authority: GraphWriteAuthority,
-    pub(crate) local_write_guard: Arc<Mutex<()>>,
     pub(crate) local_artifact_guard: Arc<Mutex<()>>,
-    pub(crate) writer_lanes: Vec<Mutex<()>>,
     pub(crate) matrix_artifact_cache: Mutex<BoundedGraphCache<MatrixCacheKey, engine::MatrixArtifact>>,
     pub(crate) graph_index_generations: Mutex<std::collections::BTreeMap<MatrixCacheKey, engine::GraphIndexGeneration>>,
     pub(crate) matrix_cache: Mutex<BoundedGraphCache<MatrixCacheKey, Arc<MatrixAdjacency>>>,
@@ -150,6 +147,8 @@ pub struct GraphShard {
     /// indexer-published statistics object, and for how long it reuses one.
     #[cfg(feature = "experimental-cypher-engine")]
     pub(crate) planner_statistics: crate::PlannerStatisticsConfig,
+    #[cfg(feature = "experimental-cypher-engine")]
+    pub(crate) experimental_csc_expansion: bool,
     /// The loaded statistics object per cell. Empty while the flag is off.
     #[cfg(feature = "experimental-cypher-engine")]
     pub(crate) planner_statistics_cache: crate::shard::PlannerStatisticsCache,
@@ -160,7 +159,7 @@ pub struct GraphShard {
     /// present, so the write path can skip the per-transaction floor check.
     /// Only populated after a read confirms the key exists — a pending put is
     /// never cached, so a rolled-back transaction cannot strand the floor.
-    pub(crate) xlog_floor_ensured: Arc<StdRwLock<std::collections::HashSet<String>>>,
+    pub(crate) topology_marks: Arc<hydradb_graph_slate::topology_marks::TopologyMarks>,
     /// The shard's own `Arc`, bound by [`GraphShard::into_shared`]: the owned
     /// handle a borrowed call gives to work that outlives it. Unset on a
     /// shard that was never shared, which no task can outlive.
@@ -274,6 +273,8 @@ pub struct GraphCacheEntryCounts {
     pub relationship_row_sets: usize,
     #[cfg(feature = "opencypher")]
     pub relationship_property_row_sets: usize,
+    #[cfg(feature = "opencypher")]
+    pub native_path_results: usize,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -287,6 +288,8 @@ pub struct GraphCacheResidentBytes {
     #[cfg(feature = "opencypher")]
     pub relationship_property_rows: usize,
     #[cfg(feature = "opencypher")]
+    pub native_path_results: usize,
+    #[cfg(feature = "opencypher")]
     pub gds_projected_graphs: usize,
 }
 
@@ -298,6 +301,7 @@ impl GraphCacheResidentBytes {
                 self.relationship_rows
                     .saturating_add(self.source_relationship_rows)
                     .saturating_add(self.relationship_property_rows)
+                    .saturating_add(self.native_path_results)
                     .saturating_add(self.gds_projected_graphs)
             }
             #[cfg(not(feature = "opencypher"))]
@@ -305,5 +309,47 @@ impl GraphCacheResidentBytes {
                 0
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graph_cache_resident_bytes_total_includes_all_fields() {
+        let resident = GraphCacheResidentBytes {
+            matrix_adjacencies: 100,
+            graphblas_matrices: 200,
+            #[cfg(feature = "opencypher")]
+            relationship_rows: 300,
+            #[cfg(feature = "opencypher")]
+            source_relationship_rows: 400,
+            #[cfg(feature = "opencypher")]
+            relationship_property_rows: 500,
+            #[cfg(feature = "opencypher")]
+            native_path_results: 600,
+            #[cfg(feature = "opencypher")]
+            gds_projected_graphs: 700,
+        };
+        #[cfg(feature = "opencypher")]
+        assert_eq!(resident.total(), 100 + 200 + 300 + 400 + 500 + 600 + 700);
+        #[cfg(not(feature = "opencypher"))]
+        assert_eq!(resident.total(), 100 + 200);
+    }
+
+    #[test]
+    fn graph_cache_entry_counts_default() {
+        let counts = GraphCacheEntryCounts::default();
+        assert_eq!(counts.matrix_artifacts, 0);
+        assert_eq!(counts.matrix_adjacencies, 0);
+        assert_eq!(counts.graphblas_matrices, 0);
+        #[cfg(feature = "opencypher")]
+        {
+            assert_eq!(counts.parsed_row_queries, 0);
+            assert_eq!(counts.relationship_row_sets, 0);
+            assert_eq!(counts.relationship_property_row_sets, 0);
+            assert_eq!(counts.native_path_results, 0);
+        }
     }
 }

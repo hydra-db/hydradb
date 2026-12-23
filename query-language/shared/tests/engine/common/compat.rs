@@ -105,7 +105,9 @@ pub fn table(result: &QueryResult) -> Vec<Vec<String>> {
 pub fn show(value: &QueryValue) -> String {
     match value {
         QueryValue::Null => "null".to_string(),
-        QueryValue::VertexId(id) => format!("#{id}"),
+        QueryValue::VertexId(id) | QueryValue::Identity(id) => format!("#{id}"),
+        QueryValue::Node(node) => format!("#{}", node.id),
+        QueryValue::Relationship(edge) => format!("rel#{}", edge.id),
         QueryValue::RelationshipId(id) => format!("rel#{id}"),
         QueryValue::Count(count) => count.to_string(),
         QueryValue::Scalar(ScalarValue::String(value)) => format!("{value:?}"),

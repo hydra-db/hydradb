@@ -133,6 +133,7 @@ pub trait MutationExecutionFinalizer: Send {
 
 /// Runtime state bound to one query execution and one retained graph snapshot.
 pub struct GraphExecutionContext {
+    id_properties: bool,
     read_view: RwLock<Arc<dyn GraphReadView>>,
     input_read_view: Arc<dyn GraphReadView>,
     capabilities: GraphCapabilities,
@@ -185,6 +186,7 @@ impl GraphExecutionContext {
             ));
         }
         Ok(Self {
+            id_properties: false,
             read_view: RwLock::new(Arc::clone(&read_view)),
             input_read_view: read_view,
             capabilities,
@@ -255,6 +257,7 @@ impl GraphExecutionContext {
             ));
         }
         Ok(Self {
+            id_properties: false,
             read_view: RwLock::new(read_view),
             input_read_view,
             capabilities,
@@ -275,6 +278,15 @@ impl GraphExecutionContext {
             operator_runtime: Some(operator_runtime),
             mutation_runtime: Some(mutation_runtime),
         })
+    }
+
+    pub fn with_id_properties(mut self, id_properties: bool) -> Self {
+        self.id_properties = id_properties;
+        self
+    }
+
+    pub fn uses_id_properties(&self) -> bool {
+        self.id_properties
     }
 
     pub fn read_view(&self) -> Arc<dyn GraphReadView> {
@@ -427,13 +439,17 @@ impl GraphExecutionContext {
         use crate::logical::{EntityKind, GraphOperator};
         let read_operation = match &node.operator {
             GraphOperator::GraphScan { .. } => Some(ReadOperation::NodeScan),
+            GraphOperator::GraphRelationshipScan { .. } => Some(ReadOperation::RelationshipScan),
             GraphOperator::GraphSeek { internal_id: true, .. } | GraphOperator::GraphSeekParameter { internal_id: true, .. } => {
                 Some(ReadOperation::FetchNodes)
             }
-            GraphOperator::GraphSeek { .. } | GraphOperator::GraphSeekParameter { .. } => Some(ReadOperation::Seek),
+            GraphOperator::GraphSeek { .. } | GraphOperator::GraphSeekParameter { .. } | GraphOperator::GraphSeekCorrelated { .. } => {
+                Some(ReadOperation::Seek)
+            }
             GraphOperator::Expand { .. } | GraphOperator::ExpandInto { .. } => Some(ReadOperation::Expand),
             GraphOperator::VariableExpand { .. } => Some(ReadOperation::VariableExpand),
             GraphOperator::GraphHydrate { binding, .. } => Some(fetch_operation(node, binding)),
+            GraphOperator::NodeLabelFilter { .. } => Some(ReadOperation::FetchNodes),
             GraphOperator::Exists {
                 entity_kind: EntityKind::Node,
                 ..
@@ -454,13 +470,18 @@ impl GraphExecutionContext {
             self.capabilities.validate_read(&request).map_err(provider_error)?;
         }
         match &node.operator {
-            GraphOperator::GraphScan { .. }
+            GraphOperator::OrderedRelationships { .. }
+            | GraphOperator::GraphScan { .. }
             | GraphOperator::GraphSeek { .. }
             | GraphOperator::GraphSeekParameter { .. }
+            | GraphOperator::GraphSeekCorrelated { .. }
             | GraphOperator::Expand { .. }
             | GraphOperator::ExpandInto { .. }
             | GraphOperator::VariableExpand { .. }
             | GraphOperator::GraphHydrate { .. }
+            | GraphOperator::NodeLabelFilter { .. }
+            | GraphOperator::GraphRelationshipScan { .. }
+            | GraphOperator::Unwind { .. }
             | GraphOperator::Exists { .. } => Ok(()),
             GraphOperator::OptionalGraphApply | GraphOperator::CorrelatedApply => {
                 Err(provider_error(GraphProviderError::UnsupportedCapability {
@@ -500,12 +521,34 @@ impl GraphExecutionContext {
         validate_plan_capabilities(plan, &self.capabilities, self.read_request.as_ref(), self.mutation_request.as_ref())
     }
 
+    pub(crate) fn consume_retained_bytes(&self, bytes: u64) -> Result<()> {
+        self.budget.consume_retained_bytes(bytes).map_err(provider_error)
+    }
+
     pub fn budget(&self) -> &BudgetTracker {
         &self.budget
     }
 
     pub fn budget_limits(&self) -> BudgetLimits {
         self.budget.limits()
+    }
+
+    pub(crate) fn check_query(&self) -> Result<()> {
+        self.check_active("graph query was cancelled")
+    }
+
+    pub(crate) fn check_mutation(&self) -> Result<()> {
+        self.check_active("graph mutation was cancelled")
+    }
+
+    fn check_active(&self, cancelled: &'static str) -> Result<()> {
+        if self.cancellation().is_cancelled() {
+            return Err(DataFusionError::Execution(cancelled.into()));
+        }
+        if self.deadline().is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(provider_error(GraphProviderError::DeadlineExceeded));
+        }
+        Ok(())
     }
 
     pub fn cancellation(&self) -> &CancellationToken {
@@ -703,13 +746,18 @@ pub fn validate_plan_capabilities(
     let mut selected_policy = None;
     for node in nodes {
         match &node.operator {
+            GraphOperator::Unwind { .. } => {}
+            GraphOperator::OrderedRelationships { .. } => {}
             GraphOperator::GraphScan { .. } => {
                 read_operations.insert(ReadOperation::NodeScan);
+            }
+            GraphOperator::GraphRelationshipScan { .. } => {
+                read_operations.insert(ReadOperation::RelationshipScan);
             }
             GraphOperator::GraphSeek { internal_id: true, .. } | GraphOperator::GraphSeekParameter { internal_id: true, .. } => {
                 read_operations.insert(ReadOperation::FetchNodes);
             }
-            GraphOperator::GraphSeek { .. } | GraphOperator::GraphSeekParameter { .. } => {
+            GraphOperator::GraphSeek { .. } | GraphOperator::GraphSeekParameter { .. } | GraphOperator::GraphSeekCorrelated { .. } => {
                 read_operations.insert(ReadOperation::Seek);
             }
             GraphOperator::Expand { .. } | GraphOperator::ExpandInto { .. } => {
@@ -720,6 +768,9 @@ pub fn validate_plan_capabilities(
             }
             GraphOperator::GraphHydrate { binding, .. } => {
                 read_operations.insert(fetch_operation(node, binding));
+            }
+            GraphOperator::NodeLabelFilter { .. } => {
+                read_operations.insert(ReadOperation::FetchNodes);
             }
             GraphOperator::Exists {
                 entity_kind: EntityKind::Node,

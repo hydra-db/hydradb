@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 
-use super::path_procedure::{lex, Token};
+use super::procedure_lexer::{lex, Token};
 use crate::{GraphError, QueryColumn, QueryFailureReason, Result, VertexPropertyValue};
 
 /// The GDS release whose procedure signatures this surface answers. The

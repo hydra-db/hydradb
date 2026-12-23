@@ -452,6 +452,17 @@ impl GraphRead for HydrationIdentityMap<'_> {
         self.inner.probe_relationships_by_type(relationship_type, max_index_entries).await
     }
 
+    fn expansion_read<'provider>(
+        &self,
+        types: &[String],
+        directions: &[crate::ExpandDirection],
+    ) -> StorageResult<Option<Box<dyn GraphRead + 'provider>>>
+    where
+        Self: 'provider,
+    {
+        self.inner.expansion_read(types, directions)
+    }
+
     async fn expand_relationships(&mut self, request: &ExpandRequest) -> StorageResult<Vec<RelationshipRecord>> {
         self.inner.expand_relationships(request).await
     }
@@ -468,6 +479,17 @@ impl GraphRead for HydrationIdentityMap<'_> {
         size: usize,
     ) -> StorageResult<Option<Vec<VertexId>>> {
         self.inner.outgoing_neighbor_page(input, edge_type, after, size).await
+    }
+
+    async fn incoming_neighbor_page(
+        &mut self,
+        input: VertexId,
+        edge_type: &str,
+        after: Option<VertexId>,
+        size: usize,
+        first_page: bool,
+    ) -> StorageResult<Option<Vec<VertexId>>> {
+        self.inner.incoming_neighbor_page(input, edge_type, after, size, first_page).await
     }
 
     async fn expand_relationships_between(

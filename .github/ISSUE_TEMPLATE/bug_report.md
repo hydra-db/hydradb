@@ -22,7 +22,7 @@ The query, if any:
 ## Environment
 
 - HydraDB version (image tag or commit):
-- Deployment: docker / Helm / binary / other
+- Deployment: docker / binary / other
 - `CLOUD_PROVIDER`: local / memory / aws
 - Client: HTTP / Bolt (driver and version)
 

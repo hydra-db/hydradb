@@ -3,7 +3,8 @@ use hydradb_cypher_ast::{Document, Statement, WriteClassification};
 /// Parse and classify without binding, lowering, or opening graph storage.
 /// Service boundaries use this before authorization and scoped preparation.
 pub fn classify_query(query: &str) -> crate::DfResult<QueryEffect> {
-    let document = hydradb_cypher_parser_antlr::parse_cypher25(query).map_err(|error| crate::DfError::Invalid(error.to_string()))?;
+    let document = hydradb_cypher_parser_antlr::parse_cypher25_with_exponentiation(query)
+        .map_err(|error| crate::DfError::Invalid(error.to_string()))?;
     Ok(classify_document(&document))
 }
 

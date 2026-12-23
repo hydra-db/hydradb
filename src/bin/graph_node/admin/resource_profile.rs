@@ -39,8 +39,7 @@ struct Snapshot {
 impl Snapshot {
     fn read(state: &AdminState) -> Self {
         let rt = tokio::runtime::Handle::current().metrics();
-        let cache = state.routed_node.slatedb_cache_metrics();
-        let observe = &cache.observe;
+        let cache = state.routed_node.slatedb_cache_profile();
         let mut counters = os_counters(Path::new("/proc/self/io"), cgroup_directory().as_deref());
         for i in 0..rt.num_workers() {
             counters.insert(
@@ -54,9 +53,9 @@ impl Snapshot {
                 "memory": state.memory_sampler.resource_snapshot(),
                 "tokio": {"workers": rt.num_workers(), "alive_tasks": rt.num_alive_tasks(), "global_queue_depth": rt.global_queue_depth()},
                 "slatedb_cache": {"capacity_bytes": cache.capacity_bytes, "resident_bytes": cache.resident_bytes, "entries": cache.entries,
-                    "observation": (observe.generation != 0).then(|| json!({"generation":observe.generation,
-                        "hits":observe.hits.iter().sum::<u64>(), "reloads":observe.reload_executions,
-                        "reload_bytes":observe.reload_success_bytes, "coalesced_waiters":observe.coalesced_waiters.iter().sum::<u64>()}))},
+                    "observation": cache.observe.map(|observe| json!({"generation":observe.generation,
+                        "hits":observe.hits, "reloads":observe.reloads,
+                        "reload_bytes":observe.reload_bytes, "coalesced_waiters":observe.coalesced_waiters}))},
             }),
             counters,
             stages: hydradb::memory_diagnostic_snapshot().into_iter().map(|s| (s.stage, s)).collect(),

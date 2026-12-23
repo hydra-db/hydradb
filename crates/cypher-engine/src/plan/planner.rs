@@ -2,11 +2,13 @@ use super::access::{
     best_vertex_count, equality_constraint, equality_constraint_for_binding, ordered_window_restrictions, prefer_index,
     property_equality_estimate, property_scan_constraint, property_values_estimate,
 };
+use super::expression_analysis::{total_condition, total_value};
 use crate::vertex_scan::{SlateDbDataSource, VertexOutput, VertexScanRequest, VertexWindow};
 use hydradb_cypher_ast::{GqlStatus, QueryFailureReason};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::lower::MAX_IN_LIST_VALUES;
+use super::neighbor_window::{plan_neighbor_page, PageWindow};
 
 use crate::{
     BoundValue, GraphLogicalPlan, GraphPhysicalPlan, GraphPlanError, GraphPlanResult, LogicalBinaryOperator, LogicalExpression,
@@ -289,16 +291,13 @@ fn plan_physical_operation(
             post_sort,
             post_skip,
             post_limit,
-        } => Ok(GraphPhysicalPlan::Project {
-            context: projection_context.clone(),
-            operation: *operation,
-            input: Box::new(plan_physical_with_provider(input, context, provider)?),
-            items: items
+        } => {
+            let input_plan = plan_physical_with_provider(input, context, provider)?;
+            let items = items
                 .iter()
                 .map(|item| bind_projection(item, context))
-                .collect::<GraphPlanResult<Vec<_>>>()?,
-            distinct: *distinct,
-            post_sort: post_sort
+                .collect::<GraphPlanResult<Vec<_>>>()?;
+            let post_sort = post_sort
                 .iter()
                 .map(|item| {
                     Ok(PhysicalSort {
@@ -307,16 +306,41 @@ fn plan_physical_operation(
                         nulls: item.nulls,
                     })
                 })
-                .collect::<GraphPlanResult<Vec<_>>>()?,
-            post_skip: post_skip
+                .collect::<GraphPlanResult<Vec<_>>>()?;
+            let post_skip = post_skip
                 .as_ref()
                 .map(|count| bind_window_count(count, "SKIP", context))
-                .transpose()?,
-            post_limit: post_limit
+                .transpose()?;
+            let post_limit = post_limit
                 .as_ref()
                 .map(|count| bind_window_count(count, "LIMIT", context))
-                .transpose()?,
-        }),
+                .transpose()?;
+            // A window keeps only leading rows, so every item must be a plain
+            // value: an aggregate needs all of them, and an item that can
+            // raise must see them all too.
+            let page = match &post_limit {
+                Some(limit) if post_sort.is_empty() && items.iter().all(|item| total_value(&item.expression)) => {
+                    let window = if *distinct {
+                        PageWindow::DistinctTargets(&items)
+                    } else {
+                        PageWindow::Rows
+                    };
+                    let fallback = || Ok(input_plan.clone());
+                    plan_neighbor_page(input, window, post_skip.as_ref(), limit, fallback, context, provider)?
+                }
+                _ => None,
+            };
+            Ok(GraphPhysicalPlan::Project {
+                context: projection_context.clone(),
+                operation: *operation,
+                input: Box::new(page.unwrap_or(input_plan)),
+                items,
+                distinct: *distinct,
+                post_sort,
+                post_skip,
+                post_limit,
+            })
+        }
     }
 }
 
@@ -376,10 +400,25 @@ fn plan_ordered_window(
         predicates.push(predicate);
         scanned = input.as_ref();
     }
-    // A sort on a relationship property walks the relationship index instead,
-    // so it is a different operator with the same shape. It takes the peeled
-    // stack as one predicate, which is what it was before lowering split it.
+    // A sort on the hop target's internal id pages one anchor's adjacency; a
+    // sort on a relationship property walks the relationship index instead.
+    // The latter takes the peeled stack as one predicate, which is what it
+    // was before lowering split it.
     if matches!(scanned, GraphLogicalPlan::Expand { .. }) {
+        let fallback = || plan_physical_with_provider(sorted, context, provider);
+        if let Some(page) = plan_neighbor_page(sorted, PageWindow::Rows, skip.as_ref(), limit, fallback, context, provider)? {
+            let page = match skip {
+                Some(count) => GraphPhysicalPlan::Skip {
+                    input: Box::new(page),
+                    count,
+                },
+                None => page,
+            };
+            return Ok(Some(GraphPhysicalPlan::Limit {
+                input: Box::new(page),
+                count: limit.clone(),
+            }));
+        }
         let Some(predicate) = fold_logical_conjuncts(&predicates) else {
             return Ok(None);
         };
@@ -393,6 +432,13 @@ fn plan_ordered_window(
     else {
         return Ok(None);
     };
+    if predicates
+        .iter()
+        .flat_map(|predicate| expression_bindings(predicate))
+        .any(|read| read != binding)
+    {
+        return Ok(None);
+    }
 
     let Some(items) = index_sort_items(items, context)? else {
         return Ok(None);
@@ -483,6 +529,13 @@ fn plan_ordered_relationship_window(
         return Ok(None);
     };
     if source_binding != from || from == to {
+        return Ok(None);
+    }
+    if std::iter::once(predicate)
+        .chain(items.iter().map(|item| &item.expression))
+        .flat_map(expression_bindings)
+        .any(|read| read != from && read != relationship && read != to)
+    {
         return Ok(None);
     }
     let Some(items) = index_sort_items(items, context)? else {
@@ -918,56 +971,6 @@ fn filter_over(
     }
 }
 
-/// Whether evaluating `expression` as a condition can only yield a truth value,
-/// never an error.
-///
-/// Comparisons yield unknown for operands that do not compare, and the null
-/// tests are total by definition. Arithmetic is not: it divides by zero and
-/// overflows. `STARTS WITH` is not: it rejects a non-string. `Not`, `And` and
-/// `Or` are total only over operands that are themselves truth-valued.
-pub(crate) fn total_condition(expression: &PhysicalExpression) -> bool {
-    match expression {
-        PhysicalExpression::Binary { left, operator, right } => match operator {
-            PhysicalBinaryOperator::Equal
-            | PhysicalBinaryOperator::NotEqual
-            | PhysicalBinaryOperator::LessThan
-            | PhysicalBinaryOperator::LessThanOrEqual
-            | PhysicalBinaryOperator::GreaterThan
-            | PhysicalBinaryOperator::GreaterThanOrEqual => total_value(left) && total_value(right),
-            PhysicalBinaryOperator::And | PhysicalBinaryOperator::Or | PhysicalBinaryOperator::Xor => {
-                total_condition(left) && total_condition(right)
-            }
-            _ => false,
-        },
-        PhysicalExpression::Unary { operator, expression } => match operator {
-            PhysicalUnaryOperator::IsNull | PhysicalUnaryOperator::IsNotNull => total_value(expression),
-            PhysicalUnaryOperator::Not => total_condition(expression),
-            PhysicalUnaryOperator::Plus | PhysicalUnaryOperator::Minus => false,
-        },
-        PhysicalExpression::InList { expression, .. } => total_value(expression),
-        _ => false,
-    }
-}
-
-/// Whether evaluating `expression` as a value can only yield a value, never an
-/// error. Only the leaves qualify: every compound value expression is either
-/// arithmetic or an aggregate.
-///
-/// A label or element test (`n:L`, `IS DIRECTED`, `PROPERTY_EXISTS`, ...) is
-/// not one: on a name holding a value that is no node or edge it raises
-/// `22G03`, so merging it into an earlier filter would raise for rows that
-/// filter rejects.
-fn total_value(expression: &PhysicalExpression) -> bool {
-    matches!(
-        expression,
-        PhysicalExpression::Property { .. }
-            | PhysicalExpression::Value(_)
-            | PhysicalExpression::Binding(_)
-            | PhysicalExpression::Identity(_)
-            | PhysicalExpression::PathNodesDistinct { .. }
-    )
-}
-
 /// Enter through the relationship type instead of the anchor label, when the
 /// anchor is a bare scan.
 ///
@@ -1106,7 +1109,7 @@ fn bind_projection(projection: &LogicalProjection, context: &PhysicalPlanningCon
     })
 }
 
-fn bind_expression(expression: &LogicalExpression, context: &PhysicalPlanningContext) -> GraphPlanResult<PhysicalExpression> {
+pub(super) fn bind_expression(expression: &LogicalExpression, context: &PhysicalPlanningContext) -> GraphPlanResult<PhysicalExpression> {
     Ok(match expression {
         LogicalExpression::Binding(binding) => PhysicalExpression::Binding(binding.clone()),
         LogicalExpression::Identity(binding) => PhysicalExpression::Identity(binding.clone()),

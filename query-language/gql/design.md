@@ -85,12 +85,13 @@ any Cypher it already supports.
      conforming query never meets one: reserved words as names, items
      without `AS`, Cypher's `-->`.
    - A **conforming** query that gets an answer other than the books' is a
-     **non-conformance** (§24.5.3). There are five, kept by choice:
+     **non-conformance** (§24.5.3). There are six, kept by choice:
      incomparable values compare to null rather than raising `22G04`,
      `DISTINCT` and the set operators treat them as distinct, `sum()` over
      nothing is `0`, items that do not aggregate group the result
      without `GROUP BY`, and `MIN`/`MAX` over incomparable values use the
-     engine's order of types rather than raising `22G04`.
+     engine's order of types rather than raising `22G04`; a final integer
+     `SUM` outside signed 64-bit INTEGER becomes FLOAT rather than raising `22003`.
      [`deviations.md`](deviations.md) records each, plus the GQLSTATUS detail
      of a runtime-incomparable `TRIM` character.
 3. **Constructs the engine does not yet execute follow the standard,** even
@@ -176,7 +177,7 @@ the implementation-defined choices in [`README.md`](README.md).
   HTTP error body; `QueryResultSet::statuses` carries an outcome's to Bolt
   SUCCESS and the HTTP response.
 - **Mandatory gaps left:** none. Reserved words are also accepted as names,
-  an extension (IE005). Five non-conformances remain, by choice
+  an extension (IE005). Six non-conformances remain, by choice
   ([`deviations.md`](deviations.md)).
 
 ## Open questions

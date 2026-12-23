@@ -11,7 +11,7 @@
 //!   [`database`]
 //! - the HTTP `x-graph-namespace` header, in [`http`]
 //!
-//! It exists so a process that is not a graph-node, such as the turbolay proxy,
+//! It exists so a process that is not a graph-node, such as the HydraDB proxy,
 //! turns a request into the same scope a node would with the same code, not a
 //! copy that drifts. The kernel re-exports everything here.
 
