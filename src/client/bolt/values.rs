@@ -544,6 +544,9 @@ fn bolt_integer_overflow(value: u64) -> BoltError {
 }
 
 pub(super) fn graph_error_to_bolt(error: GraphError) -> BoltError {
+    // Taken before the match: the `DataFusionProvider` arm moves the inner
+    // error out, but its fallback still needs the class.
+    let class = error.class();
     match error {
         GraphError::UnknownDatabase { .. } => BoltError::Query {
             code: hydradb_protocol::codes::DATABASE_NOT_FOUND.to_string(),
@@ -673,7 +676,7 @@ pub(super) fn graph_error_to_bolt(error: GraphError) -> BoltError {
                     code: "Neo.ClientError.Statement.TypeError".to_string(),
                     message,
                 },
-                _ => BoltError::Backend("internal query execution error".to_string()),
+                _ => BoltError::Backend(crate::client::suppressed_error_message(class)),
             }
         }
         // Touch point (c). Drivers already know this code: discard the routing
@@ -700,7 +703,7 @@ pub(super) fn graph_error_to_bolt(error: GraphError) -> BoltError {
         },
         _ => {
             tracing::warn!(target: "hydradb", error = %error, "Bolt suppressed internal graph error");
-            BoltError::Backend("internal query execution error".to_string())
+            BoltError::Backend(crate::client::suppressed_error_message(class))
         }
     }
 }
@@ -737,6 +740,62 @@ mod tests {
                     assert_eq!(message, expected_message);
                 }
                 other => panic!("expected query error, got {other:?}"),
+            }
+        }
+    }
+
+    /// The catch-all withholds the detail but names the class (#107), so a
+    /// client can tell a storage failure from a query bug without server logs.
+    #[test]
+    fn suppressed_errors_name_their_class_without_leaking_detail() {
+        let cases = [
+            (
+                GraphError::DurabilityUnknown {
+                    sequence: 7,
+                    message: "secret wal detail".into(),
+                },
+                "internal query execution error (class storage)",
+            ),
+            // A routed query names the class the owner reported, not this node's.
+            (
+                GraphError::RemoteInternal {
+                    key: "secret-owner-key".into(),
+                    class: "kernel",
+                },
+                "internal query execution error (class kernel)",
+            ),
+        ];
+        for (error, expected) in cases {
+            match graph_error_to_bolt(error) {
+                BoltError::Backend(message) => assert_eq!(message, expected),
+                other => panic!("expected backend error, got {other:?}"),
+            }
+        }
+    }
+
+    #[cfg(feature = "datafusion-cypher-engine")]
+    #[test]
+    fn suppressed_provider_errors_name_their_class_without_leaking_detail() {
+        use hydradb_graph_provider::GraphProviderError;
+
+        let cases = [
+            (
+                GraphProviderError::Backend {
+                    code: "s3".into(),
+                    message: "secret bucket path".into(),
+                    retryable: false,
+                },
+                "internal query execution error (class storage)",
+            ),
+            (
+                GraphProviderError::SnapshotUnavailable,
+                "internal query execution error (class freshness)",
+            ),
+        ];
+        for (error, expected) in cases {
+            match graph_error_to_bolt(GraphError::DataFusionProvider(error)) {
+                BoltError::Backend(message) => assert_eq!(message, expected),
+                other => panic!("expected backend error, got {other:?}"),
             }
         }
     }
