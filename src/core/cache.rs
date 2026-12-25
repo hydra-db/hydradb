@@ -414,7 +414,9 @@ where
     }
 
     fn enforce_total_limit(&mut self, metrics: &GraphCacheMetrics) {
-        while self.entries.len() > self.max_entries || self.resident_bytes > self.max_resident_bytes {
+        while self.entries.len() > self.max_entries
+            || (self.max_resident_bytes > 0 && self.resident_bytes > self.max_resident_bytes)
+        {
             if self.evict_one(None, false, metrics).is_none() && self.evict_one(None, true, metrics).is_none() {
                 break;
             }
