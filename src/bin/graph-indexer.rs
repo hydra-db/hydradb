@@ -4729,7 +4729,10 @@ fn resolve_env_value(name: &str, raw: Result<String, VarError>, default: &str) -
 
 fn read_indexer_wake_token() -> RuntimeResult<String> {
     let path = env_value("GRAPH_AUTH_TOKEN_FILE", "/var/run/secrets/slatedb-graph/auth-token")?;
-    let token = std::fs::read_to_string(&path)?.trim().to_string();
+    let token = std::fs::read_to_string(&path)
+        .map_err(|err| format!("cannot read GRAPH_AUTH_TOKEN_FILE at {path}: {err}"))?
+        .trim()
+        .to_string();
     if token.len() < 32 || token.eq_ignore_ascii_case("change-me") {
         return Err(format!("GRAPH_AUTH_TOKEN_FILE {path} must contain at least 32 non-placeholder characters").into());
     }
