@@ -1,8 +1,8 @@
 use hydradb_cypher_ast::{
-    BinaryOperator, Clause, CypherDialect, CypherVersion, Direction, ElementTest, Expression, FloatSize, IntegerSize, LabelExpression,
-    Literal, NullOrdering, OrderDirection, PathLength, PathMode, PathPrefix, PathSearch, PathSearchKind, PatternElement, ProjectionItems,
-    QueryFailureReason, SetItem, SetQuantifier, Statement, TemporalLiteralKind, UnaryOperator, ValueKeyword, ValueTypeKind,
-    WriteClassification,
+    BinaryOperator, Clause, CypherDialect, CypherVersion, Direction, ElementTest, Expression, FloatSize, GroupBy, IntegerSize,
+    LabelExpression, Literal, NullOrdering, OrderDirection, PathLength, PathMode, PathPrefix, PathSearch, PathSearchKind, PatternElement,
+    ProjectionItems, QueryFailureReason, SetItem, SetQuantifier, Statement, TemporalLiteralKind, UnaryOperator, ValueKeyword,
+    ValueTypeKind, WriteClassification,
 };
 use hydradb_cypher_parser_antlr::{
     generated::cypher25_parser::{StatementsContext, ValidatedTreeContext},
@@ -703,9 +703,26 @@ fn lowers_group_by_on_return_and_with() {
     let [Clause::Match(_), Clause::With(with), Clause::Return(returned)] = query.clauses.as_slice() else {
         panic!("three clauses");
     };
-    assert_eq!(with.group_by.len(), 1);
-    assert_eq!(returned.group_by.len(), 2);
+    assert!(matches!(&with.group_by, Some(GroupBy::Keys(keys)) if keys.len() == 1));
+    assert!(matches!(&returned.group_by, Some(GroupBy::Keys(keys)) if keys.len() == 2));
     assert_eq!(returned.order_by.len(), 1, "ORDER BY follows GROUP BY");
+}
+
+#[test]
+fn lowers_group_by_all_and_the_empty_grouping_set() {
+    let grouping = |text: &str| {
+        let document = parse_cypher25(text).expect("valid GROUP BY");
+        let [Statement::Query(query)] = document.statements.as_slice() else {
+            panic!("GROUP BY is typed");
+        };
+        let [Clause::Return(returned)] = query.clauses.as_slice() else {
+            panic!("one RETURN");
+        };
+        returned.group_by.clone()
+    };
+    assert_eq!(grouping("RETURN 1 AS one GROUP BY ALL"), Some(GroupBy::All));
+    assert_eq!(grouping("RETURN count(*) AS total GROUP BY ()"), Some(GroupBy::Empty));
+    assert_eq!(grouping("RETURN 1 AS one"), None);
 }
 
 #[test]
