@@ -258,3 +258,29 @@ async fn element_functions_read_carried_and_collected_elements() {
     let result = run("MATCH (i:Item) RETURN i.kind AS kind, collect(DISTINCT labels(i)) AS l ORDER BY kind").await;
     assert_eq!(table(&result), rows![["\"fruit\"", "[[\"Item\"]]"], ["\"veg\"", "[[\"Item\"]]"]]);
 }
+
+#[tokio::test]
+async fn coalesce_sorts_stored_and_computed_booleans_together() {
+    use hydradb_cypher_engine::{CypherEngine, ParameterMap, VertexRecord};
+
+    let entity = |id, name: &str, age| {
+        VertexRecord::new(id)
+            .with_label("Entity")
+            .with_property("name", ScalarValue::String(name.into()))
+            .with_property("age", ScalarValue::Integer(age))
+    };
+    let vertices = [
+        entity(1, "a", 20).with_property("flag", ScalarValue::Boolean(false)),
+        entity(2, "b", 20),
+        entity(3, "c", 10).with_property("flag", ScalarValue::Boolean(true)),
+        entity(4, "d", 10),
+    ];
+    let engine = CypherEngine::new(common::MemoryStorage::with_graph(vertices, []));
+    let query = "MATCH (n:Entity) RETURN n.name AS name, coalesce(n.flag, n.age > 15) AS key ORDER BY key, name";
+    let prepared = engine.prepare(query, &ParameterMap::new()).unwrap();
+    let result = engine.execute_prepared(&prepared).await.unwrap();
+    assert_eq!(
+        table(&result),
+        rows![["\"a\"", "false"], ["\"d\"", "false"], ["\"b\"", "true"], ["\"c\"", "true"]]
+    );
+}
