@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Docker quickstart on Linux without sudo.** The README `docker run` now
+  runs the node as your own user with one `.hydradb` mount, so it can read the
+  `0600` token and you can delete everything it writes. The README also shows
+  how to stop and remove it, and what the anonymous usage report sends and how
+  to turn it off.
+- **Source prerequisites.** The README lists LAGraph, a path without `sudo`,
+  and the `*_LIB_DIR` overrides. `just native-check` names each missing
+  library (now also LAGraph) and its fix.
+- **Clearer CREATE and count errors.** A `CREATE` or `MERGE` node without an
+  integer `id` now says that it needs an integer `id` property and shows an
+  example. A bare variable in an expression, such as `WHERE n = 1`, names
+  the variable instead of listing literal forms.
+- **License metadata.** `LICENSE` is the plain ELv2 text, and the image label
+  `org.opencontainers.image.licenses` is `Elastic-2.0`, not `NOASSERTION`.
+
 ## [0.6.0] - 2026-12-14
 
 ### Added
