@@ -88,8 +88,9 @@ pub trait SessionHandler: Send {
     /// [`SessionHandler::clear_pending_result`] has already run.
     fn logoff(&mut self);
 
-    /// Drop any unfinished result. Runs on RESET, LOGOFF, GOODBYE and when the
-    /// session ends normally; not when it ends on an error.
+    /// Drop any unfinished result and any open transaction. Runs on RESET,
+    /// LOGOFF, GOODBYE and when the session ends normally; not when it ends on
+    /// an error.
     fn clear_pending_result(&mut self) -> impl Future<Output = ()> + Send;
 
     /// Answer one message through `io` and say which state follows. An `Err`
