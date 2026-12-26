@@ -349,9 +349,9 @@ If you must use plain `CREATE`, make your seed script delete first.
 
 The practical defence is to **verify your id range is empty before seeding**, or
 have the script clear the ids it owns. A single stale edge left by an earlier
-run silently inflates every count you compute afterwards, and you cannot fall
-back on `count(DISTINCT …)` — that is rejected. `DETACH DELETE` on an id that
-does not exist is a harmless no-op returning `[]`.
+run silently inflates every count you compute afterwards, and on legacy you
+cannot fall back on `count(DISTINCT …)` — that is rejected. `DETACH DELETE` on
+an id that does not exist is a harmless no-op returning `[]`.
 
 ### Numeric id comparisons and open parity gaps
 
@@ -538,28 +538,42 @@ The examples below use `MATCH (a:ColumnProbe {id: 1})` before the shown
 
 ## The dialect: what is rejected
 
-Valid Neo4j that HydraDB rejects. The messages below are the distinctive part
-of what the server returns; each arrives **wrapped** as
-`OpenCypher query is not supported yet: <text> in Query engine`. Match on a
-substring, never on the whole string.
+Valid Neo4j that at least one HydraDB engine rejects. **Check the "Rejected by"
+column first**: official images default to the experimental engine, which runs
+many of these reads. See [Query engines](#query-engines) for engine selection.
 
-| You wrote | Rejected with | Write instead |
-|---|---|---|
-| `RETURN *` | `RETURN * is not executable in Query engine` | Name every column: `RETURN b.id AS id` |
-| `(a)-[:FOLLOWS]-(b)` | `undirected relationships are not executable` | Pick a direction: `-[:FOLLOWS]->` |
-| `[:FOLLOWS*]`, `[:FOLLOWS*2..]` | `unbounded variable-length MATCH requires an explicit …` | Bound it: `[:FOLLOWS*1..3]` |
-| `(a)-->(b)` | `relationship pattern must have exactly one type` | Name the type: `-[:FOLLOWS]->` |
-| `MATCH (a) RETURN a.id` | `node-only MATCH requires an id, label, or property predicate` | Anchor it: `MATCH (a:Person)` or `MATCH (a {id: 1})` |
-| `WITH b.id AS x` | `WITH must pass through every in-scope binding` | `WITH` cannot reshape; project in `RETURN` |
-| `MERGE (n {id: 1}) SET n.name = 'x'` | `MERGE with following clauses is not executable` | Two statements: `MERGE`, then `MATCH … SET` |
-| `RETURN p` (any path binding) | `RETURN currently supports <binding>.<property> or count(*)` | Return properties, or use `CALL algo.SPpaths … YIELD path` |
-| `RETURN b.id + 100` | same message | No arithmetic or expressions in `RETURN`; compute client-side |
-| `UNWIND [7,8] AS n` | `UNWIND batch input must be a parameter` | Pass a parameter — see below |
-| `UNWIND $rows AS row MERGE (a)-[:R]->(b)` | `UNWIND vertex upsert requires MERGE by id` | Use bare `CREATE` for edges without properties, or `MATCH` the endpoints before `MERGE … SET` for edges with IDs |
-| `UNWIND $rows AS row MERGE (n {id: row.id}) SET n.name = row.name` | `UNWIND vertex upsert requires exactly one SET label` | Add the label: `SET n:Person, n.name = row.name` |
-| `UNWIND $rows AS row CREATE (a:Person {..})-[:R]->(b:Person {..})` | `UNWIND batch node patterns do not …` | Labels cannot go in the batch *pattern* — see the two batch shapes below |
-| `count(DISTINCT b.id)` | `DISTINCT aggregate arguments are not executable` | `DISTINCT` works as a row projection, not inside an aggregate |
-| `EXPLAIN …`, `PROFILE …`, `CYPHER 5 …` | `EXPLAIN, PROFILE and CYPHER statement options are not supported` | Send the statement without the prefix. Nothing runs when it is refused, so `EXPLAIN` in front of a write changes no data |
+Experimental lowers most mutations through the legacy frontend, so a pattern it
+accepts in a read can still be rejected in a write.
+
+The messages below are the distinctive part of what legacy returns, and what
+experimental returns for the writes it rejects. Most arrive **wrapped** as
+`OpenCypher query is not supported yet: <text> in Query engine`. Match on a
+substring, never on the whole string. DataFusion words its rejections
+differently.
+
+| You wrote | Rejected by | Rejected with | Write instead |
+|---|---|---|---|
+| `RETURN *` | Legacy, DataFusion | `RETURN * is not executable in Query engine` | Name every column: `RETURN b.id AS id` |
+| `(a)-[:FOLLOWS*1..2]-(b)` | Legacy, DataFusion | `variable-length undirected relationships are not executable` | Pick a direction: `-[:FOLLOWS*1..2]->`. A one-hop `(a)-[:FOLLOWS]-(b)` read works on every engine |
+| `MERGE (a {id: 1})-[:FOLLOWS]-(b {id: 2})` | All | `undirected relationships are not executable` | Pick a direction: `-[:FOLLOWS]->`. DataFusion rejects relationship `MERGE` in either form |
+| `[:FOLLOWS*]`, `[:FOLLOWS*2..]` | Legacy, DataFusion | `unbounded variable-length MATCH requires an explicit …` | Bound it: `[:FOLLOWS*1..3]` |
+| `(a)-->(b)`, `(a)-[r]->(b)` in a read | Legacy | `relationship pattern must have exactly one type` | Name the type: `-[:FOLLOWS]->` |
+| `-[:FOLLOWS\|LIKES]->`, `-[*1..2]->` in a read | Legacy, DataFusion | same message | Name one type. For one-hop patterns, run one query per type; for variable-length patterns that misses paths mixing types |
+| `MATCH (a)-[r]->(b) DELETE r`, or `SET r.w = 1` | Legacy, experimental | same message | Name the type: `-[r:FOLLOWS]->` |
+| `MATCH (a) RETURN a.id` | Legacy | `node-only MATCH requires an id, label, or property predicate` | Anchor it: `MATCH (a:Person)` or `MATCH (a {id: 1})` |
+| `WITH b.id AS x` | Legacy | `WITH pass-through supports only bare identifiers` | `WITH` cannot reshape; project in `RETURN` |
+| `MERGE (n {id: 1}) SET n.name = 'x'` | Legacy, experimental | `MERGE with following clauses is not executable` | Two statements: `MERGE`, then `MATCH … SET` |
+| `RETURN p` (any path binding) | Legacy, DataFusion | `RETURN currently supports <binding>.<property> or count(*)` | Return properties, or use `CALL algo.SPpaths … YIELD path` |
+| `RETURN b.id + 100` | Legacy, experimental | same message on legacy | Compute client-side. Experimental rejects arithmetic only on the native `id`: `RETURN b.age + 100` works there |
+| `UNWIND [7,8] AS n RETURN n` | Legacy | `row execution currently supports MATCH/WITH clauses` | Compute the list client-side |
+| `UNWIND [7,8] AS n CREATE …` | All | `UNWIND batch input must be a parameter` | Pass a parameter — see below |
+| `UNWIND $rows AS row MERGE (a)-[:R]->(b)` | All | `UNWIND vertex upsert requires MERGE by id` | Use bare `CREATE` for edges without properties, or `MATCH` the endpoints before `MERGE … SET` for edges with IDs |
+| `UNWIND $rows AS row MERGE (n {id: row.id}) SET n.name = row.name` | Legacy, experimental | `UNWIND vertex upsert requires exactly one SET label` | Add the label: `SET n:Person, n.name = row.name` |
+| `UNWIND $rows AS row CREATE (a:Person {..})-[:R]->(b:Person {..})` | Legacy, experimental | `UNWIND batch node patterns do not …` | Labels cannot go in the batch *pattern* — see the two batch shapes below |
+| `count(DISTINCT b.id)` | Legacy | `DISTINCT aggregate arguments are not executable` | `DISTINCT` works as a row projection, not inside an aggregate |
+| `EXPLAIN …` | Legacy, DataFusion; experimental for writes | `EXPLAIN, PROFILE and CYPHER statement options are not supported` | Send the statement without the prefix. Experimental returns a plan for reads. Nothing runs when it is refused, so `EXPLAIN` in front of a write changes no data |
+| `PROFILE …` | All | same message | Send the statement without the prefix |
+| `CYPHER 5 …` | All | `OpenCypher parse error: Invalid input …` | Send the statement without the prefix |
 
 Standalone `CREATE (n {id: 1})` is supported and creates an edgeless node.
 
@@ -595,12 +609,12 @@ node batch carrying labels and properties, then an edge batch. Write the
 unlabelled and undetectable. See [Batch writes](#batch-writes) for the full
 recipe and why the ordering matters.
 
-`shortestPath(...)` itself **parses and executes**. What fails is returning the
-path binding — and that fails identically for any path binding, shortest or not.
+On legacy, `shortestPath(...)` itself **parses and executes**. What fails is
+returning the path binding — and that fails identically for any path binding, shortest or not.
 Use `algo.SPpaths` when you need the path itself; `shortestPath` is fine if you
 only return properties of its endpoints.
 
-**`RETURN` is narrow.** It accepts `<binding>.<property>`, aliases, and
+**`RETURN` is narrow on legacy.** It accepts `<binding>.<property>`, aliases, and
 aggregates (`count`, `sum`, `avg`, `collect`) — no arithmetic, no expressions, no
 bare entity columns. Inside an aggregate, `count(n)` / `count(r)` count non-null
 node / relationship bindings, and `collect(n)` / `collect(r)` return entity
@@ -662,28 +676,35 @@ Neo4j-compatible aggregate cases: legacy and experimental return FLOAT for
 `SUM [2^63]` and `SUM [2^64 - 1, -1]`, but INTEGER `MAX` for
 `SUM [2^63, -1]`. Stored unsigned inputs are not narrowed or rewritten.
 
-**A relationship pattern must name exactly one type**, `-[r]->` and
-`-[:A|B]->` are both rejected, and nothing enumerates the types present
-(`CALL db.relationshipTypes()` fails). So "count every relationship in the
-graph" is only possible if your application already knows which types it wrote —
-scan once per known type and sum.
+**On legacy, a relationship pattern must name exactly one type**: `-[r]->` and
+`-[:A|B]->` are both rejected. Experimental accepts both in reads, and
+DataFusion accepts `-[r]->` but not `-[:A|B]->`. In writes, experimental has the
+same one-type rule as legacy.
 
-There is **no unanchored scan** either — every `MATCH` needs an id, label, or
-property predicate. But a label anchor is enough for graph-wide queries, in one request:
+No engine enumerates the types present (`CALL db.relationshipTypes()` fails). To
+count every relationship in the graph, use `MATCH ()-[r]->() RETURN count(r)` on
+experimental or DataFusion. On legacy, your application must already know which
+types it wrote: scan once per known type and sum.
+
+**Legacy has no unanchored node scan**: a node-only `MATCH (a)` needs an id,
+label, or property predicate. Experimental applies the same rule in writes, but
+not in reads. A typed relationship pattern needs no anchor on any engine, so
+`MATCH ()-[:FOLLOWS]->() RETURN count(*)` counts every `FOLLOWS` relationship.
+Add a label to count only those whose source carries it:
 
 ```cypher
 MATCH (a:Person)-[:FOLLOWS]->(b) RETURN count(*) AS total
 ```
 
-**This count is only complete if every source node carries the label.** The
-anchor constrains the *source* of the edge, so an edge whose source was never
+**The labelled count is only complete if every source node carries the label.**
+The anchor constrains the *source* of the edge, so an edge whose source was never
 labelled is invisible to it — and the result is silently too low, with no error.
 Verified: two edges created, one source labelled, `count(*)` returned **1**.
 
 That is exactly the state the two-request bulk recipe passes through — edges
 first, labels second. **If the label batch fails or is interrupted, every
-graph-wide count is permanently wrong**, and the orphaned nodes cannot be found
-by any query (see
+label-anchored count is permanently wrong**, and the orphaned nodes cannot be
+found by any query (see
 [An id-anchored MATCH does not prove the node exists](#an-id-anchored-match-does-not-prove-the-node-exists)).
 
 So: label your nodes when you create them, treat the label batch as part of the
@@ -1349,7 +1370,7 @@ MATCH (a {id: 1})-[:FOLLOWS]->(b) WHERE b.id > 2 RETURN count(*) AS n
 -- out-degree of one person. Returns 0 correctly when they follow nobody.
 MATCH (a:Person {id: 1})-[:FOLLOWS]->(b) RETURN count(*) AS n
 
--- distinct set (count(DISTINCT ...) is rejected, so count client-side)
+-- distinct set (legacy rejects count(DISTINCT ...), so count client-side)
 MATCH (a {id: 1})-[:FOLLOWS*1..2]->(b) RETURN DISTINCT b.id AS id ORDER BY id
 
 -- aggregate into a list
@@ -1950,11 +1971,15 @@ locally or against S3; the harness drives a `graph-node` built from this tree.
   `UNWIND … CREATE` deduplication for the bare edge batch shown above.
 - Read cells with `.get("value")` — a null cell has no `value` key
 - Treat `"rows": []` on a mutation as success
-- Relationship patterns are directed; untyped patterns are supported by the experimental engine
-- Every variable-length pattern has an upper bound; `*1..2` includes one hop
-- Every `MATCH` has an id, label, or property predicate
-- No `RETURN *`; name your columns
-- No `EXPLAIN` or `PROFILE` prefix; the statement is refused, not planned
+- Relationship patterns name exactly one type on legacy, and in experimental
+  writes; experimental and DataFusion reads also accept untyped patterns
+- One-hop undirected reads work on every engine; variable-length undirected
+  patterns need experimental, and relationship writes should name a direction
+- Every variable-length pattern has an upper bound, except in experimental
+  reads; `*1..2` includes one hop
+- On legacy, every node-only `MATCH` has an id, label, or property predicate
+- No `RETURN *` on legacy or DataFusion; name your columns
+- No `PROFILE` prefix on any engine; `EXPLAIN` works only for experimental reads
 - A single-statement `MERGE` cannot be followed by `SET` (use `MATCH … SET`);
   the `UNWIND` node batch is the opposite — it **requires** `MERGE … SET n:Label`
 - Single-statement writes are one-hop edge patterns only; an edgeless node needs
@@ -1964,7 +1989,7 @@ locally or against S3; the harness drives a `graph-node` built from this tree.
 - Branch on `error` versus `rows`, **and** guard the 422 case where neither is
   present
 - `cell_id` is mandatory on every request
-- `count(DISTINCT …)` is rejected; keep your id range clean instead
+- `count(DISTINCT …)` is rejected on legacy; keep your id range clean instead
 - Path `properties` use a capitalised tag (`{"String": "x"}`), unlike every
   other cell; path relationship ids are `null`
 - Reading a node id gives `vertex_id`, not `integer`
