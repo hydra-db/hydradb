@@ -1540,10 +1540,16 @@ list of values, and it evaluates all pairs server-side. Use `pairwise: true` to
 drop self and symmetric duplicates, and `resultLimit` to bound the response.
 Note the consequence on a directed graph: with `pairwise: true` each unordered
 pair is evaluated once, so N values yield at most C(N,2) results and A→B and
-B→A are not distinguished. Pass `pairwise: false` — and set it explicitly, since
-the default is unspecified — to evaluate ordered pairs in both directions.
-Self-pairs (A→A) are dropped either way, so five values yield **at most** 20
-ordered results rather than 25 — fewer when some pairs have no path.
+B→A are not distinguished. It only keeps rows whose source vertex id is less
+than the target vertex id, so a pair such as 9→2 is dropped even when 2→9 has no
+path. Pass `pairwise: false` — the default; set it explicitly for clarity — to
+evaluate ordered pairs in both directions. Self-pairs (A→A) are dropped either
+way, so five values that resolve to the same five distinct vertices yield **at
+most** 20 ordered results rather than 25 — fewer when some pairs have no path,
+when a selector value fans out to several matching nodes, or when `pathCount`
+or `resultLimit` caps the rows. For example, if one name matches two vertices,
+six vertices in a complete directed graph yield 30 ordered non-self pairs with
+`pairwise: false`, `pathCount: 1`, and `resultLimit: 200`.
 
 A complete call — `sourceLabel` and `sourceProperty` are **required**, and the
 value lists are inlined because list parameters are rejected (see below):
@@ -1600,8 +1606,11 @@ the API:
   not `{"type": "string", "value": "alice"}`. This is a different convention
   from every other cell in the API. Unwrap with
   `next(iter(prop.values()))` or match on the capitalised key.
-- `relationships[].id` is **`null` in practice**. Do not build anything on edge
-  ids obtained from a path; use `src`, `dst`, and `edge_type`.
+- `relationships[].id` is optional and **`null` in practice**. Accept an
+  integer id if one is returned, but do not build anything on edge ids obtained
+  from a path; use `src`, `dst`, and `edge_type`. Parallel relationships can
+  share that tuple, so preserve repeated entries instead of deduplicating by
+  `(src, dst, edge_type)`.
 
 Over Bolt the same result arrives as a native `PATH` object and none of this
 applies.
@@ -1736,20 +1745,40 @@ same compiled topology, without expanding relationships through Cypher:
 CALL algo.degree({
   label: 'Entity',
   relTypes: ['RELATES'],
-  relDirection: 'both',    // 'outgoing' | 'incoming' | 'both' (default) | 'undirected'
-  neighborLabel: 'Entity', // optional: count only relationships to this label
-  minDegree: 50,           // default 0
-  limit: 100               // default and maximum: max_query_result_vertices
+  relDirection: 'both',
+  neighborLabel: 'Entity',
+  minDegree: 50,
+  limit: 100
 })
 YIELD node, degree
 RETURN node.entity_id AS entity_id, node.name AS name, degree
 ```
 
-It matches `MATCH (n:Entity)-[r:RELATES]->() RETURN count(r)` plus its incoming
-mirror: each parallel relationship counts, and a self-loop counts twice under
-`both`; `undirected` counts every relationship touching the vertex once. Rows
-are ordered by degree descending, then vertex id. `minDegree`, `limit`, `label`,
-`neighborLabel`, and `relDirection` accept `$parameters`.
+`relDirection` accepts `'outgoing'`, `'incoming'`, `'both'` (the default), or
+`'undirected'`. `neighborLabel` is optional and counts only relationships to
+that label. `minDegree` defaults to `0`; `limit` defaults to and is capped at
+`max_query_result_vertices` (100 in this example).
+
+To compare with Cypher, group by vertex and apply the same neighbor label,
+threshold, and limit. For example, with `relDirection: 'both'` and the options
+above:
+
+```cypher
+MATCH (n:Entity)-[r:RELATES]-(m:Entity)
+WITH n, count(r) AS degree
+WHERE degree >= 50
+RETURN n.entity_id AS entity_id, n.name AS name, degree
+ORDER BY degree DESC, n.id
+LIMIT 100
+```
+
+With three `Entity` vertices and `RELATES` edges A→B and A→C, the ranked rows
+give A=2, B=1, and C=1, whereas an ungrouped `RETURN count(r)` gives only the
+total 2. Each parallel relationship counts, and a self-loop counts twice under
+`both` (the undirected `MATCH` above counts it once); `undirected` counts every
+relationship touching the vertex once. Rows are ordered by degree descending,
+then vertex id. `minDegree`, `limit`, `label`, `neighborLabel`, and
+`relDirection` accept `$parameters`.
 
 ## Query engines
 
