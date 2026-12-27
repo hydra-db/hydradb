@@ -234,8 +234,9 @@ source /tmp/sgk-env.sh && cd "$REPO_ROOT"
 PYTHON="$SGK_VENV/bin/python" bash scripts/runtime_smoke.sh
 ```
 
-Prints `runtime-smoke-ok`. Builds `graph-node` with `--features server-runtime`,
-starts it, polls `/readyz`, drives it over Bolt and HTTP, then stops it. The
+Prints `runtime-smoke-ok`. Builds `graph-node` with `--features
+server-runtime,experimental-cypher-engine`, starts it, polls `/readyz`, drives
+it over Bolt and HTTP, then stops it. The
 extra features mean another minute of compiling. Node log at
 `/tmp/sgk-runtime-smoke/node.log` — read it first on failure.
 
@@ -265,8 +266,8 @@ export GRAPH_BOLT_NODE_ADDRESSES=node-0=127.0.0.1:17687
 export GRAPH_HTTP_ADDR=127.0.0.1:18443 GRAPH_ADMIN_ADDR=127.0.0.1:19091
 export RUST_MIN_STACK=33554432 RUST_LOG=info
 
-# Normally a cache hit after step 6, so this returns immediately.
-cargo build --locked --features server-runtime --bin graph-node
+# Same feature set as step 6, so this is normally a cache hit.
+cargo build --locked --features server-runtime,experimental-cypher-engine --bin graph-node
 
 # Started in the background on purpose: graph-node never returns, so running it
 # in the foreground blocks this block forever. nohup + disown detach it from

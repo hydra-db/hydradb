@@ -272,7 +272,7 @@ export GRAPH_DATA_CACHE_DIR="$PWD/.hydradb/cache"
 export GRAPH_AUTH_TOKEN_FILE="$PWD/.hydradb/auth-token" GRAPH_ALLOW_PLAINTEXT=true
 export RUST_MIN_STACK=33554432
 
-cargo run --locked --features server-runtime --bin graph-node
+cargo run --locked --features server-runtime,experimental-cypher-engine --bin graph-node
 ```
 
 It listens on Bolt `127.0.0.1:7687`, HTTP `127.0.0.1:8443`, and admin
