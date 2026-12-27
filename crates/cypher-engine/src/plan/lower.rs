@@ -6249,14 +6249,33 @@ fn lower_expression(expression: &Expression) -> GraphPlanResult<LogicalExpressio
                 UnaryOperator::IsNotUnknown => return truth(ScalarFunction::IsUnknown, true),
                 _ => {}
             }
-            if let (UnaryOperator::Minus, Expression::Literal(Literal::Integer(value))) = (operator, &**expression) {
-                let signed = value.checked_neg().ok_or_else(|| {
-                    GraphPlanError::syntax(
-                        QueryFailureReason::Evaluation,
-                        "the signed literal is outside the supported exact integer range",
-                    )
-                })?;
-                return Ok(LogicalExpression::Literal(ScalarValue::Integer(integer_literal(signed)?)));
+            if let (UnaryOperator::Minus, Expression::Literal(literal)) = (operator, &**expression) {
+                let signed = match literal {
+                    Literal::Integer(value) => Some({
+                        let signed = value.checked_neg().ok_or_else(|| {
+                            GraphPlanError::syntax(
+                                QueryFailureReason::Evaluation,
+                                "the signed literal is outside the supported exact integer range",
+                            )
+                        })?;
+                        ScalarValue::Integer(integer_literal(signed)?)
+                    }),
+                    Literal::Float(value) => Some(float_literal(&format!("-{value}"))?),
+                    Literal::Decimal(value) => Some(ScalarValue::Decimal(
+                        crate::decimal::parse(value)
+                            .ok_or_else(|| {
+                                GraphPlanError::syntax(
+                                    QueryFailureReason::Other,
+                                    format!("{value}M has more than {} digits", crate::decimal::MAXIMUM_DIGITS),
+                                )
+                            })?
+                            .negate(),
+                    )),
+                    _ => None,
+                };
+                if let Some(signed) = signed {
+                    return Ok(LogicalExpression::Literal(signed));
+                }
             }
             LogicalExpression::Unary {
                 operator: match operator {

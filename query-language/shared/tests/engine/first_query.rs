@@ -1498,6 +1498,49 @@ async fn in_inline_list_literal_matches_every_listed_value() {
     );
 }
 
+/// A signed float or decimal literal is still a literal: `-0.5` parses as
+/// unary minus over `0.5`, so lower it to a negative constant before `IN`
+/// binds its membership values.
+#[tokio::test]
+async fn in_inline_list_accepts_negative_float_and_decimal_literals() {
+    let storage = MemoryStorage::with_vertices([
+        VertexRecord::new(1)
+            .with_label("City")
+            .with_property("entity_id", ScalarValue::String("float".into()))
+            .with_property("temp", ScalarValue::Float("-0.5".into())),
+        VertexRecord::new(2)
+            .with_label("City")
+            .with_property("entity_id", ScalarValue::String("decimal".into()))
+            .with_property("temp", ScalarValue::Decimal(hydradb_cypher_engine::Decimal::new(-5, 1).unwrap())),
+        VertexRecord::new(3)
+            .with_label("City")
+            .with_property("entity_id", ScalarValue::String("positive".into()))
+            .with_property("temp", ScalarValue::Integer(3)),
+    ]);
+    let engine = CypherEngine::new(storage);
+    let result = engine
+        .execute(
+            "MATCH (c:City) WHERE c.temp IN [-0.5, 3.0] RETURN c.entity_id AS id ORDER BY id",
+            &ParameterMap::new(),
+        )
+        .await
+        .expect("execute IN over negative literal values");
+    assert_eq!(
+        result.rows,
+        vec![
+            QueryRow {
+                values: vec![QueryValue::Scalar(ScalarValue::String("decimal".into()))]
+            },
+            QueryRow {
+                values: vec![QueryValue::Scalar(ScalarValue::String("float".into()))]
+            },
+            QueryRow {
+                values: vec![QueryValue::Scalar(ScalarValue::String("positive".into()))]
+            },
+        ]
+    );
+}
+
 /// `x IN []` is false, not an error. Callers page id sets down to empty, and
 /// erroring there would be a correctness trap rather than a helpful message.
 #[tokio::test]
