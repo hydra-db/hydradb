@@ -1881,8 +1881,14 @@ Three consequences:
   failure, restart the scan from the beginning.
 - Do **not** treat a repeated cursor value as a stuck loop — that is normal, and
   a guard built on it fails on the second page of every scan.
-- Loop until `next_cursor` is `null`. If you want a stall check, compare page
-  **contents**, or bound the page count.
+- Loop until `next_cursor` is `null`, processing every page including the one
+  that returns `null`. Do **not** treat identical page contents as a stall
+  signal: ordered traversals and repeated identities can legitimately return the
+  same rows on consecutive pages (for example `MATCH ({id: 1})-[:H*1..2]->(v)
+  RETURN v.id ORDER BY v.id` over edges 1→2, 1→3 and 3→2 yields `[2, 2, 3]`,
+  so at `page_size: 1` the first two pages are both `[2]`). If a client stops a
+  scan on a page or time budget before `next_cursor` is `null`, it should report
+  the scan as incomplete.
 
 Two different scans get different handles, so the value is per-scan and carries
 no meaning across scans.
@@ -1982,7 +1988,10 @@ locally or against S3; the harness drives a `graph-node` built from this tree.
   with
 - `next_cursor` is constant across pages **but each use consumes a page** — a
   page fetch is not retryable; on failure restart the scan. Never use a repeated
-  cursor as a stuck-loop signal; compare page contents instead
+  cursor as a stuck-loop signal, and do not stop on identical page contents
+  either — repeated rows can be valid results (ordered traversals, repeated
+  identities); a scan cut short by a page or time budget is incomplete and
+  should be reported as such
 - Give any top-N a secondary `ORDER BY` key, or ties make it non-deterministic
 - `MSpaths` omits pairs with no path — join results back by endpoint id
 - Batches are capped at **1024 items**; chunk to 1000
