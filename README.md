@@ -233,7 +233,7 @@ and SuiteSparse GraphBLAS. [`just`](https://github.com/casey/just) runs the
 recipes. On Ubuntu or WSL:
 
 ```bash
-sudo apt-get install -y build-essential clang libclang-dev cmake pkg-config \
+sudo apt-get install -y build-essential clang libclang-dev libffi-dev cmake pkg-config \
   libcypher-parser-dev libgraphblas-dev curl git python3 python3-venv
 ```
 
