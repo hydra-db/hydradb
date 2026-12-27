@@ -247,11 +247,12 @@ just tck-harness /path/to/openCypher/tck/features
 # Checked-in HydraDB declarative cases through both production adapters.
 just tck-local
 
-# Complete isolated runs.
-just tck-run legacy /path/to/openCypher/tck/features /var/tmp/tck-legacy
-just tck-run experimental /path/to/openCypher/tck/features /var/tmp/tck-experimental
+# Complete isolated runs, one per engine under a fresh shared parent directory.
+just tck-run legacy /path/to/openCypher/tck/features /var/tmp/tck-shards/legacy
+just tck-run experimental /path/to/openCypher/tck/features /var/tmp/tck-shards/experimental
+just tck-run datafusion /path/to/openCypher/tck/features /var/tmp/tck-shards/datafusion
 
-# Strict dual-engine policy gate.
+# Strict dual-engine policy gate over the parent directory holding all three reports.
 just tck-aggregate /var/tmp/tck-shards /var/tmp/tck-aggregate
 
 # Relevant repository verification.
@@ -261,6 +262,13 @@ just check-all-features
 just test
 just test-experimental-cypher
 ```
+
+The aggregate searches the parent directory recursively and requires one report
+and one inventory for each of the three engines, so `tck-local` stays separate.
+The aggregate summary counts one verdict per step and layer, which is not the
+same as fully passing cases per engine; see the
+[TCK reporting guide](tck/README.md#cases-lifecycle-and-reports) for how the
+two totals differ.
 
 Generated reports include deterministic JSON, JSONL, JUnit, inventories, and summaries. CI uploads them as workflow artifacts. Do not commit generated report files.
 

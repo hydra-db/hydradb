@@ -57,7 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and treats an empty value as unset, like `graph-node`.
   ([issue 263](https://github.com/hydra-db/hydradb/issues/263))
 - **TCK aggregation rejects blocked verdicts.** A blocked layer fails the
-  aggregate unless an earlier layer of the same case already failed.
+  aggregate unless an earlier layer of the same step in the same case already
+  failed.
   ([issue 408](https://github.com/hydra-db/hydradb/issues/408))
 - **Public justfile lists only public tests.** `just ci` no longer runs empty
   test targets.
