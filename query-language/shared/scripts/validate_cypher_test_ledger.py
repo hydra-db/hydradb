@@ -99,8 +99,14 @@ def validate() -> tuple[int, int]:
         for field in ("assertion_contracts", "retained_bespoke", "provisional_replacements"):
             if not isinstance(record[field], list):
                 raise ValueError(f"{key}: {field} must be an array")
-        if record["disposition"] == "migrated" and not record["provisional_replacements"]:
-            raise ValueError(f"{key}: migrated record has no replacement")
+        if not all(isinstance(entry, str) and entry.strip() for entry in record["provisional_replacements"]):
+            raise ValueError(f"{key}: provisional_replacements entries must be non-empty strings")
+        if not record["required_layers"]:
+            raise ValueError(f"{key}: required_layers must not be empty")
+        if not record["assertion_contracts"]:
+            raise ValueError(f"{key}: assertion_contracts must not be empty")
+        if record["disposition"] in {"migrated", "dual-covered"} and not record["provisional_replacements"]:
+            raise ValueError(f"{key}: {record['disposition']} record has no replacement")
         if record["disposition"] == "retained" and not record["retained_bespoke"]:
             raise ValueError(f"{key}: retained record needs a retained reason")
 

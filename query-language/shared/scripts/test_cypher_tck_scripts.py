@@ -33,6 +33,7 @@ class LedgerValidationTests(unittest.TestCase):
         self.ledger = Path(self.temporary.name) / "coverage-migration.json"
         self.original_ledger = ledger_script.LEDGER
         self.ledger.write_text(ledger_script.LEDGER.read_text(encoding="utf-8"), encoding="utf-8")
+        self.original_text = self.ledger.read_text(encoding="utf-8")
         ledger_script.LEDGER = self.ledger
 
     def tearDown(self) -> None:
@@ -69,6 +70,60 @@ class LedgerValidationTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "stale: statistics_access::removed_ranking_test"):
             ledger_script.validate()
+
+    def test_current_ledger_has_no_obligation_gaps(self) -> None:
+        payload = json.loads(self.ledger.read_text(encoding="utf-8"))
+        for record in payload["records"]:
+            self.assertTrue(record["required_layers"], record["key"])
+            self.assertTrue(record["assertion_contracts"], record["key"])
+
+    def test_migrated_record_without_replacement_fails(self) -> None:
+        payload = json.loads(self.ledger.read_text(encoding="utf-8"))
+        record = payload["records"][0]
+        record["disposition"] = "migrated"
+        record["provisional_replacements"] = []
+        self.ledger.write_text(json.dumps(payload), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "migrated record has no replacement"):
+            ledger_script.validate()
+
+    def test_migrated_record_with_null_replacement_fails(self) -> None:
+        payload = json.loads(self.ledger.read_text(encoding="utf-8"))
+        record = payload["records"][0]
+        record["disposition"] = "migrated"
+        record["provisional_replacements"] = [None]
+        self.ledger.write_text(json.dumps(payload), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "provisional_replacements entries must be non-empty strings"):
+            ledger_script.validate()
+
+    def test_migrated_record_missing_obligations_fails(self) -> None:
+        for field in ("required_layers", "assertion_contracts"):
+            with self.subTest(field=field):
+                payload = json.loads(self.original_text)
+                record = payload["records"][0]
+                record["disposition"] = "migrated"
+                record["provisional_replacements"] = ["case::id"]
+                record[field] = []
+                self.ledger.write_text(json.dumps(payload), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, f"{field} must not be empty"):
+                    ledger_script.validate()
+
+    def test_dual_covered_record_without_replacement_fails(self) -> None:
+        payload = json.loads(self.ledger.read_text(encoding="utf-8"))
+        record = payload["records"][0]
+        record["disposition"] = "dual-covered"
+        record["provisional_replacements"] = []
+        self.ledger.write_text(json.dumps(payload), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "dual-covered record has no replacement"):
+            ledger_script.validate()
+
+    def test_migrated_record_with_replacement_and_obligations_passes(self) -> None:
+        payload = json.loads(self.ledger.read_text(encoding="utf-8"))
+        record = payload["records"][0]
+        record["disposition"] = "migrated"
+        record["retained_bespoke"] = []
+        record["provisional_replacements"] = ["case::id"]
+        self.ledger.write_text(json.dumps(payload), encoding="utf-8")
+        self.assertEqual(ledger_script.validate(), (43, 515))
 
 
 class AggregateGateTests(unittest.TestCase):
