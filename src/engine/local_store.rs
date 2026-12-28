@@ -24,7 +24,9 @@
 //! Locking every write instead would serialize all of SlateDB's writes.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -35,6 +37,37 @@ use slatedb::object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result,
 };
 use tokio::sync::Mutex;
+
+/// Verifies at startup that the local store directory accepts writes and
+/// deletes, so a read-only or wrong-owner mount fails immediately instead of
+/// succeeding on reads and failing on the first write (#108).
+pub(crate) fn check_writable(root: impl AsRef<std::path::Path>) -> crate::Result<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let root = root.as_ref();
+    let probe_path = loop {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = root.join(format!(".hydradb-write-probe-{}-{nanos}-{seq}", std::process::id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(file) => {
+                drop(file);
+                break candidate;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(crate::GraphError::StorePathNotWritable {
+                    path: root.display().to_string(),
+                    reason: error.to_string(),
+                });
+            }
+        }
+    };
+
+    std::fs::remove_file(&probe_path).map_err(|error| crate::GraphError::StorePathNotWritable {
+        path: root.display().to_string(),
+        reason: format!("created probe file {} but could not remove it: {error}", probe_path.display()),
+    })
+}
 
 #[derive(Debug)]
 pub(crate) struct LocalConditionalStore {
@@ -441,5 +474,59 @@ mod tests {
             }
         }
         assert_eq!(won, 1);
+    }
+
+    #[test]
+    fn check_writable_accepts_a_writable_directory_and_cleans_up_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        super::check_writable(dir.path()).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn check_writable_rejects_a_missing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist");
+        let error = super::check_writable(&missing).unwrap_err();
+        let message = error.to_string();
+        assert!(matches!(error, crate::GraphError::StorePathNotWritable { .. }), "{error:?}");
+        assert!(message.contains(&missing.display().to_string()), "{message}");
+        assert_eq!(error.class_index(), crate::GraphError::CLASS_CONFIG);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_writable_rejects_a_read_only_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let read_only = dir.path().join("read-only");
+        std::fs::create_dir(&read_only).unwrap();
+        let mut perms = std::fs::metadata(&read_only).unwrap().permissions();
+        perms.set_mode(0o555);
+        std::fs::set_permissions(&read_only, perms).unwrap();
+
+        let result = super::check_writable(&read_only);
+
+        // Restore write bit so tempdir cleanup succeeds regardless of assertion outcome.
+        let mut restore = std::fs::metadata(&read_only).unwrap().permissions();
+        restore.set_mode(0o755);
+        std::fs::set_permissions(&read_only, restore).unwrap();
+
+        // Root bypasses directory mode bits, so only assert when non-root.
+        let probe_as_root = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .is_ok_and(|out| out.stdout.trim_ascii() == b"0");
+        if probe_as_root {
+            return;
+        }
+
+        let error = result.unwrap_err();
+        let message = error.to_string();
+        assert!(matches!(error, crate::GraphError::StorePathNotWritable { .. }), "{error:?}");
+        assert!(message.contains(&read_only.display().to_string()), "{message}");
+        assert!(message.to_ascii_lowercase().contains("permission denied"), "{message}");
+        assert_eq!(error.class_index(), crate::GraphError::CLASS_CONFIG);
     }
 }

@@ -308,6 +308,7 @@ pub fn object_store_from_env(env_file: Option<String>) -> Result<Arc<dyn ObjectS
         // The loader built a plain `LocalFileSystem` on `LOCAL_PATH`, which it
         // has just read, so the value is there to read again.
         let root = std::env::var("LOCAL_PATH").unwrap_or_default();
+        local_store::check_writable(&root)?;
         return Ok(Arc::new(local_store::LocalConditionalStore::new(store, root)));
     }
     Ok(remote_io::count_if_remote(&cloud_provider, store))
