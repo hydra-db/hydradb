@@ -637,6 +637,22 @@ impl HttpApiError {
                 authenticate: false,
                 gql: None,
             },
+            GraphError::RetryExhausted { .. } => Self {
+                status: StatusCode::CONFLICT,
+                code: "retry_exhausted",
+                message: error.to_string(),
+                owner: None,
+                authenticate: false,
+                gql: None,
+            },
+            GraphError::UnknownShard { .. } => Self {
+                status: StatusCode::NOT_FOUND,
+                code: "unknown_shard",
+                message: error.to_string(),
+                owner: None,
+                authenticate: false,
+                gql: None,
+            },
             GraphError::QueryTimeout { .. } => Self {
                 status: StatusCode::REQUEST_TIMEOUT,
                 code: "query_timeout",
@@ -1886,6 +1902,20 @@ mod tests {
             name: "x".into(),
         });
         assert_eq!(parse.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn exhausted_retries_and_unknown_shards_have_distinct_http_errors() {
+        let exhausted = HttpApiError::from_graph(GraphError::RetryExhausted {
+            operation: "write",
+            attempts: 3,
+        });
+        assert_eq!(exhausted.status, StatusCode::CONFLICT);
+        assert_eq!(exhausted.code, "retry_exhausted");
+
+        let missing = HttpApiError::from_graph(GraphError::UnknownShard { cell_id: "cell-a".into() });
+        assert_eq!(missing.status, StatusCode::NOT_FOUND);
+        assert_eq!(missing.code, "unknown_shard");
     }
 
     #[test]

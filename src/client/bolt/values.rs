@@ -545,7 +545,7 @@ fn bolt_integer_overflow(value: u64) -> BoltError {
 
 pub(super) fn graph_error_to_bolt(error: GraphError) -> BoltError {
     match error {
-        GraphError::UnknownDatabase { .. } => BoltError::Query {
+        GraphError::UnknownDatabase { .. } | GraphError::UnknownShard { .. } => BoltError::Query {
             code: hydradb_protocol::codes::DATABASE_NOT_FOUND.to_string(),
             message: error.to_string(),
         },
@@ -565,8 +565,12 @@ pub(super) fn graph_error_to_bolt(error: GraphError) -> BoltError {
                 message: "sparse traversal kernel execution error".to_string(),
             }
         }
-        GraphError::SnapshotAhead { .. } => BoltError::Query {
-            code: "Neo.TransientError.Transaction.BookmarkTimeout".to_string(),
+        GraphError::RetryExhausted { .. } => BoltError::Query {
+            code: "Neo.TransientError.Transaction.LockClientStopped".to_string(),
+            message: error.to_string(),
+        },
+        GraphError::SnapshotAhead { .. } | GraphError::SnapshotExpired { .. } => BoltError::Query {
+            code: hydradb_protocol::codes::BOOKMARK_TIMEOUT.to_string(),
             message: error.to_string(),
         },
         GraphError::SnapshotUnavailable { .. } => BoltError::Query {
@@ -708,6 +712,42 @@ pub(super) fn graph_error_to_bolt(error: GraphError) -> BoltError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_and_routing_failures_have_specific_bolt_codes() {
+        let cases = [
+            (
+                GraphError::RetryExhausted {
+                    operation: "write",
+                    attempts: 3,
+                },
+                "Neo.TransientError.Transaction.LockClientStopped",
+            ),
+            (
+                GraphError::SnapshotExpired {
+                    cell_id: "cell-a".into(),
+                    edge_type: "KNOWS".into(),
+                    read_epoch: 5,
+                    min_epoch: 15,
+                },
+                "Neo.TransientError.Transaction.BookmarkTimeout",
+            ),
+            (
+                GraphError::UnknownShard { cell_id: "cell-a".into() },
+                "Neo.ClientError.Database.DatabaseNotFound",
+            ),
+        ];
+        for (error, expected_code) in cases {
+            let expected_message = error.to_string();
+            match graph_error_to_bolt(error) {
+                BoltError::Query { code, message } => {
+                    assert_eq!(code, expected_code);
+                    assert_eq!(message, expected_message);
+                }
+                other => panic!("expected query error, got {other:?}"),
+            }
+        }
+    }
 
     #[test]
     fn corruption_and_kernel_errors_are_sanitized_and_classified() {
