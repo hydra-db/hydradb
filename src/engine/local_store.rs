@@ -370,6 +370,26 @@ mod tests {
         GraphScope::new(NamespacePath::parse("default").unwrap(), GraphId::new("default").unwrap())
     }
 
+    /// Waits until a new process would see the killed node's lease as expired.
+    ///
+    /// Expiry is measured from file modification times, so a fixed sleep can
+    /// end too early. Each check uses a new directory: a reused one counts down
+    /// from its first observation instead of reading the file times again, and
+    /// can report expiry slightly before the replacement would.
+    async fn wait_for_expired_lease(dir: &std::path::Path) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let observer = ObjectStoreWriterLeaseDirectory::new("graph", local_object_store(dir).unwrap());
+                if observer.current_owner(&scope(), "cell-0").await.unwrap().is_none() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the killed node's lease should expire");
+    }
+
     /// The node was killed (or outlived `docker stop`'s grace period) while it
     /// held the writer lease, so the lease object is still on disk. The next
     /// process must take the expired lease over and write again.
@@ -382,7 +402,7 @@ mod tests {
         assert_eq!(killed.acquire_or_renew(&scope(), "cell-0", "node-0").await.unwrap(), 1);
         drop(killed);
 
-        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        wait_for_expired_lease(dir.path()).await;
         let restarted =
             ObjectStoreWriterLeaseDirectory::with_duration_and_holder("graph", local_object_store(dir.path()).unwrap(), lease, "restarted");
         assert_eq!(restarted.acquire_or_renew(&scope(), "cell-0", "node-0").await.unwrap(), 2);
@@ -399,7 +419,7 @@ mod tests {
         killed.acquire_or_renew(&scope(), "cell-0", "node-0").await.unwrap();
         drop(killed);
 
-        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        wait_for_expired_lease(dir.path()).await;
         let replacements = ["first", "second"].map(|holder| {
             let directory = ObjectStoreWriterLeaseDirectory::with_duration_and_holder(
                 "graph",

@@ -323,7 +323,7 @@ UNWIND $rows AS row MATCH (n {id: row.id}) DETACH DELETE n
 outgoing edges — not two separate nodes that happen to share a property. Node
 identity is the `id` you supply. There is no auto-generated node id to fetch.
 
-**Nodes deduplicate; relationships do not.** Running the *same*
+**Plain `CREATE` deduplicates nodes but creates parallel relationships.** Running the *same*
 `CREATE (a {id: 1})-[:FOLLOWS]->(b {id: 2})` three times leaves one node `1`,
 one node `2`, and **three parallel edges** between them. Every `count(*)` you
 compute afterwards is silently inflated. This is the single easiest way to get
@@ -335,20 +335,17 @@ Choose a write form deliberately:
 |---|---|---|
 | `CREATE (a {..})-[:R]->(b {..})` | **duplicates the edge every time** | One-shot writes you know run once |
 | `MERGE (a {..})-[:R]->(b {..})` | idempotent — 3 runs, 1 edge | Anything that might re-run |
-| `UNWIND $rows AS row CREATE ...` | idempotent — 3 runs, 1 edge | Bulk seeding |
+| `UNWIND … CREATE (a {id: …})-[:R]->(b {id: …})` | 3 runs, 1 edge | Bulk seeding without relationship properties |
+| `UNWIND … MATCH … CREATE (a)-[:R {id: …}]->(b)` | 3 runs, 3 edges | One-shot writes with a relationship ID |
 
-Verified: 3× `MERGE` → 1 edge. 3× `UNWIND … CREATE` → 1 edge. 3× plain
-`CREATE` → 3 edges.
+The bare edge batch deduplicates on **(source, destination, relationship type)**.
+When you match the endpoints and supply an `id` on the relationship, `CREATE`
+adds another edge on every run, even if the ID stays the same.
 
-Yes, that means `CREATE` behaves differently inside `UNWIND` than alone — the
-batch path is a distinct upsert-style write, not a loop over single `CREATE`s.
-Both rows of the table above are correct; rely on the table, not on intuition
-carried over from either form. In particular, "relationships do not deduplicate"
-applies to **single-statement `CREATE` only**; the batch form deduplicates on
-(src, dst, type) and is safe to re-run.
-
-**Prefer `MERGE` or the `UNWIND` batch form for any script that might run
-twice.** If you must use plain `CREATE`, make your seed script delete first.
+**For retryable writes with a relationship ID**, match the endpoints, then use
+`MERGE (s)-[r:RELATES {id: row.relationship_vertex}]->(d)` and `SET` the other
+properties as in [Batches with UNWIND](cypher-compat.md#batches-with-unwind).
+If you must use plain `CREATE`, make your seed script delete first.
 
 The practical defence is to **verify your id range is empty before seeding**, or
 have the script clear the ids it owns. A single stale edge left by an earlier
@@ -558,7 +555,7 @@ substring, never on the whole string.
 | `RETURN p` (any path binding) | `RETURN currently supports <binding>.<property> or count(*)` | Return properties, or use `CALL algo.SPpaths … YIELD path` |
 | `RETURN b.id + 100` | same message | No arithmetic or expressions in `RETURN`; compute client-side |
 | `UNWIND [7,8] AS n` | `UNWIND batch input must be a parameter` | Pass a parameter — see below |
-| `UNWIND $rows AS row MERGE (a)-[:R]->(b)` | `UNWIND vertex upsert requires MERGE by id` | Use `CREATE` in the batch form |
+| `UNWIND $rows AS row MERGE (a)-[:R]->(b)` | `UNWIND vertex upsert requires MERGE by id` | Use bare `CREATE` for edges without properties, or `MATCH` the endpoints before `MERGE … SET` for edges with IDs |
 | `UNWIND $rows AS row MERGE (n {id: row.id}) SET n.name = row.name` | `UNWIND vertex upsert requires exactly one SET label` | Add the label: `SET n:Person, n.name = row.name` |
 | `UNWIND $rows AS row CREATE (a:Person {..})-[:R]->(b:Person {..})` | `UNWIND batch node patterns do not …` | Labels cannot go in the batch *pattern* — see the two batch shapes below |
 | `count(DISTINCT b.id)` | `DISTINCT aggregate arguments are not executable` | `DISTINCT` works as a row projection, not inside an aggregate |
@@ -566,7 +563,7 @@ substring, never on the whole string.
 
 Standalone `CREATE (n {id: 1})` is supported and creates an edgeless node.
 
-**There are two distinct batch shapes, and they do different things:**
+**The bulk seeding example uses two batch shapes:**
 
 | Shape | What it does | Labels | Properties |
 |---|---|---|---|
@@ -1420,9 +1417,9 @@ MATCH (n:Person {id: 2}) SET n.nickname = 'bobby'
 ### Batch writes
 
 Batch input is always a **parameter** whose elements are maps, read via field
-access on the loop variable. The **edge batch** uses `CREATE` (a `MERGE` edge
-pattern under `UNWIND` is rejected); the **node batch** below uses `MERGE`. The
-edge batch is idempotent — re-running does not duplicate edges.
+access on the loop variable. The bare edge batch below uses `CREATE` without
+relationship properties. For a retryable batch with relationship IDs, use
+[the matched-endpoint `MERGE … SET` form](cypher-compat.md#batches-with-unwind).
 
 ```json
 {
@@ -1949,8 +1946,8 @@ locally or against S3; the harness drives a `graph-node` built from this tree.
 ## Checklist before you ship
 
 - `id` is an upsert key; nodes with the same `id` are the same node
-- Use `MERGE` or `UNWIND … CREATE` for anything re-runnable; plain `CREATE`
-  duplicates relationships
+- Use `MERGE` for retryable relationship writes with IDs. Only rely on
+  `UNWIND … CREATE` deduplication for the bare edge batch shown above.
 - Read cells with `.get("value")` — a null cell has no `value` key
 - Treat `"rows": []` on a mutation as success
 - Relationship patterns are directed; untyped patterns are supported by the experimental engine

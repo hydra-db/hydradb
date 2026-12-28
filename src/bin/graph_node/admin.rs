@@ -2181,6 +2181,7 @@ fn append_node_metrics(output: &mut String, shard_metrics: &[ScopedGraphShardRun
             ("parsed_row_queries", metrics.cache_entries.parsed_row_queries),
             ("relationship_rows", metrics.cache_entries.relationship_row_sets),
             ("relationship_property_rows", metrics.cache_entries.relationship_property_row_sets),
+            ("native_path_results", metrics.cache_entries.native_path_results),
         ] {
             output.push_str(&format!(
                 "graph_cache_entries{{scope=\"{}\",cell_id=\"{}\",cache=\"{cache}\"}} {entries}\n",
@@ -2196,6 +2197,7 @@ fn append_node_metrics(output: &mut String, shard_metrics: &[ScopedGraphShardRun
                 "relationship_property_rows",
                 metrics.cache_resident_bytes.relationship_property_rows,
             ),
+            ("native_path_results", metrics.cache_resident_bytes.native_path_results),
             ("gds_projected_graphs", metrics.cache_resident_bytes.gds_projected_graphs),
         ] {
             output.push_str(&format!(
@@ -2717,3 +2719,41 @@ fn admin_io_error(error: std::io::Error) -> hydradb::GraphError {
 }
 
 // weave: run 'weave explain src/bin/graph_node/admin.rs' for per-hunk detail, 'weave check' to verify your resolution
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hydradb::{GraphCacheEntryCounts, GraphCacheResidentBytes, GraphScope, GraphShardRuntimeMetrics, GraphStorageMetricsSnapshot};
+
+    #[test]
+    fn native_path_results_cache_series_are_rendered() {
+        let scope = GraphScope::default();
+        let metrics = ScopedGraphShardRuntimeMetrics {
+            scope: scope.clone(),
+            shard: GraphShardRuntimeMetrics {
+                cell_id: "cell-0".to_string(),
+                writes_in_flight: 0,
+                write_pipeline_capacity: 0,
+                operational: GraphOperationalMetricsSnapshot::default(),
+                cache: GraphCacheMetricsSnapshot::default(),
+                cache_entries: GraphCacheEntryCounts {
+                    native_path_results: 7,
+                    ..GraphCacheEntryCounts::default()
+                },
+                cache_resident_bytes: GraphCacheResidentBytes {
+                    native_path_results: 4096,
+                    ..GraphCacheResidentBytes::default()
+                },
+                storage: GraphStorageMetricsSnapshot::default(),
+            },
+        };
+        let mut output = String::new();
+        append_node_metrics(&mut output, &[metrics]);
+        assert!(output.contains(&format!(
+            "graph_cache_entries{{scope=\"{scope}\",cell_id=\"cell-0\",cache=\"native_path_results\"}} 7\n"
+        )));
+        assert!(output.contains(&format!(
+            "graph_cache_resident_bytes{{scope=\"{scope}\",cell_id=\"cell-0\",cache=\"native_path_results\"}} 4096\n"
+        )));
+    }
+}
