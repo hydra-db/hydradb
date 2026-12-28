@@ -2,9 +2,10 @@
 
 > **Setting up HydraDB in someone's own project?** This file is for changing the
 > graph engine in this repository. For hosted HydraDB, with no account needed
-> first, run `npx -y @hydradb/setup@latest init -y --agent generic --claimable` in
-> their project. It makes a claimable database, which a person claims later to
-> keep. What it creates and sends is in
+> first, run this in their project, with their own email address:
+> `npx -y @hydradb/setup@latest init -y --agent generic --claimable --email <address>`.
+> It makes a claimable database, which that person claims within 3 days to keep.
+> What it creates and sends is in
 > [README.md](README.md#start-with-hosted-hydradb).
 
 Operating instructions for AI coding agents working in this repository. Human

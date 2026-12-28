@@ -14,7 +14,7 @@
 | Use it for | Memory and document search in an app or coding agent | Running an OpenCypher graph database yourself |
 | Account needed | No. Start on a claimable database and claim it later to keep it | No |
 | You need | Node.js 18+ | Docker, or Rust to build from source |
-| Start | `npx -y @hydradb/setup@latest init -y --agent generic --claimable` | [Run with Docker](#run-with-docker) |
+| Start | `npx -y @hydradb/setup@latest init -y --agent generic --claimable --email <address>` | [Run with Docker](#run-with-docker) |
 
 "Set up HydraDB" on its own can mean either one, so a coding agent should offer
 both and let the person choose.
@@ -22,24 +22,25 @@ both and let the person choose.
 ### Start with hosted HydraDB
 
 Run this in your project's folder. `--agent` also takes `claude-code`, `codex`,
-`cursor`, `vscode`, `gemini` and others:
+`cursor`, `vscode`, `gemini` and others. Use your own email address, because only
+you can claim the database:
 
 ```bash
-npx -y @hydradb/setup@latest init -y --agent generic --claimable
+npx -y @hydradb/setup@latest init -y --agent generic --claimable --email <address>
 npx -y @hydradb/setup@latest doctor   # stores a test note and finds it again
 ```
 
 - **What it makes:** a **claimable database** on HydraDB's cloud, with $25 of
-  usage for 30 days. Its key goes in your env file. The tool also installs the
-  HydraDB SDK and adds HydraDB instructions for your agent.
+  usage. Its key goes in your env file. The tool also installs the HydraDB SDK
+  and adds HydraDB instructions for your agent.
 - **What is sent:** the database's name, a random ID for this computer, the
-  `--agent` name, and an email address if you pass `--email`. After that, only
-  what you add to the database and the searches you run.
-- **Keeping it:** setup prints a claim link. Open it and sign in, and the
-  database is yours, with the same data and key.
-- **If nobody claims it:** it is deleted with its data after 30 days, or after
-  10 days if nothing was added.
-- **Already have an account?** Use `--account` instead of `--claimable`.
+  `--agent` name, and the email address. After that, only what you add to the
+  database and the searches you run.
+- **Keeping it:** setup prints a claim link, and HydraDB emails it to you. Open it
+  and sign in with that address, and the database is yours, with the same data
+  and key.
+- **If nobody claims it:** it is deleted with its data after 3 days.
+- **Already have an account?** Use `--account` instead of `--claimable --email <address>`.
 - **Restricted network?** Allow `registry.npmjs.org` and `api.hydradb.com`.
 
 The tool is [open source](https://github.com/hydra-db/hydradb-setup), and the
