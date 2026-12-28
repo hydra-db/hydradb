@@ -566,7 +566,7 @@ differently.
 | `RETURN p` (any path binding) | Legacy, DataFusion | `RETURN currently supports <binding>.<property> or count(*)` | Return properties, or use `CALL algo.SPpaths … YIELD path` |
 | `RETURN b.id + 100` | Legacy, experimental | same message on legacy | Compute client-side. Experimental rejects arithmetic only on the native `id`: `RETURN b.age + 100` works there |
 | `UNWIND [7,8] AS n RETURN n` | Legacy | `row execution currently supports MATCH/WITH clauses` | Compute the list client-side |
-| `UNWIND [7,8] AS n CREATE …` | All | `UNWIND batch input must be a parameter` | Pass a parameter — see below |
+| `UNWIND [7,8] AS n CREATE …` | Legacy, experimental | `UNWIND batch input must be a parameter` | Pass a parameter — see below |
 | `UNWIND $rows AS row MERGE (a)-[:R]->(b)` | All | `UNWIND vertex upsert requires MERGE by id` | Use bare `CREATE` for edges without properties, or `MATCH` the endpoints before `MERGE … SET` for edges with IDs |
 | `UNWIND $rows AS row MERGE (n {id: row.id}) SET n.name = row.name` | Legacy, experimental | `UNWIND vertex upsert requires exactly one SET label` | Add the label: `SET n:Person, n.name = row.name` |
 | `UNWIND $rows AS row CREATE (a:Person {..})-[:R]->(b:Person {..})` | Legacy, experimental | `UNWIND batch node patterns do not …` | Labels cannot go in the batch *pattern* — see the two batch shapes below |
