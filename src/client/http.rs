@@ -860,6 +860,17 @@ impl HttpApiError {
                     gql: None,
                 }
             }
+            GraphError::ObjectStore(_) => {
+                tracing::error!(target: "hydradb", error = %error, "HTTP object store operation failed");
+                Self {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    code: "object_store_error",
+                    message: error.to_string(),
+                    owner: None,
+                    authenticate: false,
+                    gql: None,
+                }
+            }
             _ => {
                 tracing::warn!(target: "hydradb", error = %error, "HTTP suppressed internal graph error");
                 Self {
@@ -1915,5 +1926,19 @@ mod tests {
             assert_eq!(api_error.code, code);
             assert_eq!(api_error.message, message);
         }
+    }
+
+    #[test]
+    fn object_store_error_surfaces_underlying_cause() {
+        let store_error = slatedb::object_store::Error::Generic {
+            store: "LocalConditionalStore",
+            source: "cannot lock the local store directory for a conditional update: permission denied".into(),
+        };
+        let api_error = HttpApiError::from_graph(GraphError::ObjectStore(store_error));
+        assert_eq!(api_error.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(api_error.code, "object_store_error");
+        assert!(api_error.message.contains("object store error:"));
+        assert!(api_error.message.contains("LocalConditionalStore"));
+        assert!(api_error.message.contains("permission denied"));
     }
 }

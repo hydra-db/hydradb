@@ -698,6 +698,13 @@ pub(super) fn graph_error_to_bolt(error: GraphError) -> BoltError {
             code: "Neo.TransientError.General.DatabaseUnavailable".to_string(),
             message: error.to_string(),
         },
+        GraphError::ObjectStore(_) => {
+            tracing::error!(target: "hydradb", error = %error, "Bolt object store operation failed");
+            BoltError::Query {
+                code: "Neo.DatabaseError.General.StorageEngineError".to_string(),
+                message: error.to_string(),
+            }
+        }
         _ => {
             tracing::warn!(target: "hydradb", error = %error, "Bolt suppressed internal graph error");
             BoltError::Backend("internal query execution error".to_string())
@@ -738,6 +745,23 @@ mod tests {
                 }
                 other => panic!("expected query error, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn object_store_error_surfaces_underlying_cause() {
+        let store_error = slatedb::object_store::Error::Generic {
+            store: "LocalConditionalStore",
+            source: "cannot lock the local store directory for a conditional update: permission denied".into(),
+        };
+        match graph_error_to_bolt(GraphError::ObjectStore(store_error)) {
+            BoltError::Query { code, message } => {
+                assert_eq!(code, "Neo.DatabaseError.General.StorageEngineError");
+                assert!(message.contains("object store error:"));
+                assert!(message.contains("LocalConditionalStore"));
+                assert!(message.contains("permission denied"));
+            }
+            other => panic!("expected query error, got {other:?}"),
         }
     }
 }
