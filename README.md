@@ -350,6 +350,7 @@ query-language/     openCypher and GQL grammar, harness, and the TCK suite
 | [Architecture](architecture.md) | Design, snapshots, writer ownership, query execution, indexing |
 | [Using HydraDB](USING-HYDRADB.md) | Connecting, the OpenCypher dialect, path queries, query engines, consistency, operating |
 | [Legacy OpenCypher subset](cypher-compat.md) | What the engine accepts and rejects at parse time |
+| [OpenCypher subset constraints](opencypher-subset.md) | Concise list of four modeling constraints in the query engine |
 | [Website](https://hydradb.com) | Product site |
 | [Docs](https://docs.hydradb.com) | Hosted HydraDB documentation |
 

@@ -538,6 +538,10 @@ The examples below use `MATCH (a:ColumnProbe {id: 1})` before the shown
 
 ## The dialect: what is rejected
 
+For the concise list of modeling constraints (node-only `MATCH`, single
+relationship type, fixed source id for variable-length `MATCH`, and named
+nodes), see [Supported OpenCypher subset constraints](opencypher-subset.md).
+
 Valid Neo4j that HydraDB rejects. The messages below are the distinctive part
 of what the server returns; each arrives **wrapped** as
 `OpenCypher query is not supported yet: <text> in Query engine`. Match on a

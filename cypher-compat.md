@@ -10,7 +10,8 @@ Anything outside it is rejected at parse time with a clear reason rather than
 being planned into something slow.
 
 A statement is parsed once and cached, and only one statement per request is
-accepted.
+accepted. For the concise list of modeling constraints, see
+[Supported OpenCypher subset constraints](opencypher-subset.md).
 
 ## Quick reference
 
