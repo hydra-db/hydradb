@@ -232,12 +232,14 @@ impl ClickHouse {
         Ok(())
     }
 
-    /// A cheap backend availability check, independent of buffered rows, used
-    /// to restore table health after a rejected batch without waiting for
-    /// another report. `FORMAT Null` keeps the response empty, as [`request`]
-    /// requires of a successful write.
-    async fn probe(&self) -> Result<(), ClickHouseError> {
-        self.request("SELECT 1 FORMAT Null", String::new()).await
+    /// A backend availability check, independent of buffered rows, used to
+    /// restore table health after a rejected batch without waiting for another
+    /// report. It sends an empty `INSERT` into the same table as real inserts,
+    /// so it fails when the table is missing or `INSERT` is not permitted and
+    /// adds no row. The body must stay empty, as [`request`] requires of a
+    /// successful write.
+    async fn probe<T: Row>(&self) -> Result<(), ClickHouseError> {
+        self.request(&insert_query::<T>(), String::new()).await
     }
 
     /// One statement per request: ClickHouse's HTTP API runs one at a time.
@@ -277,8 +279,13 @@ impl ClickHouse {
             );
             body.push('\n');
         }
-        self.request(&format!("INSERT INTO {} FORMAT JSONEachRow", T::TABLE), body).await
+        self.request(&insert_query::<T>(), body).await
     }
+}
+
+/// The `INSERT` statement [`ClickHouse::insert`] and [`ClickHouse::probe`] send.
+fn insert_query<T: Row>() -> String {
+    format!("INSERT INTO {} FORMAT JSONEachRow", T::TABLE)
 }
 
 async fn receive(State(state): State<Arc<Receiver>>, headers: HeaderMap, Json(event): Json<QueryFailureEvent>) -> StatusCode {
@@ -469,8 +476,14 @@ async fn worker<T: Row>(
                     // A rejected batch leaves the table unhealthy; probe the
                     // backend even while no reports are arriving so health can
                     // recover without waiting for another insert attempt.
-                    if !stats.healthy.load(Ordering::Relaxed) && clickhouse.probe().await.is_ok() {
-                        stats.healthy.store(true, Ordering::Relaxed);
+                    if !stats.healthy.load(Ordering::Relaxed) {
+                        if clickhouse.probe::<T>().await.is_ok() {
+                            stats.healthy.store(true, Ordering::Relaxed);
+                        }
+                        // Reset only after the probe finishes: a slow probe can
+                        // outlast the interval, and a stale tick would win the
+                        // biased select again before `recv` gets a turn.
+                        tick.reset();
                     }
                 } else {
                     flush(&clickhouse, &mut batch, &stats, &mut flush_stop, false).await?;
@@ -684,6 +697,13 @@ mod tests {
         }
     }
 
+    /// A request the mock received, for asserting on what was sent.
+    #[derive(Clone, Debug)]
+    struct RecordedRequest {
+        query: String,
+        body: String,
+    }
+
     /// A scripted ClickHouse HTTP endpoint: each request pops the next status
     /// from `statuses`, or answers `fallback` once the script runs out.
     #[derive(Clone)]
@@ -693,12 +713,51 @@ mod tests {
         fallback: StatusCode,
         body: String,
         requests: Arc<AtomicUsize>,
+        recorded: Arc<Mutex<Vec<RecordedRequest>>>,
+        /// Requests whose statement contains this text and whose body is empty
+        /// (probes) are delayed by `delay_millis`, to simulate a slow probe.
+        delay_query: Arc<Mutex<Option<String>>>,
+        delay_millis: Arc<AtomicU64>,
+        /// While set, inserts into this table answer `404`, as ClickHouse does
+        /// for a missing table.
+        missing_table: Arc<Mutex<Option<String>>>,
     }
 
-    async fn mock_handler(State(mock): State<MockClickHouse>, _body: String) -> (StatusCode, String) {
+    async fn mock_handler(
+        State(mock): State<MockClickHouse>,
+        axum::extract::RawQuery(query): axum::extract::RawQuery,
+        body: String,
+    ) -> (StatusCode, String) {
         mock.requests.fetch_add(1, Ordering::Relaxed);
+        let statement = report_query(query.as_deref().unwrap_or_default());
+        let is_probe = body.is_empty();
+        mock.recorded.lock().unwrap().push(RecordedRequest {
+            query: statement.clone(),
+            body,
+        });
+        let delay_query = mock.delay_query.lock().unwrap().clone();
+        if is_probe && delay_query.as_deref().is_some_and(|needle| statement.contains(needle)) {
+            tokio::time::sleep(Duration::from_millis(mock.delay_millis.load(Ordering::Relaxed))).await;
+        }
+        let missing_table = mock.missing_table.lock().unwrap().clone();
+        if missing_table
+            .as_deref()
+            .is_some_and(|table| statement.contains(&format!("INSERT INTO {table} ")))
+        {
+            return (StatusCode::NOT_FOUND, String::new());
+        }
         let status = mock.statuses.lock().unwrap().pop_front().unwrap_or(mock.fallback);
         (status, mock.body.clone())
+    }
+
+    /// The `query` parameter of a ClickHouse HTTP request's URL query string.
+    fn report_query(raw: &str) -> String {
+        raw.split('&')
+            .find_map(|pair| {
+                let (key, value) = pair.split_once('=')?;
+                (key == "query").then(|| value.replace('+', " ").replace("%20", " "))
+            })
+            .unwrap_or_default()
     }
 
     async fn mock_clickhouse(statuses: Vec<StatusCode>, fallback: StatusCode, body: &str) -> MockClickHouse {
@@ -710,6 +769,10 @@ mod tests {
             fallback,
             body: body.to_owned(),
             requests: Arc::new(AtomicUsize::new(0)),
+            recorded: Arc::new(Mutex::new(Vec::new())),
+            delay_query: Arc::new(Mutex::new(None)),
+            delay_millis: Arc::new(AtomicU64::new(0)),
+            missing_table: Arc::new(Mutex::new(None)),
         };
         let app = Router::new().route("/", post(mock_handler)).with_state(mock.clone());
         let _server = tokio::spawn(async move {
@@ -992,6 +1055,108 @@ mod tests {
         // No further reports arrive; the periodic backend probe must restore
         // health once ClickHouse answers again.
         wait_until(|| stats.healthy.load(Ordering::Relaxed)).await;
+        drop(sender);
+        stop_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("worker should stop promptly")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_fails_on_missing_table_and_recovers_when_table_accepts_inserts() {
+        let mock = mock_clickhouse(vec![], StatusCode::OK, "").await;
+        *mock.missing_table.lock().unwrap() = Some("test_rows".to_owned());
+        let clickhouse = Arc::new(test_clickhouse(&mock));
+        let stats = stats();
+        let (sender, receiver) = mpsc::channel::<TestRow>(4);
+        let (stop_tx, stop_rx) = stop();
+        let task = tokio::spawn(worker(
+            clickhouse,
+            receiver,
+            stop_rx,
+            WorkerConfig {
+                batch_size: 1,
+                interval: Duration::from_millis(10),
+                stats: WorkerStats {
+                    healthy: stats.healthy.clone(),
+                    inserted: stats.inserted.clone(),
+                    dropped: stats.dropped.clone(),
+                },
+            },
+        ));
+        sender.send(TestRow::good("poisoned")).await.unwrap();
+        wait_until(|| stats.dropped.load(Ordering::Relaxed) == 1).await;
+        assert!(!stats.healthy.load(Ordering::Relaxed));
+        mock.recorded.lock().unwrap().clear();
+        // The table is missing, so the empty INSERT probe answers 404. Health
+        // must stay failed across several probes instead of flipping back.
+        wait_until(|| mock.recorded.lock().unwrap().len() >= 3).await;
+        assert!(!stats.healthy.load(Ordering::Relaxed));
+        assert_eq!(stats.inserted.load(Ordering::Relaxed), 0);
+        // Every probe is the same statement as a real insert, with an empty
+        // body: an unrelated query would pass while the table is missing.
+        let recorded = mock.recorded.lock().unwrap().clone();
+        assert!(!recorded.is_empty());
+        for request in &recorded {
+            assert_eq!(request.query, "INSERT INTO test_rows FORMAT JSONEachRow");
+            assert!(request.body.is_empty(), "{request:?}");
+        }
+        // Once the table accepts writes, the next probe restores readiness
+        // without any further reports.
+        *mock.missing_table.lock().unwrap() = None;
+        wait_until(|| stats.healthy.load(Ordering::Relaxed)).await;
+        assert_eq!(stats.inserted.load(Ordering::Relaxed), 0);
+        drop(sender);
+        stop_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("worker should stop promptly")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn slow_probe_does_not_starve_queued_reports() {
+        // Every request fails, so the table stays unhealthy and each tick
+        // starts a probe, which is delayed far longer than the tick interval.
+        let mock = mock_clickhouse(vec![], StatusCode::BAD_REQUEST, "").await;
+        mock.delay_millis.store(300, Ordering::Relaxed);
+        *mock.delay_query.lock().unwrap() = Some("INSERT INTO test_rows ".to_owned());
+        let clickhouse = Arc::new(test_clickhouse(&mock));
+        let stats = stats();
+        let (sender, receiver) = mpsc::channel::<TestRow>(4);
+        let (stop_tx, stop_rx) = stop();
+        let task = tokio::spawn(worker(
+            clickhouse,
+            receiver,
+            stop_rx,
+            WorkerConfig {
+                batch_size: 1,
+                interval: Duration::from_millis(20),
+                stats: WorkerStats {
+                    healthy: stats.healthy.clone(),
+                    inserted: stats.inserted.clone(),
+                    dropped: stats.dropped.clone(),
+                },
+            },
+        ));
+        sender.send(TestRow::good("poisoned")).await.unwrap();
+        wait_until(|| stats.dropped.load(Ordering::Relaxed) == 1).await;
+        assert!(!stats.healthy.load(Ordering::Relaxed));
+        // Wait until a slow probe is in flight. Without resetting the timer
+        // after the probe, the stale tick wins the biased select and starts
+        // another slow probe before the queued report is ever received.
+        wait_until(|| mock.recorded.lock().unwrap().iter().any(|request| request.body.is_empty())).await;
+        sender.send(TestRow::good("valid")).await.unwrap();
+        // The in-flight probe takes 300ms; the queued report must be handled
+        // right after it, not after another delayed probe.
+        tokio::time::timeout(Duration::from_millis(900), async {
+            wait_until(|| stats.dropped.load(Ordering::Relaxed) == 2).await;
+        })
+        .await
+        .expect("queued report should be received after the slow probe");
         drop(sender);
         stop_tx.send(true).unwrap();
         tokio::time::timeout(Duration::from_secs(5), task)

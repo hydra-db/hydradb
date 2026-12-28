@@ -148,9 +148,13 @@ drop the batch (counted as `dropped` in `/healthz` and logged) so one poisoned
 batch cannot wedge the worker for later valid batches. Further events fill the
 queue, then receive `429`. SIGINT and SIGTERM stop HTTP intake; retry backoff
 aborts on shutdown, and the final drain flush makes at most three attempts per
-batch before dropping it. HTTP requests and the final batch flush share a
-thirty-second shutdown deadline. An unfinished request body cannot keep the
-receiver alive past this deadline. A failed drain exits with an error.
+batch before dropping it. While a table is unhealthy and no rows are buffered,
+the receiver probes it at each interval with an empty `INSERT` into that table,
+which adds no row but fails if the table is missing or `INSERT` is not
+permitted; a successful probe restores readiness without waiting for another
+report. HTTP requests and the final batch flush share a thirty-second shutdown
+deadline. An unfinished request body cannot keep the receiver alive past this
+deadline. A failed drain exits with an error.
 
 Both queues are bounded and live in memory. `202` acknowledges buffering, not a
 durable ClickHouse write. Crashes and exhausted shutdown deadlines can lose
