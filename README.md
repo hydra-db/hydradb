@@ -235,6 +235,14 @@ cannot read your `0600` token or write to `.hydradb`, and the node exits with
 the container is your own user on the host. Change `GRAPH_ADVERTISED_BOLT_ADDR` and
 `GRAPH_BOLT_NODE_ADDRESSES` if clients reach the node by another address.
 
+The same uid `10001` applies if you run without `--user` and mount a Docker or
+Docker Compose named volume at `/data`. New images pre-create `/data` owned by
+`10001:10001`, so Docker seeds an empty named volume with that ownership. If
+you reuse an existing root-owned named volume (or an older image), writes fail
+because `/data` is not writable by uid `10001`. Either fix ownership of the
+volume to `10001:10001` or, as a workaround in Docker Compose, run the service
+with `user: "0:0"`.
+
 The image also ships `graph-indexer` and `falkor-dump-import` (use
 `--entrypoint`), and is built with the DataFusion engine and OTLP export. It runs
 the experimental Cypher engine by default; pass `-e GRAPH_CYPHER_ENGINE=legacy`

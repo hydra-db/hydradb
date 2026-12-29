@@ -22,6 +22,8 @@ pub enum GraphError {
     AtomicVertexDeleteConflict,
     #[error("durability of committed storage sequence {sequence} is unknown: {message}")]
     DurabilityUnknown { sequence: StorageSequence, message: String },
+    #[error("local store directory {path} is not writable: {reason}")]
+    StorePathNotWritable { path: String, reason: String },
     #[error("{operation} requires await_durable_writes=true: {reason}")]
     UnsafeDurabilityConfig { operation: &'static str, reason: String },
     #[error(
@@ -413,10 +415,12 @@ impl GraphError {
 
             // Both are a refusal to act on how this process was configured, not
             // a failure of the operation itself: one rejects an unsafe
-            // durability setting, the other a write to a shard opened read-only.
-            Self::UnsafeDurabilityConfig { .. } | Self::RoutedWriterConfigMismatch { .. } | Self::ReadOnlyShardStorage => {
-                Self::CLASS_CONFIG
-            }
+            // durability setting, one an unwritable local store path, and the
+            // other a write to a shard opened read-only.
+            Self::UnsafeDurabilityConfig { .. }
+            | Self::RoutedWriterConfigMismatch { .. }
+            | Self::StorePathNotWritable { .. }
+            | Self::ReadOnlyShardStorage => Self::CLASS_CONFIG,
 
             Self::Slate(error) if matches!(error.kind(), slatedb::ErrorKind::Closed(slatedb::CloseReason::Fenced)) => Self::CLASS_FENCING,
 
