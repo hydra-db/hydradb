@@ -355,7 +355,7 @@ impl<P: Placement> ProxyHttp for HttpProxy<P> {
         Ok(false)
     }
 
-    async fn upstream_peer(&self, _session: &mut Session, ctx: &mut RequestCtx) -> Result<Box<HttpPeer>> {
+    async fn upstream_peer(&self, session: &mut Session, ctx: &mut RequestCtx) -> Result<Box<HttpPeer>> {
         // Target and address under a short guard: no reference taken on the
         // snapshot, nothing held across the awaits below.
         let (target, address) = {
@@ -411,11 +411,24 @@ impl<P: Placement> ProxyHttp for HttpProxy<P> {
             Err(address) => {
                 let socket = match address.parse::<std::net::SocketAddr>() {
                     Ok(socket) => socket,
-                    Err(_) => tokio::net::lookup_host(address.as_str())
-                        .await
-                        .ok()
-                        .and_then(|mut addresses| addresses.next())
-                        .ok_or_else(|| Error::explain(ErrorType::ConnectNoRoute, format!("cannot resolve {address}")))?,
+                    Err(_) => {
+                        let resolved = tokio::net::lookup_host(address.as_str()).await.ok();
+                        match resolved.and_then(|mut addresses| addresses.next()) {
+                            Some(socket) => socket,
+                            // pingora calls `fail_to_connect` only for a peer
+                            // it was given, so a name that does not resolve is
+                            // recorded and retried here, as the connect
+                            // failure it is.
+                            None => {
+                                ctx.target = Some(target);
+                                self.record(ctx, RouteOutcome::ConnectFailed);
+                                let retry = !session.as_ref().retry_buffer_truncated() && self.decide(ctx, Outcome::ConnectFailed);
+                                let mut error = Error::explain(ErrorType::ConnectNoRoute, format!("cannot resolve {address}"));
+                                error.set_retry(retry);
+                                return Err(error);
+                            }
+                        }
+                    }
                 };
                 self.resolved.insert(&target, &address, socket);
                 socket
@@ -504,6 +517,7 @@ impl<P: Placement> ProxyHttp for HttpProxy<P> {
 
 #[cfg(test)]
 mod tests {
+    use hydradb_proxy_core::RouterConfig;
     use hydradb_proxy_types::{NodeInfo, Roles};
 
     use super::*;
@@ -550,5 +564,70 @@ mod tests {
     fn an_unrouted_request_moves_on_from_a_node_that_left_the_fleet() {
         let snapshot = fleet(&[("node-0", true), ("node-2", true)]);
         assert_eq!(target(&snapshot, Some("node-1")).as_deref(), Some("node-2"));
+    }
+
+    /// A client connection with nothing on it: choosing a peer reads none.
+    fn session() -> Session {
+        Session::new_h1(Box::new(tokio::io::duplex(64).0))
+    }
+
+    /// A proxy whose node-0 has a name that never resolves (RFC 6761).
+    fn proxy_with_an_unresolvable_node() -> HttpProxy<RendezvousPlacement> {
+        let mut snapshot = fleet(&[("node-0", true), ("node-1", true)]);
+        snapshot.nodes[0].http_addr = Some("node-0.invalid:8443".into());
+        snapshot.nodes[1].http_addr = Some("127.0.0.1:8443".into());
+        let (router, _writer) = Router::new(Arc::new(snapshot), RendezvousPlacement, RouterConfig::default());
+        HttpProxy::new(router, HttpConfig::default())
+    }
+
+    fn routed(access: Access, candidates: &[&str]) -> RequestCtx {
+        RequestCtx {
+            operation: Some(Operation {
+                access,
+                protocol: Protocol::Http,
+            }),
+            candidates: candidates.iter().map(NodeId::new).collect(),
+            ..RequestCtx::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_moves_on_from_a_node_whose_name_does_not_resolve() {
+        let proxy = proxy_with_an_unresolvable_node();
+        let mut ctx = routed(Access::Read, &["node-0", "node-1"]);
+        let error = proxy.upstream_peer(&mut session(), &mut ctx).await.unwrap_err();
+        assert!(error.retry(), "{error}");
+        proxy.upstream_peer(&mut session(), &mut ctx).await.unwrap();
+        assert_eq!(ctx.target, Some(NodeId::new("node-1")));
+        let metrics = proxy.router.render_metrics();
+        assert!(
+            metrics.contains(r#"attempts_total{access="read",node="node-0",outcome="connect_failed",protocol="http"} 1"#),
+            "{metrics}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unrouted_request_moves_on_from_a_node_whose_name_does_not_resolve() {
+        let proxy = proxy_with_an_unresolvable_node();
+        let mut ctx = RequestCtx::default();
+        let error = proxy.upstream_peer(&mut session(), &mut ctx).await.unwrap_err();
+        assert!(error.retry(), "{error}");
+        proxy.upstream_peer(&mut session(), &mut ctx).await.unwrap();
+        assert_eq!(ctx.target, Some(NodeId::new("node-1")));
+    }
+
+    #[tokio::test]
+    async fn a_write_stays_at_an_owner_whose_name_does_not_resolve() {
+        let proxy = proxy_with_an_unresolvable_node();
+        let mut ctx = routed(Access::Write, &["node-0"]);
+        for attempt in 1..=proxy.router.config().retry.max_attempts {
+            let error = proxy.upstream_peer(&mut session(), &mut ctx).await.unwrap_err();
+            assert_eq!(ctx.target, Some(NodeId::new("node-0")));
+            assert_eq!(
+                error.retry(),
+                attempt < proxy.router.config().retry.max_attempts,
+                "attempt {attempt}"
+            );
+        }
     }
 }
