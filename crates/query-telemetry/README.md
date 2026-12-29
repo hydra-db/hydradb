@@ -142,7 +142,7 @@ five seconds for pending reports to drain.
 
 The receiver flushes on batch size or interval. A failed ClickHouse insert is
 classified by whether retrying the same batch can succeed: transport errors,
-HTTP 429 and 5xx keep the batch and retry with backoff, up to ten seconds
+HTTP 408, 429 and 5xx keep the batch and retry with backoff, up to ten seconds
 between attempts, while other 4xx responses and rows that cannot be serialized
 drop the batch (counted as `dropped` in `/healthz` and logged) so one poisoned
 batch cannot wedge the worker for later valid batches. Further events fill the
