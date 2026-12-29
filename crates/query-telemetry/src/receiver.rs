@@ -122,10 +122,12 @@ struct ClickHouse {
 }
 
 /// A ClickHouse request failure, classified by whether retrying the same
-/// batch can succeed. Transport errors, HTTP 429 and 5xx are retryable;
-/// other 4xx responses and local serialization failures are not — the same
-/// batch would fail the same way, so the worker drops it (counted in
-/// [`WorkerStats::dropped`]) instead of wedging on it forever.
+/// batch can succeed. Transport errors and HTTP 408, 429 and 5xx are
+/// retryable — 408 despite being 4xx, because it reports a timeout on the
+/// request, not a rejection of it. Other 4xx responses and local
+/// serialization failures are not — the same batch would fail the same way,
+/// so the worker drops it (counted in [`WorkerStats::dropped`]) instead of
+/// wedging on it forever.
 #[derive(Debug)]
 struct ClickHouseError {
     message: String,
@@ -214,7 +216,7 @@ impl ClickHouse {
             let status = response.status();
             return Err(ClickHouseError {
                 message: format!("ClickHouse returned HTTP {status}"),
-                retryable: status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error(),
+                retryable: status == StatusCode::REQUEST_TIMEOUT || status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error(),
             });
         }
         // A successful INSERT/DDL has an empty body. Check it too: an HTTP 200
@@ -866,6 +868,23 @@ mod tests {
         assert!(stats.healthy.load(Ordering::Relaxed));
     }
 
+    /// HTTP 408 is a temporary timeout, not a rejection: like 429 and 5xx it
+    /// must retry the same batch instead of dropping it.
+    #[tokio::test]
+    async fn request_timeout_408_is_retried_and_batch_not_dropped() {
+        let mock = mock_clickhouse(vec![StatusCode::REQUEST_TIMEOUT], StatusCode::OK, "").await;
+        let clickhouse = test_clickhouse(&mock);
+        let stats = stats();
+        let (_stop_tx, mut stop_rx) = stop();
+        let mut batch = vec![TestRow::good("a"), TestRow::good("b")];
+        flush(&clickhouse, &mut batch, &stats, &mut stop_rx, false).await.unwrap();
+        assert!(batch.is_empty());
+        assert_eq!(stats.inserted.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.dropped.load(Ordering::Relaxed), 0);
+        assert!(stats.healthy.load(Ordering::Relaxed));
+        assert_eq!(mock.requests.load(Ordering::Relaxed), 2);
+    }
+
     #[tokio::test]
     async fn shutdown_aborts_retry_backoff_and_retains_batch() {
         let mock = mock_clickhouse(vec![], StatusCode::INTERNAL_SERVER_ERROR, "").await;
@@ -911,6 +930,7 @@ mod tests {
         for (status, retryable) in [
             (StatusCode::BAD_REQUEST, false),
             (StatusCode::NOT_FOUND, false),
+            (StatusCode::REQUEST_TIMEOUT, true),
             (StatusCode::FOUND, false),
             (StatusCode::TOO_MANY_REQUESTS, true),
             (StatusCode::INTERNAL_SERVER_ERROR, true),
