@@ -2384,4 +2384,55 @@ mod ndjson_tests {
         assert!(next_page.page.next_cursor.is_some());
         drop(body_stream);
     }
+
+    #[tokio::test]
+    async fn parameterized_gds_ndjson_stream_completes_under_tight_max_query_bytes() {
+        let authorizer = StaticQueryTransportScopeAuthorizer::new()
+            .with_bearer_grant("http-secret", QueryTransportScopeGrant::read_graph(test_scope()))
+            .unwrap();
+        let service = ClientQueryService::new(
+            Arc::new(NdjsonTestClient::simple()),
+            ClientQueryServiceConfig::default()
+                .with_required_bearer_token("http-secret")
+                .with_scope_authorizer(Arc::new(authorizer))
+                .with_max_query_bytes(64)
+                .with_max_page_size(8)
+                .with_server_cursor_limits(1, 1 << 20, 60_000),
+        )
+        .unwrap();
+        let session = authenticate(&service);
+        let request = parameterized_gds_request("http-gds-tight-limit");
+        assert!(request.query.len() <= 64);
+
+        let first_page = service.execute_page(&session, request.clone(), None, 1).await.unwrap();
+        assert!(first_page.page.next_cursor.is_some());
+
+        let response = ndjson_response(
+            service.clone(),
+            session.clone(),
+            request,
+            1,
+            first_page,
+            Instant::now() + Duration::from_secs(1),
+            1_000,
+        )
+        .unwrap();
+        let mut body_stream = response.into_body().into_data_stream();
+
+        let mut rows = 0;
+        let mut saw_summary = false;
+        while let Some(chunk) = body_stream.next().await {
+            let text = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
+            for line in text.lines() {
+                assert!(!line.contains("resource_exhausted"), "unexpected error line: {line}");
+                if line.contains("\"type\":\"row\"") {
+                    rows += 1;
+                } else if line.contains("\"type\":\"summary\"") {
+                    saw_summary = true;
+                }
+            }
+        }
+        assert_eq!(rows, 2);
+        assert!(saw_summary, "stream must finish with a summary line");
+    }
 }
