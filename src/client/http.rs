@@ -1516,6 +1516,8 @@ struct NdjsonQueryState {
     service: ClientQueryService,
     session: ClientQuerySession,
     request: ClientQueryRequest,
+    /// Normalized request matching what `ClientQueryService` stored on the cursor.
+    cursor_request: ClientQueryRequest,
     page_size: usize,
     next_cursor: Option<QueryCursorToken>,
     deadline: Instant,
@@ -1532,7 +1534,10 @@ impl NdjsonQueryState {
         let Some(cursor) = self.next_cursor else {
             return;
         };
-        let _ = self.service.release_server_cursor(&self.session, &self.request, cursor).await;
+        let _ = self
+            .service
+            .release_server_cursor(&self.session, &self.cursor_request, cursor)
+            .await;
         self.next_cursor = None;
     }
 }
@@ -1544,7 +1549,7 @@ impl Drop for NdjsonQueryState {
         };
         let service = self.service.clone();
         let session = self.session.clone();
-        let request = self.request.clone();
+        let request = self.cursor_request.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let _ = service.release_server_cursor(&session, &request, cursor).await;
@@ -1562,12 +1567,14 @@ fn ndjson_response(
     deadline: Instant,
     runtime_limit_ms: u64,
 ) -> Result<Response> {
-    super::service::bind_gds_call_parameters(&mut request)?;
     request.read_epoch = first_page.read_epoch;
+    let mut cursor_request = request.clone();
+    super::service::bind_gds_call_parameters(&mut cursor_request)?;
     let mut state = NdjsonQueryState {
         service,
         session,
         request,
+        cursor_request,
         page_size,
         next_cursor: first_page.page.next_cursor,
         deadline,
