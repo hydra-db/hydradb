@@ -247,7 +247,7 @@ docker run --rm -v <volume>:/data --user 0:0 --entrypoint chown \
   ghcr.io/hydra-db/hydradb:latest -R 10001:10001 /data
 ```
 
-Then start the node as before. Do not run the node itself as root.
+Then start the node as before.
 
 The image also ships `graph-indexer` and `falkor-dump-import` (use
 `--entrypoint`), and is built with the DataFusion engine and OTLP export. It runs
