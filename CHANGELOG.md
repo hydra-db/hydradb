@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Docker quickstart on Linux without sudo.** The README `docker run` now
+  runs the node as your own user with one `.hydradb` mount, so it can read the
+  `0600` token and you can delete everything it writes. The README also shows
+  how to stop and remove it, and what the anonymous usage report sends and how
+  to turn it off.
+- **Source prerequisites.** The README lists LAGraph, a path without `sudo`,
+  and the `*_LIB_DIR` overrides. `just native-check` names each missing
+  library (now also LAGraph) and its fix.
+- **Clearer CREATE and count errors.** A `CREATE` or `MERGE` node without an
+  integer `id` now says that it needs an integer `id` property and shows an
+  example. A bare variable in an expression, such as `WHERE n = 1`, names
+  the variable instead of listing literal forms.
+- **License metadata.** `LICENSE` is the plain ELv2 text, and the image label
+  `org.opencontainers.image.licenses` is `Elastic-2.0`, not `NOASSERTION`.
+
 ## [0.6.0] - 2026-12-14
 
 ### Added
@@ -71,6 +88,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PutMode::Update not yet implemented by LocalFileSystem`, also after more
   restarts. The local store now does conditional updates itself, so the new
   process takes over the expired lease and writes continue (#318).
+- **Bearer-token comparison no longer leaks token length.** The node's mutating
+  control routes and the indexer's wake endpoint now hash both the supplied and
+  configured tokens with SHA-256 before the constant-time comparison, matching
+  the query transport's auth path. The previous raw byte comparison
+  short-circuited on a length mismatch and so leaked the configured token's
+  length through timing
+  ([#316](https://github.com/hydra-db/hydradb/issues/316)).
 
 ## [0.5.0] - 2026-11-18
 

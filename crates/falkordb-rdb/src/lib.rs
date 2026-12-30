@@ -1139,7 +1139,29 @@ fn read_entities(stream: &mut TaggedStream, count: u64, attributes: &[Arc<str>],
     Ok(())
 }
 
+/// The maximum depth of nested `SI_ARRAY` / `SI_MAP` properties the decoder
+/// follows. FalkorDB encodes a nested property by recursion and `read_value`
+/// recurses once per level. A level costs roughly 2 KiB of stack (`PropertyValue`
+/// is a wide enum), so a property nested past ~1000 levels — only tens of KiB on
+/// the wire — overflows the import workers' 2 MiB stack and aborts the whole
+/// import with a SIGABRT that `falkor-dump-import` cannot turn into a
+/// `DecodeError` (#303). The cap keeps decoding well inside that stack and stays
+/// far above any real property; a deeper one is rejected like every other
+/// malformed-dump case.
+const MAX_PROPERTY_DEPTH: usize = 128;
+
 fn read_value(stream: &mut TaggedStream) -> Result<PropertyValue> {
+    read_value_at_depth(stream, 0)
+}
+
+fn read_value_at_depth(stream: &mut TaggedStream, depth: usize) -> Result<PropertyValue> {
+    if depth > MAX_PROPERTY_DEPTH {
+        return invalid(
+            "property",
+            stream.offset(),
+            format!("property nesting exceeds the maximum depth of {MAX_PROPERTY_DEPTH}"),
+        );
+    }
     let value_type = stream.unsigned()?;
     match value_type {
         SI_BOOL => Ok(PropertyValue::Bool(stream.signed()? != 0)),
@@ -1163,7 +1185,7 @@ fn read_value(stream: &mut TaggedStream) -> Result<PropertyValue> {
             let count = stream.metadata_count(declared, 9, "array length")?;
             let mut values = allocated_vec(count, "property array", stream.offset())?;
             for _ in 0..count {
-                values.push(read_value(stream)?);
+                values.push(read_value_at_depth(stream, depth + 1)?);
             }
             Ok(PropertyValue::Array(values))
         }
@@ -1199,7 +1221,7 @@ fn read_value(stream: &mut TaggedStream) -> Result<PropertyValue> {
             let count = stream.metadata_count(declared, 19, "map length")?;
             let mut values = BTreeMap::new();
             for _ in 0..count {
-                values.insert(stream.c_string()?, read_value(stream)?);
+                values.insert(stream.c_string()?, read_value_at_depth(stream, depth + 1)?);
             }
             Ok(PropertyValue::Map(values))
         }
@@ -1942,5 +1964,60 @@ mod tests {
         let error = rejection(&dense_matrix(4, 2, 2, 1, &[1, 0, 0]));
         assert!(error.contains("bitmap"), "{error}");
         assert_eq!(cells(&dense_matrix(4, 2, 2, 2, &[0, 1, 1, 0])), [(0, 1), (1, 0)]);
+    }
+
+    fn unsigned(out: &mut Vec<u8>, value: u64) {
+        out.push(4);
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    #[test]
+    fn deeply_nested_property_is_rejected() {
+        let mut chunk = Vec::new();
+        for _ in 0..200_000 {
+            unsigned(&mut chunk, SI_ARRAY);
+            unsigned(&mut chunk, 1);
+        }
+        unsigned(&mut chunk, SI_NULL);
+        // The import workers decode on threads with the default 2 MiB stack, so
+        // the test does the same: before the depth cap this overflowed and
+        // aborted the process instead of returning an error.
+        let rejected = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || read_value(&mut TaggedStream::new(vec![chunk])).is_err())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(rejected);
+    }
+
+    #[test]
+    fn nesting_at_the_cap_decodes_but_just_past_it_is_rejected() {
+        fn nested_arrays(levels: usize) -> Vec<u8> {
+            let mut chunk = Vec::new();
+            for _ in 0..levels {
+                unsigned(&mut chunk, SI_ARRAY);
+                unsigned(&mut chunk, 1);
+            }
+            unsigned(&mut chunk, SI_NULL);
+            chunk
+        }
+
+        // Decoding at the cap must fit the import workers' 2 MiB stack.
+        let at_cap = nested_arrays(MAX_PROPERTY_DEPTH);
+        let decoded_at_cap = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || read_value(&mut TaggedStream::new(vec![at_cap])).is_ok())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(decoded_at_cap);
+
+        let past_cap = nested_arrays(MAX_PROPERTY_DEPTH + 1);
+        let error = read_value(&mut TaggedStream::new(vec![past_cap])).unwrap_err();
+        assert!(
+            matches!(&error, DecodeError::Invalid { message, .. } if message.contains("maximum depth")),
+            "{error:?}"
+        );
     }
 }

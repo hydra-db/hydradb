@@ -3578,14 +3578,8 @@ fn lower_simple_merge(merge_clause: *const AstNode, parameters: &LoweringContext
                 "MERGE does not support variable-length relationships in Query engine",
             );
         }
-        let src = edge
-            .src
-            .id
-            .ok_or_else(|| unsupported_value(QueryFailureReason::Mutation, "MERGE requires source id"))?;
-        let dst = edge
-            .dst
-            .id
-            .ok_or_else(|| unsupported_value(QueryFailureReason::Mutation, "MERGE requires destination id"))?;
+        let src = edge.src.id.ok_or_else(|| missing_endpoint_id("MERGE", "source"))?;
+        let dst = edge.dst.id.ok_or_else(|| missing_endpoint_id("MERGE", "destination"))?;
         let edge_metadata = edge_metadata_from_edge_pattern(&edge);
         Ok(ParsedMutationQuery {
             patterns: Vec::new(),
@@ -3629,14 +3623,8 @@ fn lower_create_mutations(create_clause: *const AstNode, parameters: &LoweringCo
                     "CREATE does not support variable-length relationships in Query engine",
                 );
             }
-            let src = edge
-                .src
-                .id
-                .ok_or_else(|| unsupported_value(QueryFailureReason::Mutation, "CREATE requires source id"))?;
-            let dst = edge
-                .dst
-                .id
-                .ok_or_else(|| unsupported_value(QueryFailureReason::Mutation, "CREATE requires destination id"))?;
+            let src = edge.src.id.ok_or_else(|| missing_endpoint_id("CREATE", "source"))?;
+            let dst = edge.dst.id.ok_or_else(|| missing_endpoint_id("CREATE", "destination"))?;
             actions.push(RowMutationAction::CreateEdge {
                 edge_type: edge.edge_type.clone(),
                 src,
@@ -3657,6 +3645,22 @@ fn lower_create_mutations(create_clause: *const AstNode, parameters: &LoweringCo
     }
 }
 
+/// The refusal for a `CREATE` or `MERGE` relationship pattern whose `end`
+/// (`source` or `destination`) node has no integer `id`. The id is the node's
+/// identity, so the message names the property and shows a pattern that works.
+fn missing_endpoint_id(clause: &str, end: &str) -> GraphError {
+    unsupported_value(
+        QueryFailureReason::Mutation,
+        format!(
+            "{clause} requires an integer id property on the {end} node, for example {clause} (:Person {{id: 1}})-[:KNOWS]->(:Person {{id: 2}})"
+        ),
+    )
+}
+
+/// The refusal for a standalone `CREATE` node pattern with no integer `id`.
+const STANDALONE_NODE_ID_REQUIRED: &str =
+    "CREATE of a standalone node requires an integer id property, for example CREATE (:Person {id: 1, name: 'Ada'})";
+
 /// Lower one standalone node pattern of a `CREATE`.
 ///
 /// The node must carry an integer `id`, as every node in a Query engine
@@ -3667,7 +3671,7 @@ fn lower_create_vertex(path: *const AstNode, parameters: &LoweringContext<'_>) -
         let pattern = lower_create_node_pattern(node, parameters)?;
         let vertex = pattern
             .id
-            .ok_or_else(|| unsupported_value(QueryFailureReason::Mutation, "CREATE of a standalone node requires an integer id"))?;
+            .ok_or_else(|| unsupported_value(QueryFailureReason::Mutation, STANDALONE_NODE_ID_REQUIRED))?;
         Ok(RowMutationAction::CreateVertex {
             vertex,
             metadata: vertex_metadata_from_node_pattern(&pattern),
@@ -4351,6 +4355,17 @@ fn lower_row_expression(expression: *const AstNode, parameters: &LoweringContext
     }
     if is_instance(expression, AstKind::Null) {
         return Ok(RowExpression::Null);
+    }
+    // A bare variable such as the `n` in `WHERE n = 1`. Without this check it
+    // falls through to the literal parser and is refused with the list of
+    // literal forms, which does not say what is wrong. (`count(n)` on a bound
+    // variable is lowered as an aggregate before it gets here.)
+    if is_instance(expression, AstKind::Identifier) {
+        let name = identifier_name(expression)?;
+        return unsupported(
+            QueryFailureReason::Pattern,
+            format!("variable `{name}` cannot be used here; use a property such as {name}.id, or count(*) to count rows"),
+        );
     }
     Ok(RowExpression::Literal(scalar_property_value(expression, parameters)?))
 }
@@ -5630,6 +5645,65 @@ mod tests {
         assert_eq!(union_arms("MATCH (n {id: 1}) RETURN n.// comment\nunion"), None);
         assert_eq!(union_arms("MATCH (n:/* comment */union) RETURN n.id"), None);
         assert_eq!(union_arms("MATCH (n {id: 1}) RETURN $/* comment */union"), None);
+    }
+
+    fn mutation_error(query: &str) -> String {
+        parse_opencypher_mutation_query_with_parameters(query, &BTreeMap::new())
+            .expect_err("query is refused")
+            .to_string()
+    }
+
+    #[test]
+    fn create_without_node_id_names_the_id_property_and_shows_an_example() {
+        assert_eq!(
+            mutation_error("CREATE (:Person {name: 'Ada'})-[:WORKS_AT]->(:Company {id: 10})"),
+            "OpenCypher query is not supported yet: CREATE requires an integer id property on the source node, \
+             for example CREATE (:Person {id: 1})-[:KNOWS]->(:Person {id: 2})"
+        );
+        assert_eq!(
+            mutation_error("CREATE (:Person {id: 1})-[:WORKS_AT]->(:Company {name: 'Acme'})"),
+            "OpenCypher query is not supported yet: CREATE requires an integer id property on the destination node, \
+             for example CREATE (:Person {id: 1})-[:KNOWS]->(:Person {id: 2})"
+        );
+        assert_eq!(
+            mutation_error("CREATE (:Person {name: 'Ada'})"),
+            "OpenCypher query is not supported yet: CREATE of a standalone node requires an integer id property, \
+             for example CREATE (:Person {id: 1, name: 'Ada'})"
+        );
+    }
+
+    #[test]
+    fn merge_without_node_id_names_the_id_property() {
+        assert!(
+            mutation_error("MERGE (:Person {name: 'Ada'})-[:KNOWS]->(:Person {id: 2})").ends_with(
+                "MERGE requires an integer id property on the source node, for example MERGE (:Person {id: 1})-[:KNOWS]->(:Person {id: 2})"
+            )
+        );
+        assert!(mutation_error("MERGE (:Person {id: 1})-[:KNOWS]->(:Person {name: 'Bob'})")
+            .contains("MERGE requires an integer id property on the destination node"));
+    }
+
+    #[test]
+    fn create_with_node_ids_still_lowers() {
+        let parsed = parse_opencypher_mutation_query_with_parameters(
+            "CREATE (:Person {id: 1, name: 'Ada'})-[:WORKS_AT]->(:Company {id: 10, name: 'Acme'})",
+            &BTreeMap::new(),
+        )
+        .expect("query lowers")
+        .expect("query is a mutation");
+        assert_eq!(parsed.actions.len(), 1);
+    }
+
+    #[test]
+    fn bare_variable_in_a_comparison_names_the_variable() {
+        let error = parse_opencypher_row_query("MATCH (n:Person) WHERE n = 1 RETURN n.id")
+            .expect_err("a bare variable in a comparison is refused")
+            .to_string();
+        assert_eq!(
+            error,
+            "OpenCypher query is not supported yet: variable `n` cannot be used here; use a property such as n.id, \
+             or count(*) to count rows"
+        );
     }
 
     #[test]

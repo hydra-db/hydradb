@@ -7,6 +7,47 @@
 [![Benchmarks](https://img.shields.io/badge/benchmarks-live-brightgreen.svg)](https://hydra-db.github.io/benchmark/)
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/HcBKJHXmnu)
 
+## Which HydraDB do you want?
+
+| | Hosted HydraDB | Graph engine (this repository) |
+|---|---|---|
+| Use it for | Memory and document search in an app or coding agent | Running an OpenCypher graph database yourself |
+| Account needed | No. Start on a claimable database and claim it later to keep it | No |
+| You need | Node.js 18+ | Docker, or Rust to build from source |
+| Start | `npx -y @hydradb/setup@latest init -y --agent generic --claimable --email <address>` | [Run with Docker](#run-with-docker) |
+
+"Set up HydraDB" on its own can mean either one, so a coding agent should offer
+both and let the person choose.
+
+### Start with hosted HydraDB
+
+Run this in your project's folder. `--agent` also takes `claude-code`, `codex`,
+`cursor`, `vscode`, `gemini` and others. Use your own email address, because only
+you can claim the database:
+
+```bash
+npx -y @hydradb/setup@latest init -y --agent generic --claimable --email <address>
+npx -y @hydradb/setup@latest doctor   # stores a test note and finds it again
+```
+
+- **What it makes:** a **claimable database** on HydraDB's cloud, with $25 of
+  usage. Its key goes in your env file. The tool also installs the HydraDB SDK
+  and adds HydraDB instructions for your agent.
+- **What is sent:** the database's name, a random ID for this computer, the
+  `--agent` name, and the email address. After that, only what you add to the
+  database and the searches you run.
+- **Keeping it:** setup prints a claim link, and HydraDB emails it to you. Open it
+  and sign in with that address, and the database is yours, with the same data
+  and key.
+- **If nobody claims it:** it is deleted with its data after 3 days.
+- **Already have an account?** Use `--account` instead of `--claimable --email <address>`.
+- **Restricted network?** Allow `registry.npmjs.org` and `api.hydradb.com`.
+
+The tool is [open source](https://github.com/hydra-db/hydradb-setup), and the
+[full guide](https://docs.hydradb.com/get-started/prompt.md) covers the rest.
+
+## The graph engine
+
 HydraDB is an object-store-native distributed graph database written in Rust.
 It pairs durable graph storage on SlateDB with snapshot-consistent OpenCypher
 queries, GraphBLAS traversal, Neo4j-compatible Bolt, and an HTTPS query API.
@@ -18,6 +59,52 @@ HydraDB is source-available under the [Elastic License 2.0 (ELv2)](LICENSE).
 
 Join the community on [Discord](https://discord.gg/HcBKJHXmnu). Contributions
 start with an approved issue; see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+HydraDB is an object storage graph database: a graph database on S3-compatible
+object storage.
+
+**Links:** [hydradb.com](https://hydradb.com) ·
+[docs.hydradb.com](https://docs.hydradb.com) ·
+[benchmarks](https://hydra-db.github.io/benchmark/) ·
+[GitHub](https://github.com/hydra-db/hydradb)
+
+## What HydraDB is
+
+HydraDB stores vertices, labels, typed relationships, and properties on both,
+and queries them with a practical OpenCypher subset. Clients connect with
+Bolt 5.x drivers or the typed JSON and streaming NDJSON HTTP API. Traversal can
+use SuiteSparse GraphBLAS on a pinned snapshot.
+
+## How HydraDB stores a graph on S3
+
+The durable graph lives in S3-compatible object storage. SlateDB holds the WAL,
+manifests, and SSTs; writer leases and immutable CSC index generations sit in
+the same object store. Graph records are SlateDB keys, not one object per vertex
+or edge. `graph-node` and `graph-indexer` keep only a disposable cache in memory
+and on local SSD. See [architecture.md](architecture.md).
+
+## Quickstart
+
+This runs the graph engine yourself. For the hosted service, see
+[Start with hosted HydraDB](#start-with-hosted-hydradb).
+
+Run the published image, `ghcr.io/hydra-db/hydradb`, with the commands in
+[Run with Docker](#run-with-docker), or build from source and
+[run a local node](#run-a-local-node). A local development node listens on Bolt
+`127.0.0.1:7687`, HTTP `127.0.0.1:8443`, and admin `127.0.0.1:9090`.
+
+## HydraDB at a glance
+
+| Property | Value |
+|---|---|
+| Product | Object-store-native distributed graph database written in Rust |
+| Durable storage | S3-compatible object storage via SlateDB |
+| Compute | `graph-node` and `graph-indexer`, with disposable memory and SSD cache |
+| Queries | Practical OpenCypher subset, plus `algo.SPpaths`, `algo.SSpaths`, `algo.MSpaths`, `algo.degree` |
+| Clients | Bolt 5.x drivers; JSON and streaming NDJSON over HTTP |
+| Reads | One pinned SlateDB snapshot per query |
+| License | Source-available, Elastic License 2.0 (ELv2) |
+| Source build | Rust 1.99+ |
 
 ## Why HydraDB
 
@@ -91,29 +178,49 @@ is `graph-node`. Use `0.5.0` or later: a `0.4.x` node can abort with
 plaintext development node on a local directory:
 
 ```bash
-mkdir -p .hydradb/store
+mkdir -p .hydradb/store .hydradb/cache
 printf '%s\n' 'local-development-token-32-bytes' > .hydradb/auth-token
 chmod 600 .hydradb/auth-token
 
-docker run -d --name hydradb \
+docker run -d --name hydradb --user "$(id -u):$(id -g)" \
   -p 127.0.0.1:7687:7687 -p 127.0.0.1:8443:8443 -p 127.0.0.1:9090:9090 \
-  -v "$PWD/.hydradb/store:/data" \
-  -v "$PWD/.hydradb/auth-token:/run/secrets/auth-token:ro" \
-  -e CLOUD_PROVIDER=local -e LOCAL_PATH=/data \
+  -v "$PWD/.hydradb:/hydradb" \
+  -e CLOUD_PROVIDER=local -e LOCAL_PATH=/hydradb/store \
+  -e GRAPH_DATA_CACHE_DIR=/hydradb/cache \
   -e GRAPH_NAMESPACE=default -e GRAPH_ID=default \
   -e GRAPH_CELL_ID=cell-0 -e GRAPH_CELLS=cell-0 -e GRAPH_NODE_ID=node-0 \
   -e GRAPH_ADVERTISED_BOLT_ADDR=127.0.0.1:7687 \
   -e GRAPH_BOLT_NODE_ADDRESSES=node-0=127.0.0.1:7687 \
-  -e GRAPH_AUTH_TOKEN_FILE=/run/secrets/auth-token -e GRAPH_ALLOW_PLAINTEXT=true \
+  -e GRAPH_AUTH_TOKEN_FILE=/hydradb/auth-token -e GRAPH_ALLOW_PLAINTEXT=true \
   ghcr.io/hydra-db/hydradb:latest
 
-curl -fsS http://127.0.0.1:9090/readyz && echo READY
+for i in $(seq 30); do curl -fsS http://127.0.0.1:9090/readyz >/dev/null 2>&1 && break; sleep 1; done
+curl -fsS http://127.0.0.1:9090/readyz >/dev/null && echo READY || docker logs hydradb
 ```
 
-Ports, token, and namespace match [Run a local node](#run-a-local-node), so its
-Bolt example works unchanged. Bolt clients use any non-empty username and the
-token as the password. The graph persists in `.hydradb/store` across
-`docker rm`; delete the directory to start over.
+The node runs as your own user (`--user`), so it can read the `0600` token,
+and every file it writes in `.hydradb` belongs to you. No `sudo` or `chown` is
+necessary. Ports, token, and namespace match
+[Run a local node](#run-a-local-node), so its `curl` examples work unchanged.
+Bolt clients use any non-empty username and the token as the password. The
+graph persists in `.hydradb/store` across `docker rm`.
+
+To stop the node and remove everything it created:
+
+```bash
+docker rm -f hydradb
+rm -rf .hydradb
+docker image rm ghcr.io/hydra-db/hydradb:latest   # optional: the image too
+```
+
+An older version of this recipe ran the node as uid `10001`, so its
+`.hydradb/store` belongs to that uid and `rm` fails with `Permission denied`.
+Delete it through the image (root in the container) before `rm -rf .hydradb`:
+
+```bash
+docker run --rm -v "$PWD/.hydradb:/hydradb" --user 0:0 --entrypoint rm \
+  ghcr.io/hydra-db/hydradb:latest -rf /hydradb/store
+```
 
 The token is readable only by its owner, and the ports are published on
 loopback only, so nothing outside this machine can reach the node. This recipe
@@ -122,17 +229,25 @@ generate a unique random value, keep it out of docs and shell history, deliver
 it through a secret manager, and turn TLS back on by dropping
 `GRAPH_ALLOW_PLAINTEXT`.
 
-The container runs as uid `10001`. Docker Desktop maps bind-mount ownership for
-you. On Linux, hand both mounts to that uid first, or the node exits with
-`Permission denied` on the store or the `0600` token:
+Keep `--user`. Without it, the container runs as uid `10001`, which on Linux
+cannot read your `0600` token or write to `.hydradb`, and the node exits with
+`Permission denied`. With rootless Docker, use `--user 0:0` instead: root in
+the container is your own user on the host. Change `GRAPH_ADVERTISED_BOLT_ADDR` and
+`GRAPH_BOLT_NODE_ADDRESSES` if clients reach the node by another address.
+
+The same uid `10001` applies if you run without `--user` and mount a Docker or
+Docker Compose named volume at `/data`. New images pre-create `/data` owned by
+`10001:10001`, so Docker seeds an empty named volume with that ownership. If
+you reuse an existing root-owned named volume (or an older image), writes fail
+because `/data` is not writable by uid `10001`. Stop the node and fix the
+ownership of the volume once, with your volume's name in place of `<volume>`:
 
 ```bash
-sudo chown -R 10001:10001 .hydradb/store .hydradb/auth-token
+docker run --rm -v <volume>:/data --user 0:0 --entrypoint chown \
+  ghcr.io/hydra-db/hydradb:latest -R 10001:10001 /data
 ```
 
-Don't use `--user` instead: the image's cache directory is owned by `10001`,
-and the node exits with `Permission denied`. Change `GRAPH_ADVERTISED_BOLT_ADDR`
-and `GRAPH_BOLT_NODE_ADDRESSES` if clients reach the node by another address.
+Then start the node as before.
 
 The image also ships `graph-indexer` and `falkor-dump-import` (use
 `--entrypoint`), and is built with the DataFusion engine and OTLP export. It runs
@@ -140,21 +255,100 @@ the experimental Cypher engine by default; pass `-e GRAPH_CYPHER_ENGINE=legacy`
 or `-e GRAPH_CYPHER_ENGINE=datafusion` to pick another. See
 [Query engines](USING-HYDRADB.md#query-engines).
 
+### Telemetry
+
+`graph-node` sends an anonymous usage report to
+`https://telemetry.hydradb.com/v1/usage`. It is on by default. The first
+report goes 10 minutes after start, then one each hour, and a last one at a
+clean shutdown. To turn it off, add
+`-e GRAPH_USAGE_REPORT_ENABLED=false` to `docker run` (or export it before
+`cargo run`). When it is off, the node sends nothing.
+
+A report holds:
+
+- a random install ID (kept in the store), and a random ID for each process
+- the version and commit, OS, CPU architecture, object store type, and
+  default Cypher engine
+- the live node count and the cell count
+- counts of queries, failures by error class, and latency histograms
+- per-operator totals of the experimental engine, and when the first query
+  succeeded or failed
+
+It never holds query text, parameters, labels, relationship types, property
+names or values, graph, namespace, cell, node or pod names, IP addresses, or
+credentials. The full list and the delivery rules are in
+[crates/usage-report/README.md](crates/usage-report/README.md).
+
 ### Prerequisites
 
-Building from source needs Rust 1.99+, a C/C++ toolchain, `libcypher-parser`,
-and SuiteSparse GraphBLAS. [`just`](https://github.com/casey/just) runs the
-recipes. On Ubuntu or WSL:
+Building from source needs Rust 1.99+, a C/C++ toolchain, clang and libclang,
+CMake, pkg-config, `libcypher-parser`, SuiteSparse GraphBLAS, and LAGraph.
+[`just`](https://github.com/casey/just) runs the recipes
+(`cargo install just --locked` if your system has no package). On Ubuntu or
+WSL:
 
 ```bash
 sudo apt-get install -y build-essential clang libclang-dev cmake pkg-config \
   libcypher-parser-dev libgraphblas-dev curl git python3 python3-venv
 ```
 
+Ubuntu has no LAGraph package. From the repository root (see
+[Build and verify](#build-and-verify)), build it into a directory that you own,
+and point the build at it:
+
+```bash
+bash scripts/install_lagraph.sh "$HOME/.local/lagraph"
+export LAGRAPH_LIB_DIR="$HOME/.local/lagraph/lib"
+```
+
 On macOS: `brew install just cmake pkg-config llvm suite-sparse` and
-`brew install cleishm/neo4j/libcypher-parser`. Install Rust from
-[rustup.rs](https://rustup.rs), not Homebrew. [AGENTS.md](AGENTS.md) has the full
-native-dependency setup and the common build and startup failure modes.
+`brew install cleishm/neo4j/libcypher-parser`. Homebrew's `suite-sparse`
+includes LAGraph. Install Rust from [rustup.rs](https://rustup.rs), not
+Homebrew. [AGENTS.md](AGENTS.md) has the full native-dependency setup and the
+common build and startup failure modes.
+
+#### Ubuntu without sudo
+
+If you cannot use `sudo`, but the compilers and tools in the `apt-get` line
+above are already installed, unpack the two libraries into a directory that
+you own:
+
+```bash
+deps="$HOME/.local/hydradb-deps"
+mkdir -p "$deps"
+(cd "$deps" &&
+  apt-get download libcypher-parser-dev libcypher-parser8 libgraphblas-dev libgraphblas7 &&
+  for deb in ./*.deb; do dpkg-deb -x "$deb" .; done)
+libdir="$deps/usr/lib/$(gcc -dumpmachine)"
+sed -i "s|^prefix=.*|prefix=$deps/usr|" "$libdir/pkgconfig/cypher-parser.pc"
+
+cat > "$deps/env.sh" <<EOF
+export PKG_CONFIG_PATH="$libdir/pkgconfig"
+export GRAPHBLAS_LIB_DIR="$libdir" LD_LIBRARY_PATH="$libdir"
+export BINDGEN_EXTRA_CLANG_ARGS="-I$deps/usr/include"
+export CMAKE_PREFIX_PATH="$deps/usr"
+EOF
+. "$deps/env.sh"
+```
+
+Then build LAGraph as shown above. In each new shell that builds or runs
+`graph-node`, run `. "$HOME/.local/hydradb-deps/env.sh"` and export
+`LAGRAPH_LIB_DIR` again: `LD_LIBRARY_PATH` is also necessary at run time.
+
+#### Library locations
+
+The build finds each library on the default system paths, with pkg-config, or
+with Homebrew. To use a library from another directory, set:
+
+| Variable | Set it to |
+|---|---|
+| `GRAPHBLAS_LIB_DIR` | The directory that holds `libgraphblas` |
+| `LAGRAPH_LIB_DIR` | The directory that holds `liblagraph.a` |
+| `PKG_CONFIG_PATH` | The directory that holds `cypher-parser.pc` |
+| `BINDGEN_EXTRA_CLANG_ARGS` | `-I<dir>`, where `<dir>` holds `cypher-parser.h` |
+
+`just native-check` names each library that it cannot find, and tells you how
+to fix it.
 
 ### Build and verify
 
@@ -162,7 +356,7 @@ native-dependency setup and the common build and startup failure modes.
 git clone https://github.com/hydra-db/hydradb.git
 cd hydradb
 
-just native-check   # confirms cypher-parser and GraphBLAS are discoverable
+just native-check   # confirms cypher-parser, GraphBLAS and LAGraph are found
 just check          # compiles every default-feature target
 ```
 
@@ -223,6 +417,24 @@ ordering, pagination, aggregation, `OPTIONAL MATCH`, `UNION`, and batched
 `UNWIND` writes. Connect with a Neo4j driver over a routed URI
 (`neo4j://127.0.0.1:7687`; `neo4j+s://` with a trusted certificate).
 
+Every node that a `CREATE` or `MERGE` writes needs an integer `id` property.
+The id is the node's identity. Other properties are optional. A plain
+`CREATE (:Person {name: 'Ada'})` fails with `CREATE of a standalone node
+requires an integer id property`. This works:
+
+```cypher
+CREATE (:Person {id: 1, name: 'Ada'})-[:WORKS_AT {since: 2021}]->(:Company {id: 10, name: 'Acme'})
+
+MATCH (p:Person)-[w:WORKS_AT]->(c:Company)
+RETURN p.name AS person, w.since AS since, c.name AS company
+```
+
+The default experimental engine accepts `MATCH (n) RETURN count(n)`. With
+`GRAPH_CYPHER_ENGINE=legacy`, a node-only `MATCH` needs an id, a label, or a
+property in its pattern, so count with `MATCH (p:Person) RETURN count(p)` or
+`MATCH (p:Person) RETURN count(*)`. [cypher-compat.md](cypher-compat.md) lists
+what the legacy engine accepts.
+
 Snapshot-scoped native path and degree procedures (`algo.SPpaths`,
 `algo.SSpaths`, `algo.MSpaths`, `algo.degree`) run over compiled GraphBLAS
 topology. The query surface, worked examples, and read-consistency modes are in
@@ -264,6 +476,8 @@ query-language/     openCypher and GQL grammar, harness, and the TCK suite
 | [Architecture](architecture.md) | Design, snapshots, writer ownership, query execution, indexing |
 | [Using HydraDB](USING-HYDRADB.md) | Connecting, the OpenCypher dialect, path queries, query engines, consistency, operating |
 | [Legacy OpenCypher subset](cypher-compat.md) | What the engine accepts and rejects at parse time |
+| [Website](https://hydradb.com) | Product site |
+| [Docs](https://docs.hydradb.com) | Hosted HydraDB documentation |
 
 ## Benchmarks
 
@@ -277,6 +491,59 @@ Issues and pull requests are welcome. Keep changes focused, add regression
 coverage for behavioral changes, and run `just ci` before opening a PR. Changes
 to storage, fencing, snapshots, routing, or index publication should state the
 invariant they preserve and include a failure-oriented test.
+
+## FAQ
+
+### What is HydraDB?
+
+HydraDB is an object-store-native distributed graph database written in Rust.
+S3-compatible storage is the source of truth for the graph.
+
+### Is HydraDB a graph database on S3?
+
+Yes. The durable graph lives in S3-compatible object storage. Query nodes and
+indexers hold only disposable cache.
+
+### How does HydraDB store graphs in object storage?
+
+As SlateDB keys (WAL, manifests, and SSTs), plus writer leases and immutable CSC
+index generations. See
+[How HydraDB stores a graph on S3](#how-hydradb-stores-a-graph-on-s3).
+
+### How do I run HydraDB?
+
+For hosted HydraDB, with no account needed first, see
+[Start with hosted HydraDB](#start-with-hosted-hydradb). To run the graph engine
+yourself, run `ghcr.io/hydra-db/hydradb` or build `graph-node` from this repository. See
+[Getting Started](#getting-started).
+
+### What query language and drivers does HydraDB use?
+
+A practical OpenCypher subset over Bolt 5.x, so Neo4j drivers work, or over HTTP
+at `POST /v1/graphs/{graph_id}/query`. See [USING-HYDRADB.md](USING-HYDRADB.md)
+for the dialect and its limits.
+
+### Is HydraDB a temporal knowledge graph library?
+
+No. This repository is a graph database engine. Some query engines support
+temporal values such as dates and durations, but valid-time and transaction-time
+edges are not documented features.
+
+### Does this repository include an MCP server for Claude or Cursor?
+
+No. The [MCP server](https://github.com/hydra-db/hydradb-mcp),
+[Claude Code plugin](https://github.com/hydra-db/hydradb-claude-code), and
+[Cursor plugin](https://github.com/hydra-db/hydradb-cursor-plugin) are separate
+repositories for hosted HydraDB.
+
+### What license covers HydraDB?
+
+HydraDB is source-available under the [Elastic License 2.0 (ELv2)](LICENSE).
+
+### Where are HydraDB's benchmarks?
+
+On the [HydraDB benchmark site](https://hydra-db.github.io/benchmark/). The
+harness is in [hydra-db/benchmark](https://github.com/hydra-db/benchmark).
 
 ## License
 

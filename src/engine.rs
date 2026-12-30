@@ -300,17 +300,21 @@ pub fn local_object_store(path: impl AsRef<std::path::Path>) -> Result<Arc<dyn O
 /// the process totals [`remote_object_store_snapshot`] reads; see [`remote_io`]
 /// for what those totals do and do not include.
 pub fn object_store_from_env(env_file: Option<String>) -> Result<Arc<dyn ObjectStore>> {
-    let store = slatedb::admin::load_object_store_from_env(env_file)?;
+    let store = slatedb::admin::load_object_store_from_env(env_file);
     // The loader has just read `CLOUD_PROVIDER`, from the process environment
     // or the env file it loaded into it, so the value is there to read again.
     let cloud_provider = std::env::var("CLOUD_PROVIDER").unwrap_or_default();
     if cloud_provider.eq_ignore_ascii_case("local") {
         // The loader built a plain `LocalFileSystem` on `LOCAL_PATH`, which it
-        // has just read, so the value is there to read again.
-        let root = std::env::var("LOCAL_PATH").unwrap_or_default();
-        return Ok(Arc::new(local_store::LocalConditionalStore::new(store, root)));
+        // has just read, so the value is there to read again. Checked before
+        // the loader's own error, which does not name the setting when the
+        // directory is missing. An unset `LOCAL_PATH` is left to the loader.
+        if let Ok(root) = std::env::var("LOCAL_PATH") {
+            local_store::check_writable(&root)?;
+            return Ok(Arc::new(local_store::LocalConditionalStore::new(store?, root)));
+        }
     }
-    Ok(remote_io::count_if_remote(&cloud_provider, store))
+    Ok(remote_io::count_if_remote(&cloud_provider, store?))
 }
 
 fn matrix_rows_to_graphblas_csc(rows: &MatrixRows) -> Result<GraphBlasCsc> {

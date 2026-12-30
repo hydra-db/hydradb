@@ -161,14 +161,18 @@ ENV DEBIAN_FRONTEND=noninteractive \
     RUST_MIN_STACK=33554432 \
     GRAPH_CYPHER_ENGINE=experimental
 
+# /data is where the README mounts the store. Docker seeds an empty named
+# volume with the ownership of the image directory it is mounted on, so without
+# a graph-owned /data here the volume is root owned and every write fails.
+# https://github.com/hydra-db/hydradb/issues/108
 RUN --mount=type=bind,source=scripts/apt-install.sh,target=/usr/local/bin/apt-install \
     apt-install \
       ca-certificates libcypher-parser-dev libgraphblas-dev && \
     rm -rf /var/lib/apt/lists/* && \
     groupadd --gid 10001 graph && \
     useradd --uid 10001 --gid graph --no-create-home --shell /usr/sbin/nologin graph && \
-    mkdir -p /var/cache/slatedb /tmp/graph && \
-    chown -R graph:graph /var/cache/slatedb /tmp/graph
+    mkdir -p /data /var/cache/slatedb /tmp/graph && \
+    chown -R graph:graph /data /var/cache/slatedb /tmp/graph
 
 FROM runtime-base AS runtime
 

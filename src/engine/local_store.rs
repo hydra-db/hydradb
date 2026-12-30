@@ -24,7 +24,9 @@
 //! Locking every write instead would serialize all of SlateDB's writes.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -35,6 +37,55 @@ use slatedb::object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result,
 };
 use tokio::sync::Mutex;
+
+/// Verifies at startup that the local store directory accepts writes and
+/// deletes, so a read-only or wrong-owner mount fails immediately instead of
+/// succeeding on reads and failing on the first write (#108).
+///
+/// A `LOCAL_PATH` that is missing or is not a directory is named in the error
+/// and not created: it can be a volume that is not mounted, and creating it
+/// would write the graph to the wrong disk (#442).
+pub(crate) fn check_writable(root: impl AsRef<std::path::Path>) -> crate::Result<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let root = root.as_ref();
+    let not_a_directory = match std::fs::metadata(root) {
+        Ok(metadata) if metadata.is_dir() => None,
+        Ok(_) => Some("LOCAL_PATH is not a directory: point it at an existing directory".to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Some("LOCAL_PATH does not exist: create it or point it at an existing directory".to_string())
+        }
+        Err(error) => Some(format!("cannot read LOCAL_PATH: {error}")),
+    };
+    if let Some(reason) = not_a_directory {
+        return Err(crate::GraphError::StorePathNotWritable {
+            path: root.display().to_string(),
+            reason,
+        });
+    }
+    let probe_path = loop {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = root.join(format!(".hydradb-write-probe-{}-{nanos}-{seq}", std::process::id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(file) => {
+                drop(file);
+                break candidate;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(crate::GraphError::StorePathNotWritable {
+                    path: root.display().to_string(),
+                    reason: error.to_string(),
+                });
+            }
+        }
+    };
+
+    std::fs::remove_file(&probe_path).map_err(|error| crate::GraphError::StorePathNotWritable {
+        path: root.display().to_string(),
+        reason: format!("created probe file {} but could not remove it: {error}", probe_path.display()),
+    })
+}
 
 #[derive(Debug)]
 pub(crate) struct LocalConditionalStore {
@@ -370,6 +421,26 @@ mod tests {
         GraphScope::new(NamespacePath::parse("default").unwrap(), GraphId::new("default").unwrap())
     }
 
+    /// Waits until a new process would see the killed node's lease as expired.
+    ///
+    /// Expiry is measured from file modification times, so a fixed sleep can
+    /// end too early. Each check uses a new directory: a reused one counts down
+    /// from its first observation instead of reading the file times again, and
+    /// can report expiry slightly before the replacement would.
+    async fn wait_for_expired_lease(dir: &std::path::Path) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let observer = ObjectStoreWriterLeaseDirectory::new("graph", local_object_store(dir).unwrap());
+                if observer.current_owner(&scope(), "cell-0").await.unwrap().is_none() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the killed node's lease should expire");
+    }
+
     /// The node was killed (or outlived `docker stop`'s grace period) while it
     /// held the writer lease, so the lease object is still on disk. The next
     /// process must take the expired lease over and write again.
@@ -382,7 +453,7 @@ mod tests {
         assert_eq!(killed.acquire_or_renew(&scope(), "cell-0", "node-0").await.unwrap(), 1);
         drop(killed);
 
-        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        wait_for_expired_lease(dir.path()).await;
         let restarted =
             ObjectStoreWriterLeaseDirectory::with_duration_and_holder("graph", local_object_store(dir.path()).unwrap(), lease, "restarted");
         assert_eq!(restarted.acquire_or_renew(&scope(), "cell-0", "node-0").await.unwrap(), 2);
@@ -399,7 +470,7 @@ mod tests {
         killed.acquire_or_renew(&scope(), "cell-0", "node-0").await.unwrap();
         drop(killed);
 
-        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        wait_for_expired_lease(dir.path()).await;
         let replacements = ["first", "second"].map(|holder| {
             let directory = ObjectStoreWriterLeaseDirectory::with_duration_and_holder(
                 "graph",
@@ -421,5 +492,74 @@ mod tests {
             }
         }
         assert_eq!(won, 1);
+    }
+
+    #[test]
+    fn check_writable_accepts_a_writable_directory_and_cleans_up_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        super::check_writable(dir.path()).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn check_writable_rejects_a_missing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist");
+        let error = super::check_writable(&missing).unwrap_err();
+        let message = error.to_string();
+        assert!(matches!(error, crate::GraphError::StorePathNotWritable { .. }), "{error:?}");
+        assert!(message.contains(&missing.display().to_string()), "{message}");
+        assert!(message.contains("LOCAL_PATH does not exist"), "{message}");
+        assert_eq!(error.class_index(), crate::GraphError::CLASS_CONFIG);
+        assert!(!missing.exists(), "the check created {}", missing.display());
+    }
+
+    #[test]
+    fn check_writable_rejects_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("store");
+        std::fs::write(&file, b"").unwrap();
+        let error = super::check_writable(&file).unwrap_err();
+        let message = error.to_string();
+        assert!(matches!(error, crate::GraphError::StorePathNotWritable { .. }), "{error:?}");
+        assert!(message.contains(&file.display().to_string()), "{message}");
+        assert!(message.contains("LOCAL_PATH is not a directory"), "{message}");
+        assert_eq!(error.class_index(), crate::GraphError::CLASS_CONFIG);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_writable_rejects_a_read_only_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let read_only = dir.path().join("read-only");
+        std::fs::create_dir(&read_only).unwrap();
+        let mut perms = std::fs::metadata(&read_only).unwrap().permissions();
+        perms.set_mode(0o555);
+        std::fs::set_permissions(&read_only, perms).unwrap();
+
+        let result = super::check_writable(&read_only);
+
+        // Restore write bit so tempdir cleanup succeeds regardless of assertion outcome.
+        let mut restore = std::fs::metadata(&read_only).unwrap().permissions();
+        restore.set_mode(0o755);
+        std::fs::set_permissions(&read_only, restore).unwrap();
+
+        // Root bypasses directory mode bits, so only assert when non-root.
+        let probe_as_root = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .is_ok_and(|out| out.stdout.trim_ascii() == b"0");
+        if probe_as_root {
+            return;
+        }
+
+        let error = result.unwrap_err();
+        let message = error.to_string();
+        assert!(matches!(error, crate::GraphError::StorePathNotWritable { .. }), "{error:?}");
+        assert!(message.contains(&read_only.display().to_string()), "{message}");
+        assert!(message.to_ascii_lowercase().contains("permission denied"), "{message}");
+        assert_eq!(error.class_index(), crate::GraphError::CLASS_CONFIG);
     }
 }

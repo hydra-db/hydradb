@@ -37,7 +37,7 @@ jobs:
       - name: LAGraph
         uses: ./.github/actions/lagraph
       - uses: dtolnay/rust-toolchain@1.99.0
-      - uses: mozilla-actions/sccache-action@fd02668681acd5f960e1372061bee5e3e987195c # v0.0.11
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: opencypher-tck

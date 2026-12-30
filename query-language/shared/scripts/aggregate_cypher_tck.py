@@ -320,9 +320,11 @@ def aggregate(
         adapter_failure = record["evidence"].get("adapter_failure")
         key = (record["case_id"], record["engine"], record["step"], record["layer"])
         if record["verdict"] == "unsupported":
-            if record["engine"] in POLICY_ENGINES:
-                unsupported_actual[(record["case_id"], record["engine"])].add(str(adapter_failure))
-            elif not isinstance(adapter_failure, str) or not adapter_failure.startswith("Unsupported(") or not adapter_failure.endswith(")"):
+            if not isinstance(adapter_failure, str) or not adapter_failure.strip():
+                errors.append(f"unsupported verdict without capability evidence {key}: {adapter_failure!r}")
+            elif record["engine"] in POLICY_ENGINES:
+                unsupported_actual[(record["case_id"], record["engine"])].add(adapter_failure)
+            elif not adapter_failure.startswith("Unsupported(") or not adapter_failure.endswith(")"):
                 errors.append(f"unsupported verdict without capability evidence {key}: {adapter_failure}")
         elif adapter_failure is not None and not (
             record["engine"] == "datafusion"
