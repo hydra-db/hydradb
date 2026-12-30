@@ -843,4 +843,201 @@ mod tests {
         );
         shard2.close().await.unwrap();
     }
+
+    async fn open_match_uniqueness_shard(path: &str) -> GraphShard {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        GraphShard::open_standalone_writer(path, object_store).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn match_relationship_uniqueness_one_edge_read_and_detach_delete() {
+        let shard = open_match_uniqueness_shard("graph/match-uniqueness-one-edge").await;
+        let query = "MATCH (a:Person {id: 1})-[r:R]->(b), (a)-[s:R]->(b) RETURN b.id AS id";
+        let detach_delete = "MATCH (a:Person {id: 1})-[r:R]->(b), (a)-[s:R]->(b) DETACH DELETE b";
+        let separate_match = "MATCH (a:Person {id: 1})-[r:R]->(b) MATCH (a)-[s:R]->(b) RETURN b.id AS id";
+
+        shard
+            .execute_cypher(
+                QueryContext::new("cell-a", "init-one-edge"),
+                "CREATE (a:Person {id: 1})-[:R]->(b:Person {id: 2})",
+            )
+            .await
+            .unwrap();
+        shard.build_graph_index("cell-a", "R").await.unwrap();
+
+        let legacy_read = shard
+            .execute_cypher_rows(
+                QueryContext::new("cell-a", "legacy-read").with_cypher_engine(CypherEngineMode::Legacy),
+                query,
+            )
+            .await
+            .unwrap();
+        assert!(legacy_read.rows.is_empty(), "legacy read reused one relationship: {legacy_read:?}");
+
+        let legacy_control = shard
+            .execute_cypher_rows(
+                QueryContext::new("cell-a", "legacy-control").with_cypher_engine(CypherEngineMode::Legacy),
+                separate_match,
+            )
+            .await
+            .unwrap();
+        assert_eq!(legacy_control.rows.len(), 1, "separate MATCH control failed in legacy");
+
+        let QueryOutput::Mutation(legacy_delete) = shard
+            .execute_cypher(
+                QueryContext::new("cell-a", "legacy-delete").with_cypher_engine(CypherEngineMode::Legacy),
+                detach_delete,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected mutation output for legacy DETACH DELETE");
+        };
+        assert_eq!(legacy_delete.matched_rows, 0, "legacy DETACH DELETE matched one relationship");
+
+        let remaining = shard
+            .execute_cypher_rows(
+                QueryContext::new("cell-a", "verify-node-2-legacy").with_cypher_engine(CypherEngineMode::Legacy),
+                "MATCH (b:Person {id: 2}) RETURN b.id AS id",
+            )
+            .await
+            .unwrap();
+        assert_eq!(remaining.rows.len(), 1, "node 2 was deleted by legacy DETACH DELETE");
+
+        #[cfg(feature = "experimental-cypher-engine")]
+        {
+            let exp_read = shard
+                .execute_cypher_rows(
+                    QueryContext::new("cell-a", "exp-read").with_cypher_engine(CypherEngineMode::Experimental),
+                    query,
+                )
+                .await
+                .unwrap();
+            assert!(exp_read.rows.is_empty(), "experimental read reused one relationship: {exp_read:?}");
+
+            let exp_control = shard
+                .execute_cypher_rows(
+                    QueryContext::new("cell-a", "exp-control").with_cypher_engine(CypherEngineMode::Experimental),
+                    separate_match,
+                )
+                .await
+                .unwrap();
+            assert_eq!(exp_control.rows.len(), 1, "separate MATCH control failed in experimental");
+
+            let QueryOutput::Mutation(exp_delete) = shard
+                .execute_cypher(
+                    QueryContext::new("cell-a", "exp-delete").with_cypher_engine(CypherEngineMode::Experimental),
+                    detach_delete,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected mutation output for experimental DETACH DELETE");
+            };
+            assert_eq!(exp_delete.matched_rows, 0, "experimental DETACH DELETE matched one relationship");
+
+            let remaining_exp = shard
+                .execute_cypher_rows(
+                    QueryContext::new("cell-a", "verify-node-2-exp").with_cypher_engine(CypherEngineMode::Experimental),
+                    "MATCH (b:Person {id: 2}) RETURN b.id AS id",
+                )
+                .await
+                .unwrap();
+            assert_eq!(remaining_exp.rows.len(), 1, "node 2 was deleted by experimental DETACH DELETE");
+        }
+
+        shard.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn match_relationship_uniqueness_parallel_edges_return_two_rows() {
+        let shard = open_match_uniqueness_shard("graph/match-uniqueness-parallel").await;
+        let query = "MATCH (a:Person {id: 1})-[r:R]->(b), (a)-[s:R]->(b) RETURN b.id AS id";
+
+        shard
+            .execute_cypher(
+                QueryContext::new("cell-a", "init-parallel-1"),
+                "CREATE (a:Person {id: 1})-[:R {k: 1}]->(b:Person {id: 2})",
+            )
+            .await
+            .unwrap();
+        shard
+            .execute_cypher(
+                QueryContext::new("cell-a", "init-parallel-2"),
+                "CREATE (a:Person {id: 1})-[:R {k: 2}]->(b:Person {id: 2})",
+            )
+            .await
+            .unwrap();
+        shard.build_graph_index("cell-a", "R").await.unwrap();
+
+        let legacy_rows = shard
+            .execute_cypher_rows(
+                QueryContext::new("cell-a", "legacy-parallel").with_cypher_engine(CypherEngineMode::Legacy),
+                query,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            legacy_rows.rows.len(),
+            2,
+            "expected 2 rows for two parallel edges in legacy: {legacy_rows:?}"
+        );
+
+        #[cfg(feature = "experimental-cypher-engine")]
+        {
+            let exp_rows = shard
+                .execute_cypher_rows(
+                    QueryContext::new("cell-a", "exp-parallel").with_cypher_engine(CypherEngineMode::Experimental),
+                    query,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                exp_rows.rows.len(),
+                2,
+                "expected 2 rows for two parallel edges in experimental: {exp_rows:?}"
+            );
+        }
+
+        shard.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn match_relationship_uniqueness_self_loop_two_hops() {
+        let shard = open_match_uniqueness_shard("graph/match-uniqueness-self-loop").await;
+
+        shard
+            .execute_cypher(
+                QueryContext::new("cell-a", "init-self-loop"),
+                "CREATE (:Person {id: 1})-[:R]->(:Person {id: 1})",
+            )
+            .await
+            .unwrap();
+        shard.build_graph_index("cell-a", "R").await.unwrap();
+
+        for (id, query) in [
+            ("self-loop-anon", "MATCH (a:Person {id: 1})-[:R]->(b)-[:R]->(c) RETURN c.id AS id"),
+            (
+                "self-loop-named",
+                "MATCH (a:Person {id: 1})-[r:R]->(b)-[s:R]->(c) RETURN c.id AS id",
+            ),
+        ] {
+            let rows = shard
+                .execute_cypher_rows(QueryContext::new("cell-a", id).with_cypher_engine(CypherEngineMode::Legacy), query)
+                .await
+                .unwrap();
+            assert!(rows.rows.is_empty(), "legacy matched invalid two-hop self-loop for {id}: {rows:?}");
+        }
+
+        let control = shard
+            .execute_cypher_rows(
+                QueryContext::new("cell-a", "self-loop-control").with_cypher_engine(CypherEngineMode::Legacy),
+                "MATCH (a:Person {id: 1})-[:R]->(b) MATCH (b)-[:R]->(c) RETURN c.id AS id",
+            )
+            .await
+            .unwrap();
+        assert_eq!(control.rows.len(), 1, "separate MATCH self-loop control failed in legacy");
+
+        shard.close().await.unwrap();
+    }
 }
