@@ -41,9 +41,27 @@ use tokio::sync::Mutex;
 /// Verifies at startup that the local store directory accepts writes and
 /// deletes, so a read-only or wrong-owner mount fails immediately instead of
 /// succeeding on reads and failing on the first write (#108).
+///
+/// A `LOCAL_PATH` that is missing or is not a directory is named in the error
+/// and not created: it can be a volume that is not mounted, and creating it
+/// would write the graph to the wrong disk (#442).
 pub(crate) fn check_writable(root: impl AsRef<std::path::Path>) -> crate::Result<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let root = root.as_ref();
+    let not_a_directory = match std::fs::metadata(root) {
+        Ok(metadata) if metadata.is_dir() => None,
+        Ok(_) => Some("LOCAL_PATH is not a directory: point it at an existing directory".to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Some("LOCAL_PATH does not exist: create it or point it at an existing directory".to_string())
+        }
+        Err(error) => Some(format!("cannot read LOCAL_PATH: {error}")),
+    };
+    if let Some(reason) = not_a_directory {
+        return Err(crate::GraphError::StorePathNotWritable {
+            path: root.display().to_string(),
+            reason,
+        });
+    }
     let probe_path = loop {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -491,6 +509,21 @@ mod tests {
         let message = error.to_string();
         assert!(matches!(error, crate::GraphError::StorePathNotWritable { .. }), "{error:?}");
         assert!(message.contains(&missing.display().to_string()), "{message}");
+        assert!(message.contains("LOCAL_PATH does not exist"), "{message}");
+        assert_eq!(error.class_index(), crate::GraphError::CLASS_CONFIG);
+        assert!(!missing.exists(), "the check created {}", missing.display());
+    }
+
+    #[test]
+    fn check_writable_rejects_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("store");
+        std::fs::write(&file, b"").unwrap();
+        let error = super::check_writable(&file).unwrap_err();
+        let message = error.to_string();
+        assert!(matches!(error, crate::GraphError::StorePathNotWritable { .. }), "{error:?}");
+        assert!(message.contains(&file.display().to_string()), "{message}");
+        assert!(message.contains("LOCAL_PATH is not a directory"), "{message}");
         assert_eq!(error.class_index(), crate::GraphError::CLASS_CONFIG);
     }
 

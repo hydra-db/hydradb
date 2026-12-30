@@ -150,7 +150,7 @@ xcode-select --install
 brew install just cmake pkg-config llvm suite-sparse
 brew install cleishm/neo4j/libcypher-parser
 
-# Rust, only if `rustup toolchain list` does not already show a stable toolchain:
+# Rust, only if `rustup --version` does not already work:
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 
@@ -177,8 +177,11 @@ tap.
 Rust comes from the official installer rather than Homebrew on purpose.
 Homebrew's `rustup` formula no longer ships a `rustup-init` binary **and is
 keg-only**, so `brew install rustup` leaves nothing named `rustup` on `PATH` —
-the next command fails with `command not found`. Any rustup-managed stable
-toolchain works; `rust-toolchain.toml` pins `channel = "stable"`.
+the next command fails with `command not found`.
+
+Installing rustup is enough. `rust-toolchain.toml` pins Rust 1.99.0, and rustup
+downloads that release the first time `cargo` runs in the checkout, directly or
+through `just`, even if another stable toolchain is already installed.
 
 ### 2. Verify the native libraries
 

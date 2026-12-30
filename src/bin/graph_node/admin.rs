@@ -1651,7 +1651,6 @@ fn parse_mutation_atomicity_override(body: &[u8]) -> std::result::Result<Option<
 }
 
 pub(crate) fn valid_control_bearer(headers: &HeaderMap, expected: &str) -> bool {
-    use subtle::ConstantTimeEq as _;
     let Some((scheme, supplied)) = headers
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -1662,7 +1661,7 @@ pub(crate) fn valid_control_bearer(headers: &HeaderMap, expected: &str) -> bool 
     scheme.eq_ignore_ascii_case("bearer")
         && !supplied.is_empty()
         && !expected.is_empty()
-        && bool::from(supplied.as_bytes().ct_eq(expected.as_bytes()))
+        && hydradb::constant_time_secret_eq(supplied, expected)
 }
 
 /// 200 exactly when the heartbeat publisher would publish.

@@ -22,8 +22,6 @@ use futures::FutureExt;
 #[cfg(feature = "query-transport")]
 use sha2::{Digest, Sha256};
 #[cfg(feature = "query-transport")]
-use subtle::ConstantTimeEq;
-#[cfg(feature = "query-transport")]
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 #[cfg(feature = "query-transport")]
 use tokio::net::{TcpListener, TcpStream};
@@ -38,6 +36,8 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 #[cfg(feature = "query-transport")]
 use tracing::Instrument as _;
 
+#[cfg(feature = "query-transport")]
+use crate::constant_time_secret_eq;
 #[cfg(feature = "query-transport")]
 use crate::QueryCancellationToken;
 use crate::QueryFailureReason;
@@ -649,13 +649,6 @@ impl QueryTransportCancellationPrincipal {
     pub fn insecure() -> Self {
         Self(QueryTransportPrincipal::insecure())
     }
-}
-
-#[cfg(feature = "query-transport")]
-fn constant_time_secret_eq(left: &str, right: &str) -> bool {
-    let left = Sha256::digest(left.as_bytes());
-    let right = Sha256::digest(right.as_bytes());
-    left.as_slice().ct_eq(right.as_slice()).into()
 }
 
 #[cfg(feature = "query-transport")]
