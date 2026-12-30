@@ -447,7 +447,21 @@ The public HTTP server exposes `GET /healthz`; graph-node and indexer admin
 servers expose `GET /readyz` and `GET /metrics`. Build with `otlp` added to the
 feature set to export OpenTelemetry data. Duration histograms state their unit
 in the metric name (`_seconds` vs `_microseconds`); do not compare across the
-two. The optional failed-query telemetry sink is described in
+two.
+
+Trace sampling uses two standard OpenTelemetry settings:
+
+- `OTEL_TRACES_SAMPLER` selects `always_on`, `always_off`, `traceidratio`,
+  `parentbased_always_on`, `parentbased_always_off`, or
+  `parentbased_traceidratio`. When unset or empty, HydraDB's default sampler
+  uses a 5% ratio for ordinary root traces and retains its forced-keep
+  exceptions. An unrecognized value emits a warning and uses the same default.
+- `OTEL_TRACES_SAMPLER_ARG` sets the ratio, from `0.0` to `1.0`, for
+  `traceidratio` and `parentbased_traceidratio`. A missing or invalid ratio for
+  either selected sampler defaults to `1.0`. The argument is ignored for every
+  other sampler and when no sampler is selected.
+
+The optional failed-query telemetry sink is described in
 [crates/query-telemetry/README.md](crates/query-telemetry/README.md).
 
 ## Development

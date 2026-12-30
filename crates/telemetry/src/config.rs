@@ -256,9 +256,9 @@ impl TelemetryConfig {
         // `OTEL_TRACES_SAMPLER_ARG` has meaning only when an OTel ratio sampler
         // is explicitly selected. Without a sampler selector, keep HydraDB's
         // 5% default and its forced-keep rules. Match the six samplers
-        // implemented by opentelemetry_sdk; unknown values use its documented
-        // ParentBased(AlwaysOn) fallback.
-        if let Some(sampler) = get("OTEL_TRACES_SAMPLER") {
+        // implemented by opentelemetry_sdk. Unknown values retain HydraDB's
+        // conservative default rather than unexpectedly sampling every trace.
+        if let Some(sampler) = get("OTEL_TRACES_SAMPLER").filter(|value| !value.trim().is_empty()) {
             config.trace_sampler = match sampler.trim() {
                 "always_on" => TraceSampler::AlwaysOn,
                 "always_off" => TraceSampler::AlwaysOff,
@@ -267,8 +267,8 @@ impl TelemetryConfig {
                 "parentbased_always_off" => TraceSampler::ParentBasedAlwaysOff,
                 "parentbased_traceidratio" => TraceSampler::ParentBasedTraceIdRatio,
                 value => {
-                    eprintln!("hydradb-telemetry: unrecognized OTEL_TRACES_SAMPLER={value:?}; using parentbased_always_on");
-                    TraceSampler::ParentBasedAlwaysOn
+                    eprintln!("hydradb-telemetry: unrecognized OTEL_TRACES_SAMPLER={value:?}; using HydraDB's default sampler");
+                    TraceSampler::HydraDb
                 }
             };
 
@@ -403,5 +403,23 @@ mod tests {
 
         assert_eq!(config.trace_sampler, TraceSampler::TraceIdRatio);
         assert_eq!(config.sample_ratio, 1.0);
+    }
+
+    #[test]
+    fn unknown_sampler_keeps_hydradb_default_and_ignores_ratio_argument() {
+        let config = config(Some("typo"), Some("1.0"));
+
+        assert_eq!(config.trace_sampler, TraceSampler::HydraDb);
+        assert_eq!(config.sample_ratio, TelemetryConfig::DEFAULT_SAMPLE_RATIO);
+    }
+
+    #[test]
+    fn empty_sampler_is_treated_as_unset() {
+        for sampler in ["", " \t "] {
+            let config = config(Some(sampler), Some("1.0"));
+
+            assert_eq!(config.trace_sampler, TraceSampler::HydraDb);
+            assert_eq!(config.sample_ratio, TelemetryConfig::DEFAULT_SAMPLE_RATIO);
+        }
     }
 }

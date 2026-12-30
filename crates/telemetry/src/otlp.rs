@@ -109,6 +109,23 @@ mod sampler_tests {
             SamplingDecision::RecordAndSample
         );
     }
+
+    #[test]
+    fn unknown_sampler_uses_hydradb_default_ratio_instead_of_sampling_everything() {
+        let config = TelemetryConfig::from_env_with(ServiceIdentity::GraphNode, |key| match key {
+            "OTEL_TRACES_SAMPLER" => Some("typo".to_string()),
+            "OTEL_TRACES_SAMPLER_ARG" => Some("1.0".to_string()),
+            _ => None,
+        });
+        let conservative_trace_id = TraceId::from_bytes([0xFF; 16]);
+
+        assert_eq!(
+            trace_sampler(&config)
+                .should_sample(None, conservative_trace_id, "ordinary.span", &SpanKind::Internal, &[], &[])
+                .decision,
+            SamplingDecision::Drop
+        );
+    }
 }
 
 /// The providers, kept alive by [`crate::TelemetryGuard`].
