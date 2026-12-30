@@ -3439,7 +3439,7 @@ fn principal_scoped_mutation_idempotency_key(principal: &QueryTransportPrincipal
 /// replaced by its printed literal form, which every later reader, on this
 /// node or the owner, parses to the same procedure. Parsing to the typed call
 /// first means no text substitution ever looks inside a string.
-fn bind_gds_call_parameters(request: &mut ClientQueryRequest) -> Result<()> {
+pub(crate) fn bind_gds_call_parameters(request: &mut ClientQueryRequest) -> Result<()> {
     if request.parameters.is_empty() || !is_gds_call(&request.query) {
         return Ok(());
     }

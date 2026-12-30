@@ -1562,6 +1562,7 @@ fn ndjson_response(
     deadline: Instant,
     runtime_limit_ms: u64,
 ) -> Result<Response> {
+    super::service::bind_gds_call_parameters(&mut request)?;
     request.read_epoch = first_page.read_epoch;
     let mut state = NdjsonQueryState {
         service,
