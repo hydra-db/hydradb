@@ -2313,4 +2313,68 @@ mod ndjson_tests {
         assert!(next_page.page.next_cursor.is_some());
         drop(body_stream);
     }
+
+    fn parameterized_gds_request(query_id: &str) -> ClientQueryRequest {
+        let mut parameters = BTreeMap::new();
+        parameters.insert(
+            "name".to_string(),
+            QueryParameterValue::Scalar(VertexPropertyValue::String("social".to_string())),
+        );
+        query_request(query_id, "CALL gds.pageRank.stream($name)").with_query_parameters(parameters)
+    }
+
+    #[tokio::test]
+    async fn dropping_a_parameterized_gds_ndjson_response_releases_its_server_cursor() {
+        let service = cursor_limited_service(Arc::new(NdjsonTestClient::simple()), 2);
+        let session = authenticate(&service);
+        let request = parameterized_gds_request("http-gds-dropped-stream");
+        let first_page = service.execute_page(&session, request.clone(), None, 1).await.unwrap();
+        assert!(first_page.page.next_cursor.is_some());
+
+        drop(
+            ndjson_response(
+                service.clone(),
+                session.clone(),
+                request,
+                1,
+                first_page,
+                Instant::now() + Duration::from_secs(1),
+                1_000,
+            )
+            .unwrap(),
+        );
+
+        let next_page = wait_for_cursor_capacity(&service, &session, "http-gds-next-stream").await;
+        assert!(next_page.page.next_cursor.is_some());
+    }
+
+    #[tokio::test]
+    async fn parameterized_gds_ndjson_stream_timeout_releases_its_server_cursor() {
+        let service = cursor_limited_service(Arc::new(NdjsonTestClient::simple()), 2);
+        let session = authenticate(&service);
+        let request = parameterized_gds_request("http-gds-timeout-stream");
+        let first_page = service.execute_page(&session, request.clone(), None, 1).await.unwrap();
+        assert!(first_page.page.next_cursor.is_some());
+
+        let response = ndjson_response(service.clone(), session.clone(), request, 1, first_page, Instant::now(), 1_000).unwrap();
+        let mut body_stream = response.into_body().into_data_stream();
+
+        let mut saw_timeout_error = false;
+        while let Some(chunk) = body_stream.next().await {
+            let chunk = chunk.unwrap();
+            let text = String::from_utf8_lossy(&chunk);
+            if text.contains("\"code\":\"query_timeout\"") {
+                saw_timeout_error = true;
+                break;
+            }
+        }
+        assert!(saw_timeout_error, "expired NDJSON stream must emit query_timeout");
+
+        let next_page = service
+            .execute_page(&session, query_request("http-gds-after-timeout", "MATCH (n) RETURN n.id"), None, 1)
+            .await
+            .expect("timeout must release parameterized GDS cursor immediately");
+        assert!(next_page.page.next_cursor.is_some());
+        drop(body_stream);
+    }
 }
