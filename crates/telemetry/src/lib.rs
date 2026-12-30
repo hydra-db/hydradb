@@ -96,7 +96,7 @@ pub mod otlp;
 pub mod sampling;
 
 pub use build_info::{BuildInfo, BUILD_INFO};
-pub use config::{OtlpProtocol, ServiceIdentity, TelemetryConfig};
+pub use config::{OtlpProtocol, ServiceIdentity, TelemetryConfig, TraceSampler};
 pub use error_class::{ErrorClass, Outcome};
 pub use propagate::{TraceContext, TraceContextError};
 

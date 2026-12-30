@@ -44,16 +44,72 @@ use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::logs::SdkLoggerProvider;
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
-use opentelemetry_sdk::trace::{BatchSpanProcessor, SdkTracerProvider, SpanData, SpanProcessor};
+use opentelemetry_sdk::trace::{BatchSpanProcessor, Sampler, SdkTracerProvider, ShouldSample, SpanData, SpanProcessor};
 use opentelemetry_sdk::Resource;
 use tracing::Subscriber;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::Layer;
 
-use crate::config::{OtlpProtocol, TelemetryConfig};
+use crate::config::{OtlpProtocol, TelemetryConfig, TraceSampler};
 use crate::redact;
 use crate::sampling::HydraDBSampler;
 use crate::TelemetryError;
+
+/// Build the trace sampler selected by configuration. The HydraDB default
+/// retains its existing forced-keep rules; explicitly selected OTel samplers
+/// use the SDK implementations without HydraDB-specific overrides.
+fn trace_sampler(config: &TelemetryConfig) -> Box<dyn ShouldSample> {
+    match config.trace_sampler {
+        TraceSampler::HydraDb => Box::new(HydraDBSampler::new(config.sample_ratio)),
+        TraceSampler::AlwaysOn => Box::new(Sampler::AlwaysOn),
+        TraceSampler::AlwaysOff => Box::new(Sampler::AlwaysOff),
+        TraceSampler::TraceIdRatio => Box::new(Sampler::TraceIdRatioBased(config.sample_ratio)),
+        TraceSampler::ParentBasedAlwaysOn => Box::new(Sampler::ParentBased(Box::new(Sampler::AlwaysOn))),
+        TraceSampler::ParentBasedAlwaysOff => Box::new(Sampler::ParentBased(Box::new(Sampler::AlwaysOff))),
+        TraceSampler::ParentBasedTraceIdRatio => Box::new(Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(config.sample_ratio)))),
+    }
+}
+
+#[cfg(test)]
+mod sampler_tests {
+    use super::trace_sampler;
+    use crate::config::{ServiceIdentity, TelemetryConfig};
+    use opentelemetry::trace::{SpanKind, TraceId};
+    use opentelemetry_sdk::trace::SamplingDecision;
+
+    fn decision(sampler: &str, ratio: Option<&str>, name: &str) -> SamplingDecision {
+        let config = TelemetryConfig::from_env_with(ServiceIdentity::GraphNode, |key| match key {
+            "OTEL_TRACES_SAMPLER" => Some(sampler.to_string()),
+            "OTEL_TRACES_SAMPLER_ARG" => ratio.map(str::to_owned),
+            _ => None,
+        });
+        trace_sampler(&config)
+            .should_sample(None, TraceId::from_bytes([0; 16]), name, &SpanKind::Internal, &[], &[])
+            .decision
+    }
+
+    #[test]
+    fn always_on_ignores_ratio_and_hydradb_forced_span_rules() {
+        assert_eq!(
+            decision("always_on", Some("0.0"), "ordinary.span"),
+            SamplingDecision::RecordAndSample
+        );
+    }
+
+    #[test]
+    fn always_off_ignores_hydradb_forced_span_rules() {
+        assert_eq!(decision("always_off", Some("1.0"), "writer.acquire"), SamplingDecision::Drop);
+    }
+
+    #[test]
+    fn trace_id_ratio_uses_the_configured_ratio() {
+        assert_eq!(decision("traceidratio", Some("0.0"), "ordinary.span"), SamplingDecision::Drop);
+        assert_eq!(
+            decision("traceidratio", Some("1.0"), "ordinary.span"),
+            SamplingDecision::RecordAndSample
+        );
+    }
+}
 
 /// The providers, kept alive by [`crate::TelemetryGuard`].
 ///
@@ -163,7 +219,7 @@ where
 
     let tracer_provider = SdkTracerProvider::builder()
         .with_resource(resource.clone())
-        .with_sampler(HydraDBSampler::new(config.sample_ratio))
+        .with_sampler(trace_sampler(config))
         // Redaction wraps the batch processor rather than replacing it, so the
         // last thing that touches a span before it is queued for the network is
         // the denylist.
