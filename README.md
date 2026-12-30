@@ -239,9 +239,15 @@ The same uid `10001` applies if you run without `--user` and mount a Docker or
 Docker Compose named volume at `/data`. New images pre-create `/data` owned by
 `10001:10001`, so Docker seeds an empty named volume with that ownership. If
 you reuse an existing root-owned named volume (or an older image), writes fail
-because `/data` is not writable by uid `10001`. Either fix ownership of the
-volume to `10001:10001` or, as a workaround in Docker Compose, run the service
-with `user: "0:0"`.
+because `/data` is not writable by uid `10001`. Stop the node and fix the
+ownership of the volume once, with your volume's name in place of `<volume>`:
+
+```bash
+docker run --rm -v <volume>:/data --user 0:0 --entrypoint chown \
+  ghcr.io/hydra-db/hydradb:latest -R 10001:10001 /data
+```
+
+Then start the node as before. Do not run the node itself as root.
 
 The image also ships `graph-indexer` and `falkor-dump-import` (use
 `--entrypoint`), and is built with the DataFusion engine and OTLP export. It runs
