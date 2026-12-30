@@ -124,7 +124,7 @@
         "DataFusion": {
           "default": {
             "error_class": "query",
-            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+            "message_contains": "graph provider error: unsupported graph provider capability: graph traversal"
           }
         }
       }
@@ -163,7 +163,7 @@
         "DataFusion": {
           "default": {
             "error_class": "query",
-            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+            "message_contains": "graph provider error: unsupported graph provider capability: graph traversal"
           }
         }
       }
@@ -202,7 +202,7 @@
         "DataFusion": {
           "default": {
             "error_class": "query",
-            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+            "message_contains": "graph provider error: unsupported graph provider capability: graph traversal"
           }
         }
       }
@@ -251,7 +251,7 @@
         "DataFusion": {
           "default": {
             "error_class": "query",
-            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+            "message_contains": "graph provider error: unsupported graph provider capability: graph traversal"
           }
         }
       }
@@ -290,7 +290,7 @@
         "DataFusion": {
           "default": {
             "error_class": "query",
-            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+            "message_contains": "graph provider error: unsupported graph provider capability: graph traversal"
           }
         }
       }
@@ -318,7 +318,7 @@
         "DataFusion": {
           "default": {
             "error_class": "query",
-            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+            "message_contains": "graph provider error: unsupported graph provider capability: graph traversal"
           }
         }
       }
@@ -366,7 +366,7 @@
         "DataFusion": {
           "default": {
             "error_class": "query",
-            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+            "message_contains": "graph provider error: unsupported graph provider capability: graph traversal"
           }
         }
       }
@@ -398,7 +398,7 @@
         "DataFusion": {
           "default": {
             "error_class": "query",
-            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+            "message_contains": "graph provider error: unsupported graph provider capability: graph traversal"
           }
         }
       }
@@ -446,7 +446,7 @@
         "DataFusion": {
           "default": {
             "error_class": "query",
-            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+            "message_contains": "graph provider error: unsupported graph provider capability: graph traversal"
           }
         }
       }
@@ -473,7 +473,7 @@
         "DataFusion": {
           "default": {
             "error_class": "query",
-            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+            "message_contains": "graph provider error: unsupported graph provider capability: graph traversal"
           }
         }
       }
@@ -501,7 +501,7 @@
         "DataFusion": {
           "default": {
             "error_class": "query",
-            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+            "message_contains": "graph provider error: unsupported graph provider capability: graph traversal"
           }
         }
       }
@@ -529,7 +529,7 @@
         "DataFusion": {
           "default": {
             "error_class": "query",
-            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+            "message_contains": "graph provider error: unsupported graph provider capability: graph traversal"
           }
         }
       }
@@ -577,7 +577,7 @@
         "DataFusion": {
           "default": {
             "error_class": "query",
-            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+            "message_contains": "graph provider error: unsupported graph provider capability: graph traversal"
           }
         }
       }
@@ -616,7 +616,7 @@
         "DataFusion": {
           "default": {
             "error_class": "query",
-            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+            "message_contains": "graph provider error: unsupported graph provider capability: graph traversal"
           }
         }
       }
@@ -685,7 +685,7 @@
         "DataFusion": {
           "default": {
             "error_class": "query",
-            "message_contains": "DataFusion graph provider error: unsupported graph provider capability: graph traversal"
+            "message_contains": "graph provider error: unsupported graph provider capability: graph traversal"
           }
         }
       }
