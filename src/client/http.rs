@@ -1516,6 +1516,8 @@ struct NdjsonQueryState {
     service: ClientQueryService,
     session: ClientQuerySession,
     request: ClientQueryRequest,
+    /// Normalized request matching what `ClientQueryService` stored on the cursor.
+    cursor_request: ClientQueryRequest,
     page_size: usize,
     next_cursor: Option<QueryCursorToken>,
     deadline: Instant,
@@ -1525,6 +1527,35 @@ struct NdjsonQueryState {
     /// The outcome's GQL-status objects, from the first page; sent in the
     /// summary line.
     statuses: Vec<GqlStatusReport>,
+}
+
+impl NdjsonQueryState {
+    async fn release_cursor(&mut self) {
+        let Some(cursor) = self.next_cursor else {
+            return;
+        };
+        let _ = self
+            .service
+            .release_server_cursor(&self.session, &self.cursor_request, cursor)
+            .await;
+        self.next_cursor = None;
+    }
+}
+
+impl Drop for NdjsonQueryState {
+    fn drop(&mut self) {
+        let Some(cursor) = self.next_cursor else {
+            return;
+        };
+        let service = self.service.clone();
+        let session = self.session.clone();
+        let request = self.cursor_request.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = service.release_server_cursor(&session, &request, cursor).await;
+            });
+        }
+    }
 }
 
 fn ndjson_response(
@@ -1537,10 +1568,13 @@ fn ndjson_response(
     runtime_limit_ms: u64,
 ) -> Result<Response> {
     request.read_epoch = first_page.read_epoch;
+    let mut cursor_request = request.clone();
+    super::service::bind_gds_call_parameters(&mut cursor_request)?;
     let mut state = NdjsonQueryState {
         service,
         session,
         request,
+        cursor_request,
         page_size,
         next_cursor: first_page.page.next_cursor,
         deadline,
@@ -1566,6 +1600,7 @@ fn ndjson_response(
             let remaining_runtime_ms = match remaining_http_runtime_ms(state.deadline, state.runtime_limit_ms) {
                 Ok(remaining_runtime_ms) => remaining_runtime_ms,
                 Err(error) => {
+                    state.release_cursor().await;
                     state.service.report_rejected_page(
                         &state.request,
                         crate::QueryFailureStage::Execute,
@@ -1579,7 +1614,7 @@ fn ndjson_response(
                 }
             };
             state.request.max_runtime_ms = Some(remaining_runtime_ms);
-            let cursor = state.next_cursor.take();
+            let cursor = state.next_cursor;
             match state
                 .service
                 .execute_page(&state.session, state.request.clone(), cursor, state.page_size)
@@ -1589,6 +1624,7 @@ fn ndjson_response(
                     state.request.read_epoch = page.read_epoch;
                     state.next_cursor = page.page.next_cursor;
                     if let Err(error) = enqueue_ndjson_rows(&mut state, &page) {
+                        state.release_cursor().await;
                         enqueue_ndjson_error(&mut state, &error);
                         state.done = true;
                     } else if state.next_cursor.is_none() {
@@ -1599,6 +1635,7 @@ fn ndjson_response(
                     }
                 }
                 Err(error) => {
+                    state.release_cursor().await;
                     enqueue_ndjson_error(&mut state, &error);
                     state.done = true;
                 }
@@ -2035,5 +2072,367 @@ mod mutation_idempotency_tests {
         }
         drop(keys);
         server.stop().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod ndjson_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use futures::StreamExt;
+    use tokio::sync::Notify;
+
+    use crate::client::service::ClientQueryServiceConfig;
+    use crate::{
+        QueryCellClient, QueryColumn, QueryContext, QueryResultPage, QueryResultSet, QueryRow, QueryTransportScopeGrant,
+        StaticQueryTransportScopeAuthorizer,
+    };
+
+    struct NdjsonTestClient {
+        gate_entered: Option<Arc<Notify>>,
+        gate_release: Option<Arc<Notify>>,
+        gate_query: Option<&'static str>,
+    }
+
+    impl NdjsonTestClient {
+        fn simple() -> Self {
+            Self {
+                gate_entered: None,
+                gate_release: None,
+                gate_query: None,
+            }
+        }
+
+        fn gated(gate_query: &'static str, gate_entered: Arc<Notify>, gate_release: Arc<Notify>) -> Self {
+            Self {
+                gate_entered: Some(gate_entered),
+                gate_release: Some(gate_release),
+                gate_query: Some(gate_query),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl QueryCellClient for NdjsonTestClient {
+        async fn execute_cypher_rows(&self, _context: QueryContext, query: &str) -> Result<QueryResultSet> {
+            if self.gate_query == Some(query) {
+                if let (Some(entered), Some(release)) = (&self.gate_entered, &self.gate_release) {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+            }
+            Ok(QueryResultSet::new(
+                vec![QueryColumn { name: "id".to_string() }],
+                vec![
+                    QueryRow {
+                        values: vec![QueryValue::VertexId(1)],
+                    },
+                    QueryRow {
+                        values: vec![QueryValue::VertexId(2)],
+                    },
+                ],
+            )
+            .with_read_epoch(1)
+            .with_storage_sequence(1))
+        }
+
+        async fn execute_cypher_rows_page(
+            &self,
+            _context: QueryContext,
+            _query: &str,
+            _cursor: Option<QueryCursorToken>,
+            _page_size: usize,
+        ) -> Result<QueryResultPage> {
+            unreachable!("ClientQueryService buffers full result sets for server cursors")
+        }
+    }
+
+    fn test_scope() -> GraphScope {
+        hydradb_scope::http::http_graph_scope(NamespacePath::parse(b"acme").unwrap(), "graph-a").unwrap()
+    }
+
+    fn cursor_limited_service(client: Arc<NdjsonTestClient>, max_concurrent_queries: usize) -> ClientQueryService {
+        let authorizer = StaticQueryTransportScopeAuthorizer::new()
+            .with_bearer_grant("http-secret", QueryTransportScopeGrant::read_graph(test_scope()))
+            .unwrap();
+        ClientQueryService::new(
+            client,
+            ClientQueryServiceConfig::default()
+                .with_required_bearer_token("http-secret")
+                .with_scope_authorizer(Arc::new(authorizer))
+                .with_max_concurrent_queries(max_concurrent_queries)
+                .with_max_page_size(8)
+                .with_server_cursor_limits(1, 1 << 20, 60_000),
+        )
+        .unwrap()
+    }
+
+    fn authenticate(service: &ClientQueryService) -> ClientQuerySession {
+        service
+            .authenticate(
+                &ClientQueryCredentials::Bearer("http-secret".to_string()),
+                &QueryTransportConnectionIdentity::default(),
+            )
+            .unwrap()
+    }
+
+    fn query_request(query_id: &str, query: &str) -> ClientQueryRequest {
+        ClientQueryRequest::new(ClientQueryTarget::new(test_scope(), "cell-a").unwrap(), query_id, query)
+    }
+
+    async fn wait_for_cursor_capacity(service: &ClientQueryService, session: &ClientQuerySession, query_id: &str) -> ClientQueryPage {
+        tokio::time::timeout(Duration::from_millis(250), async {
+            loop {
+                match service
+                    .execute_page(session, query_request(query_id, "MATCH (n) RETURN n.id"), None, 1)
+                    .await
+                {
+                    Ok(page) => break page,
+                    Err(GraphError::AdmissionRejected {
+                        operation: "client_server_cursors",
+                        ..
+                    }) => tokio::time::sleep(Duration::from_millis(1)).await,
+                    Err(error) => panic!("unexpected query error: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("cursor capacity must be released immediately without waiting for TTL expiry")
+    }
+
+    #[tokio::test]
+    async fn dropping_an_ndjson_response_releases_its_server_cursor() {
+        let service = cursor_limited_service(Arc::new(NdjsonTestClient::simple()), 2);
+        let session = authenticate(&service);
+        let request = query_request("http-dropped-stream", "MATCH (n) RETURN n.id");
+        let first_page = service.execute_page(&session, request.clone(), None, 1).await.unwrap();
+        assert!(first_page.page.next_cursor.is_some());
+
+        drop(
+            ndjson_response(
+                service.clone(),
+                session.clone(),
+                request,
+                1,
+                first_page,
+                Instant::now() + Duration::from_secs(1),
+                1_000,
+            )
+            .unwrap(),
+        );
+
+        let next_page = wait_for_cursor_capacity(&service, &session, "http-next-stream").await;
+        assert!(next_page.page.next_cursor.is_some());
+    }
+
+    #[tokio::test]
+    async fn dropping_an_ndjson_stream_while_next_page_fetch_is_in_flight_releases_its_server_cursor() {
+        let gate_entered = Arc::new(Notify::new());
+        let gate_release = Arc::new(Notify::new());
+        let service = cursor_limited_service(
+            Arc::new(NdjsonTestClient::gated(
+                "MATCH (b) RETURN b.id",
+                Arc::clone(&gate_entered),
+                Arc::clone(&gate_release),
+            )),
+            1,
+        );
+        let session = authenticate(&service);
+
+        let request_a = query_request("http-in-flight-drop", "MATCH (n) RETURN n.id");
+        let first_page = service.execute_page(&session, request_a.clone(), None, 1).await.unwrap();
+        assert!(first_page.page.next_cursor.is_some());
+
+        let blocker_service = service.clone();
+        let blocker_session = session.clone();
+        let blocker = tokio::spawn(async move {
+            blocker_service
+                .execute_page(&blocker_session, query_request("http-blocker", "MATCH (b) RETURN b.id"), None, 1)
+                .await
+        });
+        gate_entered.notified().await;
+
+        let response = ndjson_response(
+            service.clone(),
+            session.clone(),
+            request_a,
+            1,
+            first_page,
+            Instant::now() + Duration::from_secs(5),
+            5_000,
+        )
+        .unwrap();
+        let mut body_stream = response.into_body().into_data_stream();
+
+        // Drain the buffered header and first row so the next poll initiates the
+        // page-2 `execute_page` fetch, which blocks behind `blocker`.
+        let header = body_stream.next().await.unwrap().unwrap();
+        let first_row = body_stream.next().await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&header).contains("\"type\":\"header\""));
+        assert!(String::from_utf8_lossy(&first_row).contains("\"type\":\"row\""));
+
+        let next_fetch = tokio::time::timeout(Duration::from_millis(25), body_stream.next()).await;
+        assert!(next_fetch.is_err(), "later-page fetch should still be in flight behind the blocker");
+
+        // Dropping the stream while the later-page fetch is in flight must still
+        // release query A's cursor.
+        drop(body_stream);
+        tokio::task::yield_now().await;
+
+        // Release the blocker: it returns 2 rows with page_size=1, so it can only
+        // succeed if query A's cursor was released immediately.
+        gate_release.notify_one();
+        let blocker_page = tokio::time::timeout(Duration::from_millis(250), blocker)
+            .await
+            .expect("blocker query must finish")
+            .unwrap()
+            .expect("blocker must acquire the cursor slot freed by the dropped in-flight stream");
+        assert!(blocker_page.page.next_cursor.is_some());
+    }
+
+    #[tokio::test]
+    async fn ndjson_stream_timeout_releases_its_server_cursor() {
+        let service = cursor_limited_service(Arc::new(NdjsonTestClient::simple()), 2);
+        let session = authenticate(&service);
+        let request = query_request("http-timeout-stream", "MATCH (n) RETURN n.id");
+        let first_page = service.execute_page(&session, request.clone(), None, 1).await.unwrap();
+        assert!(first_page.page.next_cursor.is_some());
+
+        let response = ndjson_response(service.clone(), session.clone(), request, 1, first_page, Instant::now(), 1_000).unwrap();
+        let mut body_stream = response.into_body().into_data_stream();
+
+        let mut saw_timeout_error = false;
+        while let Some(chunk) = body_stream.next().await {
+            let chunk = chunk.unwrap();
+            let text = String::from_utf8_lossy(&chunk);
+            if text.contains("\"code\":\"query_timeout\"") {
+                saw_timeout_error = true;
+                break;
+            }
+        }
+        assert!(saw_timeout_error, "expired NDJSON stream must emit query_timeout");
+
+        // Verify the cursor was released by the timeout path before the body is even dropped.
+        let next_page = service
+            .execute_page(&session, query_request("http-after-timeout", "MATCH (n) RETURN n.id"), None, 1)
+            .await
+            .expect("timeout must release the cursor immediately");
+        assert!(next_page.page.next_cursor.is_some());
+        drop(body_stream);
+    }
+
+    fn parameterized_gds_request(query_id: &str) -> ClientQueryRequest {
+        let mut parameters = BTreeMap::new();
+        parameters.insert(
+            "name".to_string(),
+            QueryParameterValue::Scalar(VertexPropertyValue::String("social".to_string())),
+        );
+        query_request(query_id, "CALL gds.pageRank.stream($name)").with_query_parameters(parameters)
+    }
+
+    #[tokio::test]
+    async fn dropping_a_parameterized_gds_ndjson_response_releases_its_server_cursor() {
+        let service = cursor_limited_service(Arc::new(NdjsonTestClient::simple()), 2);
+        let session = authenticate(&service);
+        let request = parameterized_gds_request("http-gds-dropped-stream");
+        let first_page = service.execute_page(&session, request.clone(), None, 1).await.unwrap();
+        assert!(first_page.page.next_cursor.is_some());
+
+        drop(
+            ndjson_response(
+                service.clone(),
+                session.clone(),
+                request,
+                1,
+                first_page,
+                Instant::now() + Duration::from_secs(1),
+                1_000,
+            )
+            .unwrap(),
+        );
+
+        let next_page = wait_for_cursor_capacity(&service, &session, "http-gds-next-stream").await;
+        assert!(next_page.page.next_cursor.is_some());
+    }
+
+    #[tokio::test]
+    async fn parameterized_gds_ndjson_stream_timeout_releases_its_server_cursor() {
+        let service = cursor_limited_service(Arc::new(NdjsonTestClient::simple()), 2);
+        let session = authenticate(&service);
+        let request = parameterized_gds_request("http-gds-timeout-stream");
+        let first_page = service.execute_page(&session, request.clone(), None, 1).await.unwrap();
+        assert!(first_page.page.next_cursor.is_some());
+
+        let response = ndjson_response(service.clone(), session.clone(), request, 1, first_page, Instant::now(), 1_000).unwrap();
+        let mut body_stream = response.into_body().into_data_stream();
+
+        let mut saw_timeout_error = false;
+        while let Some(chunk) = body_stream.next().await {
+            let chunk = chunk.unwrap();
+            let text = String::from_utf8_lossy(&chunk);
+            if text.contains("\"code\":\"query_timeout\"") {
+                saw_timeout_error = true;
+                break;
+            }
+        }
+        assert!(saw_timeout_error, "expired NDJSON stream must emit query_timeout");
+
+        let next_page = service
+            .execute_page(&session, query_request("http-gds-after-timeout", "MATCH (n) RETURN n.id"), None, 1)
+            .await
+            .expect("timeout must release parameterized GDS cursor immediately");
+        assert!(next_page.page.next_cursor.is_some());
+        drop(body_stream);
+    }
+
+    #[tokio::test]
+    async fn parameterized_gds_ndjson_stream_completes_under_tight_max_query_bytes() {
+        let authorizer = StaticQueryTransportScopeAuthorizer::new()
+            .with_bearer_grant("http-secret", QueryTransportScopeGrant::read_graph(test_scope()))
+            .unwrap();
+        let service = ClientQueryService::new(
+            Arc::new(NdjsonTestClient::simple()),
+            ClientQueryServiceConfig::default()
+                .with_required_bearer_token("http-secret")
+                .with_scope_authorizer(Arc::new(authorizer))
+                .with_max_query_bytes(64)
+                .with_max_page_size(8)
+                .with_server_cursor_limits(1, 1 << 20, 60_000),
+        )
+        .unwrap();
+        let session = authenticate(&service);
+        let request = parameterized_gds_request("http-gds-tight-limit");
+        assert!(request.query.len() <= 64);
+
+        let first_page = service.execute_page(&session, request.clone(), None, 1).await.unwrap();
+        assert!(first_page.page.next_cursor.is_some());
+
+        let response = ndjson_response(
+            service.clone(),
+            session.clone(),
+            request,
+            1,
+            first_page,
+            Instant::now() + Duration::from_secs(1),
+            1_000,
+        )
+        .unwrap();
+        let mut body_stream = response.into_body().into_data_stream();
+
+        let mut rows = 0;
+        let mut saw_summary = false;
+        while let Some(chunk) = body_stream.next().await {
+            let text = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
+            for line in text.lines() {
+                assert!(!line.contains("resource_exhausted"), "unexpected error line: {line}");
+                if line.contains("\"type\":\"row\"") {
+                    rows += 1;
+                } else if line.contains("\"type\":\"summary\"") {
+                    saw_summary = true;
+                }
+            }
+        }
+        assert_eq!(rows, 2);
+        assert!(saw_summary, "stream must finish with a summary line");
     }
 }
