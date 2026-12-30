@@ -3353,10 +3353,11 @@ impl GraphShard {
             }
 
             let mut group_rows = Vec::new();
-            for row in rows {
+            for mut row in rows {
                 if group_limit.is_some_and(|limit| group_rows.len() >= limit) {
                     break;
                 }
+                row.match_relationships.clear();
                 let seeded = if let Some(seed_rows) = self.node_id_predicate_seed_rows(group, budget, &row)? {
                     Some(seed_rows)
                 } else if let Some(seed_rows) = self
@@ -4339,7 +4340,7 @@ impl GraphShard {
                 let matches = self.match_row_pattern(cell_id, &bound_pattern, read_epoch, budget).await?;
                 for matched in matches {
                     budget.check("cypher_match_join")?;
-                    if let Some(joined) = row.join(&matched) {
+                    if let Some(joined) = row.join_in_match(&matched) {
                         self.push_binding_row(&mut next_rows, joined, "cypher_match_join_rows")?;
                     }
                 }
@@ -4436,7 +4437,7 @@ impl GraphShard {
                 self.hydrate_row_relationship_metadata(cell_id, read_epoch, &mut matched, &bound_edge, &mut edge_metadata_cache, budget)
                     .await?;
                 if row_matches_edge_pattern(&matched, &bound_edge)? {
-                    if let Some(joined) = row.join(&matched) {
+                    if let Some(joined) = row.join_in_match(&matched) {
                         self.push_binding_row(&mut next_rows, joined, "cypher_expand_into_rows")?;
                     }
                 }
@@ -4467,7 +4468,7 @@ impl GraphShard {
             for row in rows {
                 for matched in &matches {
                     budget.check("cypher_precomputed_cross_join")?;
-                    if let Some(joined) = row.join(matched) {
+                    if let Some(joined) = row.join_in_match(matched) {
                         self.push_binding_row(&mut next_rows, joined, "cypher_precomputed_cross_join_rows")?;
                     }
                 }
@@ -4514,7 +4515,7 @@ impl GraphShard {
                 continue;
             };
             for matched in matches {
-                if let Some(joined) = row.join(matched) {
+                if let Some(joined) = row.join_in_match(matched) {
                     self.push_binding_row(&mut next_rows, joined, "cypher_hash_join_rows")?;
                 }
             }
@@ -9791,6 +9792,7 @@ struct BindingRow {
     null_relationships: BTreeSet<String>,
     relationship_metadata: BTreeMap<BoundRelationship, EdgeMetadata>,
     metadata: BTreeMap<String, VertexMetadata>,
+    match_relationships: BTreeMap<BoundRelationship, Option<String>>,
 }
 
 /// How a statement's effects went: applied, or refused before anything was
@@ -10197,6 +10199,7 @@ impl BindingRow {
         if !row.bind_relationship(pattern.binding.as_deref(), relationship.clone()) {
             return None;
         }
+        row.match_relationships.insert(relationship.clone(), pattern.binding.clone());
         row.relationship_metadata.insert(relationship, metadata);
         Some(row)
     }
@@ -10292,6 +10295,21 @@ impl BindingRow {
         }
     }
 
+    /// Join two rows belonging to the same `MATCH` clause, rejecting reuse of
+    /// a physical relationship by distinct edge patterns (including anonymous
+    /// ones) while allowing a repeated named relationship variable.
+    fn join_in_match(&self, other: &Self) -> Option<Self> {
+        for (relationship, other_binding) in &other.match_relationships {
+            if let Some(existing_binding) = self.match_relationships.get(relationship) {
+                let same_named_binding = existing_binding.is_some() && existing_binding == other_binding;
+                if !same_named_binding {
+                    return None;
+                }
+            }
+        }
+        self.join(other)
+    }
+
     fn join(&self, other: &Self) -> Option<Self> {
         let mut joined = self.clone();
         for (binding, value) in &other.values {
@@ -10340,6 +10358,12 @@ impl BindingRow {
                     joined.relationship_metadata.insert(relationship.clone(), metadata.clone());
                 }
             }
+        }
+        for (relationship, binding) in &other.match_relationships {
+            joined
+                .match_relationships
+                .entry(relationship.clone())
+                .or_insert_with(|| binding.clone());
         }
         Some(joined)
     }
