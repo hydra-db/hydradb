@@ -20,8 +20,14 @@ open an issue  ->  issue /approved  ->  open a PR  ->  review & merge
 4. Keep the PR small. Change only what the issue asks for.
 
 Only the issue author or a person assigned to the issue can open the PR for it.
-To work on an issue that another person opened, comment on the issue. Ask a
-maintainer to assign it to you.
+To work on an approved issue that another person opened and that has no
+assignee, comment `/take` on it. A bot assigns the issue to you.
+
+- You can have a maximum of 2 open assigned issues until your first PR is merged in this repository. After that, the maximum is 10.
+- Open a PR that links the issue within 7 days. If you do not, a bot removes the assignment, and anyone can `/take` the issue again.
+
+If the issue is not approved yet, or already has an assignee, comment on the
+issue and ask a maintainer.
 
 If a PR does not link an approved issue that is yours, a bot closes it.
 

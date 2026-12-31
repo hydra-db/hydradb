@@ -273,6 +273,8 @@ pub struct GraphCacheEntryCounts {
     pub relationship_row_sets: usize,
     #[cfg(feature = "opencypher")]
     pub relationship_property_row_sets: usize,
+    #[cfg(feature = "opencypher")]
+    pub native_path_results: usize,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -286,6 +288,8 @@ pub struct GraphCacheResidentBytes {
     #[cfg(feature = "opencypher")]
     pub relationship_property_rows: usize,
     #[cfg(feature = "opencypher")]
+    pub native_path_results: usize,
+    #[cfg(feature = "opencypher")]
     pub gds_projected_graphs: usize,
 }
 
@@ -297,6 +301,7 @@ impl GraphCacheResidentBytes {
                 self.relationship_rows
                     .saturating_add(self.source_relationship_rows)
                     .saturating_add(self.relationship_property_rows)
+                    .saturating_add(self.native_path_results)
                     .saturating_add(self.gds_projected_graphs)
             }
             #[cfg(not(feature = "opencypher"))]
@@ -304,5 +309,47 @@ impl GraphCacheResidentBytes {
                 0
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graph_cache_resident_bytes_total_includes_all_fields() {
+        let resident = GraphCacheResidentBytes {
+            matrix_adjacencies: 100,
+            graphblas_matrices: 200,
+            #[cfg(feature = "opencypher")]
+            relationship_rows: 300,
+            #[cfg(feature = "opencypher")]
+            source_relationship_rows: 400,
+            #[cfg(feature = "opencypher")]
+            relationship_property_rows: 500,
+            #[cfg(feature = "opencypher")]
+            native_path_results: 600,
+            #[cfg(feature = "opencypher")]
+            gds_projected_graphs: 700,
+        };
+        #[cfg(feature = "opencypher")]
+        assert_eq!(resident.total(), 100 + 200 + 300 + 400 + 500 + 600 + 700);
+        #[cfg(not(feature = "opencypher"))]
+        assert_eq!(resident.total(), 100 + 200);
+    }
+
+    #[test]
+    fn graph_cache_entry_counts_default() {
+        let counts = GraphCacheEntryCounts::default();
+        assert_eq!(counts.matrix_artifacts, 0);
+        assert_eq!(counts.matrix_adjacencies, 0);
+        assert_eq!(counts.graphblas_matrices, 0);
+        #[cfg(feature = "opencypher")]
+        {
+            assert_eq!(counts.parsed_row_queries, 0);
+            assert_eq!(counts.relationship_row_sets, 0);
+            assert_eq!(counts.relationship_property_row_sets, 0);
+            assert_eq!(counts.native_path_results, 0);
+        }
     }
 }

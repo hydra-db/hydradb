@@ -268,8 +268,13 @@ Config keys include `sourceNode`, `targetNode`, `sourceLabel`, `sourceProperty`,
 optional maximum cost. Setting `targetLabel` or `targetProperty` requires
 `targetValues` as well.
 
+`pathCount` defaults to 1. Without an explicit `pathCount`, `algo.SSpaths`
+returns only a single shortest path even when more exist.
+
 Yieldable columns are `path`, `pathWeight` and `pathCost`. `RETURN` may only
-name columns that were yielded.
+name columns that were yielded, and it may not aggregate over them: `RETURN
+count(path)` is rejected with `unknown path projection count`, so counting
+happens on the client.
 
 Unlike a plain `MATCH`, these are the way to get whole paths back rather than
 endpoint projections.

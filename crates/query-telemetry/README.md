@@ -55,7 +55,7 @@ running receiver keeps inserting through the replicas that are up.
 once it enters the memory buffer. A full queue returns `429`. Invalid reports
 return `422`; invalid authentication returns `401`. Bodies are limited to 128 KiB.
 `GET /healthz` reports queue size, pending events including the current batch,
-inserted event count and ClickHouse health.
+inserted and dropped event counts, and ClickHouse health.
 `GET /readyz` returns `503` after an insert failure or while the queue is full.
 
 `POST /v1/usage` accepts one anonymous usage report (see
@@ -140,12 +140,21 @@ attempts per event, with a two-second timeout per attempt. Network errors, HTTP
 event and log a warning without its query or credentials. Node shutdown allows
 five seconds for pending reports to drain.
 
-The receiver flushes on batch size or interval. A failed ClickHouse insert keeps
-the batch and retries with backoff, up to ten seconds between attempts. Further
-events fill the queue, then receive `429`. SIGINT and SIGTERM stop HTTP intake.
-HTTP requests and the final batch flush share a thirty-second shutdown deadline.
-An unfinished request body cannot keep the receiver alive past this deadline.
-A failed drain exits with an error.
+The receiver flushes on batch size or interval. A failed ClickHouse insert is
+classified by whether retrying the same batch can succeed: transport errors,
+HTTP 408, 429 and 5xx keep the batch and retry with backoff, up to ten seconds
+between attempts, while other 4xx responses and rows that cannot be serialized
+drop the batch (counted as `dropped` in `/healthz` and logged) so one poisoned
+batch cannot wedge the worker for later valid batches. Further events fill the
+queue, then receive `429`. SIGINT and SIGTERM stop HTTP intake; retry backoff
+aborts on shutdown, and the final drain flush makes at most three attempts per
+batch before dropping it. While a table is unhealthy and no rows are buffered,
+the receiver probes it at each interval with an empty `INSERT` into that table,
+which adds no row but fails if the table is missing or `INSERT` is not
+permitted; a successful probe restores readiness without waiting for another
+report. HTTP requests and the final batch flush share a thirty-second shutdown
+deadline. An unfinished request body cannot keep the receiver alive past this
+deadline. A failed drain exits with an error.
 
 Both queues are bounded and live in memory. `202` acknowledges buffering, not a
 durable ClickHouse write. Crashes and exhausted shutdown deadlines can lose

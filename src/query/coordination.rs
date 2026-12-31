@@ -22,8 +22,6 @@ use futures::FutureExt;
 #[cfg(feature = "query-transport")]
 use sha2::{Digest, Sha256};
 #[cfg(feature = "query-transport")]
-use subtle::ConstantTimeEq;
-#[cfg(feature = "query-transport")]
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 #[cfg(feature = "query-transport")]
 use tokio::net::{TcpListener, TcpStream};
@@ -38,6 +36,8 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 #[cfg(feature = "query-transport")]
 use tracing::Instrument as _;
 
+#[cfg(feature = "query-transport")]
+use crate::constant_time_secret_eq;
 #[cfg(feature = "query-transport")]
 use crate::QueryCancellationToken;
 use crate::QueryFailureReason;
@@ -649,13 +649,6 @@ impl QueryTransportCancellationPrincipal {
     pub fn insecure() -> Self {
         Self(QueryTransportPrincipal::insecure())
     }
-}
-
-#[cfg(feature = "query-transport")]
-fn constant_time_secret_eq(left: &str, right: &str) -> bool {
-    let left = Sha256::digest(left.as_bytes());
-    let right = Sha256::digest(right.as_bytes());
-    left.as_slice().ct_eq(right.as_slice()).into()
 }
 
 #[cfg(feature = "query-transport")]
@@ -4771,10 +4764,11 @@ where
         QueryLifecycleFinish::Cancelled => Err(cancelled_query_error()),
         QueryLifecycleFinish::NotCancelled | QueryLifecycleFinish::NotOwned => result,
     };
-    match &result {
-        Ok(_) => runtime.metrics.requests_completed.fetch_add(1, Ordering::Relaxed),
-        Err(_) => runtime.metrics.requests_failed.fetch_add(1, Ordering::Relaxed),
-    };
+    // `transport_error_response` counts the failure, as every caller answers an
+    // error through it.
+    if result.is_ok() {
+        runtime.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
+    }
     result
 }
 
@@ -5272,5 +5266,84 @@ fn transport_remote_error(
             dialect: "QueryTransport",
             feature,
         },
+    }
+}
+
+#[cfg(all(test, feature = "query-transport", feature = "opencypher"))]
+mod request_metrics_tests {
+    use super::*;
+
+    /// Fails every query after the server has admitted it.
+    struct FailingClient;
+
+    fn executor_error() -> GraphError {
+        GraphError::AdmissionRejected {
+            operation: "test",
+            actual: 2,
+            limit: 1,
+        }
+    }
+
+    #[async_trait]
+    impl QueryCellClient for FailingClient {
+        async fn execute_cypher_rows(&self, _context: QueryContext, _query: &str) -> Result<QueryResultSet> {
+            Err(executor_error())
+        }
+
+        async fn execute_cypher_rows_page(
+            &self,
+            _context: QueryContext,
+            _query: &str,
+            _cursor: Option<QueryCursorToken>,
+            _page_size: usize,
+        ) -> Result<QueryResultPage> {
+            Err(executor_error())
+        }
+
+        async fn execute_batch(&self, _context: QueryContext, _operation: crate::QueryBatchOperation) -> Result<QueryResultSet> {
+            Err(executor_error())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_execution_is_counted_once() {
+        let server = TcpQueryServer::bind_with_config(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(FailingClient),
+            QueryTransportServerConfig::default().insecure_allow_unauthenticated(),
+        )
+        .await
+        .unwrap();
+        let client = TcpQueryCellClient::new(server.local_addr()).insecure_allow_plaintext();
+        let query = "MATCH (n {id: 1}) RETURN n.id AS id";
+        let batch = || crate::QueryBatchOperation::OutNeighbors {
+            edge_type: "KNOWS".to_string(),
+            sources: vec![1],
+            source_column: QueryColumn::new("source"),
+            destination_column: QueryColumn::new("destination"),
+        };
+
+        client
+            .execute_cypher_rows(QueryContext::new("cell-a", "rows"), query)
+            .await
+            .unwrap_err();
+        client
+            .execute_cypher_rows_page(QueryContext::new("cell-a", "page"), query, None, 10)
+            .await
+            .unwrap_err();
+        client
+            .execute_batch(QueryContext::new("cell-a", "batch"), batch())
+            .await
+            .unwrap_err();
+        client
+            .execute_batch_page(QueryContext::new("cell-a", "batch-page"), batch(), None, 10)
+            .await
+            .unwrap_err();
+
+        let metrics = server.metrics();
+        assert_eq!(metrics.requests_started, 4);
+        assert_eq!(metrics.requests_completed, 0);
+        assert_eq!(metrics.requests_failed, 4);
+        server.stop().await.unwrap();
     }
 }

@@ -23,7 +23,6 @@ use hydradb::{
 use hydradb_telemetry::{semconv, ErrorClass, Outcome, ServiceIdentity, TelemetryConfig};
 use slatedb::object_store::path::Path;
 use slatedb::object_store::{ObjectStoreExt, PutMode, UpdateVersion};
-use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex as AsyncMutex, Notify, Semaphore};
 use tokio::task::JoinHandle;
@@ -1313,7 +1312,14 @@ async fn main() -> RuntimeResult<()> {
 
     let data_path = env_value("GRAPH_DATA_PATH", "graph/data")?;
     let root_scope = graph_scope()?;
-    let cells = env_value("GRAPH_CELLS", "cell-0")?
+    // graph-node falls back to GRAPH_CELL_ID, not to a fixed cell-0 (`value()`
+    // in src/bin/graph_node/config.rs). Both read the same ConfigMap, so a node
+    // given GRAPH_CELL_ID=cell-7 and no GRAPH_CELLS wrote to cell-7 while the
+    // indexer watched cell-0, found nothing and recorded the scope as skipped,
+    // with no warning. No containment check as graph-node has: an indexer
+    // serves no cell of its own, it builds for the set it is given.
+    let cell_id = env_value("GRAPH_CELL_ID", "cell-0")?;
+    let cells = env_value("GRAPH_CELLS", &cell_id)?
         .split(',')
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -4458,7 +4464,7 @@ fn valid_wake_bearer(headers: &HeaderMap, expected: &str) -> bool {
     let Some((scheme, supplied)) = value.split_once(' ') else {
         return false;
     };
-    scheme.eq_ignore_ascii_case("bearer") && !supplied.is_empty() && bool::from(supplied.as_bytes().ct_eq(expected.as_bytes()))
+    scheme.eq_ignore_ascii_case("bearer") && !supplied.is_empty() && hydradb::constant_time_secret_eq(supplied, expected)
 }
 
 /// The `/metrics` body.
@@ -4876,4 +4882,71 @@ async fn shutdown_signal() -> RuntimeResult<()> {
     #[cfg(not(unix))]
     tokio::signal::ctrl_c().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod bearer_tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    const TOKEN: &str = "local-dev-auth-token-32-characters-long";
+
+    fn authorization(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_str(value).expect("valid header value"));
+        headers
+    }
+
+    fn same_length_wrong_token() -> String {
+        let mut wrong = TOKEN.to_string();
+        wrong.pop();
+        wrong.push('X');
+        wrong
+    }
+
+    #[test]
+    fn accepts_the_configured_token() {
+        assert!(valid_wake_bearer(&authorization(&format!("Bearer {TOKEN}")), TOKEN));
+    }
+
+    #[test]
+    fn accepts_any_case_of_the_bearer_scheme() {
+        assert!(valid_wake_bearer(&authorization(&format!("bearer {TOKEN}")), TOKEN));
+        assert!(valid_wake_bearer(&authorization(&format!("BEARER {TOKEN}")), TOKEN));
+    }
+
+    #[test]
+    fn rejects_a_wrong_token_of_the_same_length() {
+        let wrong = same_length_wrong_token();
+        assert_eq!(wrong.len(), TOKEN.len());
+        assert!(!valid_wake_bearer(&authorization(&format!("Bearer {wrong}")), TOKEN));
+    }
+
+    #[test]
+    fn rejects_shorter_and_longer_tokens() {
+        let shorter = &TOKEN[..TOKEN.len() - 1];
+        let longer = format!("{TOKEN}x");
+        assert!(!valid_wake_bearer(&authorization(&format!("Bearer {shorter}")), TOKEN));
+        assert!(!valid_wake_bearer(&authorization(&format!("Bearer {longer}")), TOKEN));
+    }
+
+    #[test]
+    fn rejects_an_empty_supplied_token() {
+        assert!(!valid_wake_bearer(&authorization("Bearer "), TOKEN));
+    }
+
+    #[test]
+    fn rejects_an_empty_expected_token() {
+        assert!(!valid_wake_bearer(&authorization(&format!("Bearer {TOKEN}")), ""));
+    }
+
+    #[test]
+    fn rejects_a_non_bearer_scheme() {
+        assert!(!valid_wake_bearer(&authorization(&format!("Basic {TOKEN}")), TOKEN));
+    }
+
+    #[test]
+    fn rejects_a_missing_authorization_header() {
+        assert!(!valid_wake_bearer(&HeaderMap::new(), TOKEN));
+    }
 }
