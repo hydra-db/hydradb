@@ -276,10 +276,21 @@ impl TelemetryConfig {
             ) {
                 // Match the OTel SDK fallback: a missing or invalid ratio is
                 // 1.0 for an explicitly selected ratio sampler.
-                config.sample_ratio = get("OTEL_TRACES_SAMPLER_ARG")
+                let sampler_arg = get("OTEL_TRACES_SAMPLER_ARG");
+                let ratio = sampler_arg
+                    .as_deref()
                     .and_then(|value| value.trim().parse::<f64>().ok())
-                    .filter(|ratio| (0.0..=1.0).contains(ratio))
-                    .unwrap_or(1.0);
+                    .filter(|ratio| (0.0..=1.0).contains(ratio));
+
+                config.sample_ratio = match ratio {
+                    Some(ratio) => ratio,
+                    None => {
+                        if let Some(value) = sampler_arg {
+                            eprintln!("hydradb-telemetry: invalid OTEL_TRACES_SAMPLER_ARG={value:?}; using 1.0");
+                        }
+                        1.0
+                    }
+                };
             }
         } else if let Some(ratio) = get("OTEL_TRACES_SAMPLER_ARG")
             .and_then(|value| value.trim().parse::<f64>().ok())
@@ -414,10 +425,17 @@ mod tests {
 
     #[test]
     fn invalid_ratio_for_selected_ratio_sampler_falls_back_to_one() {
-        let config = config(Some("traceidratio"), Some("not-a-ratio"));
+        for (sampler, expected) in [
+            ("traceidratio", TraceSampler::TraceIdRatio),
+            ("parentbased_traceidratio", TraceSampler::ParentBasedTraceIdRatio),
+        ] {
+            for ratio in ["not-a-ratio", "5%", "20", "-0.1", "1.1"] {
+                let config = config(Some(sampler), Some(ratio));
 
-        assert_eq!(config.trace_sampler, TraceSampler::TraceIdRatio);
-        assert_eq!(config.sample_ratio, 1.0);
+                assert_eq!(config.trace_sampler, expected);
+                assert_eq!(config.sample_ratio, 1.0);
+            }
+        }
     }
 
     #[test]
