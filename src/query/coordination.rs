@@ -77,6 +77,10 @@ const DEFAULT_QUERY_TRANSPORT_CLIENT_MAX_CONTROL_CONNECTIONS: usize = 8;
 const DEFAULT_QUERY_TRANSPORT_RESERVED_CONTROL_CONNECTIONS: usize = 8;
 #[cfg(feature = "query-transport")]
 const DEFAULT_QUERY_TRANSPORT_MAX_CONNECTION_AGE_MS: u64 = 300_000;
+// Below the server's idle timeout, which closes idle connections without a
+// frame: a pooled connection idle longer than that is already dead.
+#[cfg(feature = "query-transport")]
+const DEFAULT_QUERY_TRANSPORT_CLIENT_MAX_IDLE_MS: u64 = DEFAULT_QUERY_TRANSPORT_IDLE_TIMEOUT_MS / 2;
 
 #[cfg(feature = "query-transport")]
 #[derive(Clone)]
@@ -89,6 +93,10 @@ pub struct QueryTransportClientConfig {
     pub max_connections: usize,
     pub max_control_connections: usize,
     pub max_connection_age: Duration,
+    /// A pooled connection idle this long is discarded, not reused. Keep it
+    /// below the server's `idle_timeout`: the server closes idle connections
+    /// without a frame, so a longer bound hands out dead sockets.
+    pub max_idle_time: Duration,
     pub allow_plaintext: bool,
     #[cfg(feature = "query-transport-tls")]
     pub tls_server_name: Option<String>,
@@ -110,6 +118,7 @@ impl Default for QueryTransportClientConfig {
             max_connections: DEFAULT_QUERY_TRANSPORT_CLIENT_MAX_CONNECTIONS,
             max_control_connections: DEFAULT_QUERY_TRANSPORT_CLIENT_MAX_CONTROL_CONNECTIONS,
             max_connection_age: Duration::from_millis(DEFAULT_QUERY_TRANSPORT_MAX_CONNECTION_AGE_MS),
+            max_idle_time: Duration::from_millis(DEFAULT_QUERY_TRANSPORT_CLIENT_MAX_IDLE_MS),
             allow_plaintext: false,
             #[cfg(feature = "query-transport-tls")]
             tls_server_name: None,
@@ -225,6 +234,11 @@ impl QueryTransportClientConfig {
         self
     }
 
+    pub fn with_max_idle_time(mut self, max_idle_time: Duration) -> Self {
+        self.max_idle_time = max_idle_time;
+        self
+    }
+
     pub fn insecure_allow_plaintext(mut self) -> Self {
         self.allow_plaintext = true;
         self
@@ -255,6 +269,9 @@ impl QueryTransportClientConfig {
         }
         if self.max_connection_age.is_zero() {
             return transport_config_error("max_connection_age must be greater than zero");
+        }
+        if self.max_idle_time.is_zero() {
+            return transport_config_error("max_idle_time must be greater than zero");
         }
         if self.max_connections == 0 || self.max_control_connections == 0 {
             return transport_config_error("client connection and control-connection limits must be greater than zero");
@@ -1619,6 +1636,7 @@ impl<T> QueryTransportIo for T where T: AsyncRead + AsyncWrite + Send + Unpin {}
 struct PooledQueryTransportConnection {
     io: Box<dyn QueryTransportIo>,
     created_at: Instant,
+    idle_since: Instant,
     tls_generation: u64,
 }
 
@@ -1691,6 +1709,12 @@ impl TcpQueryCellClient {
 
     pub fn with_max_connection_age(mut self, max_connection_age: Duration) -> Self {
         self.config.max_connection_age = max_connection_age;
+        self
+    }
+
+    /// See [`QueryTransportClientConfig::max_idle_time`].
+    pub fn with_max_idle_time(mut self, max_idle_time: Duration) -> Self {
+        self.config.max_idle_time = max_idle_time;
         self
     }
 
@@ -2362,6 +2386,7 @@ impl TcpQueryCellClient {
                 return Ok(PooledQueryTransportConnection {
                     io: Box::new(stream),
                     created_at: Instant::now(),
+                    idle_since: Instant::now(),
                     tls_generation: self.current_tls_generation(),
                 });
             }
@@ -2370,6 +2395,7 @@ impl TcpQueryCellClient {
         Ok(PooledQueryTransportConnection {
             io: Box::new(stream),
             created_at: Instant::now(),
+            idle_since: Instant::now(),
             tls_generation: self.current_tls_generation(),
         })
     }
@@ -2378,6 +2404,7 @@ impl TcpQueryCellClient {
         let mut pool = self.pool.lock().await;
         while let Some(connection) = pool.pop() {
             if connection.created_at.elapsed() < self.config.max_connection_age
+                && connection.idle_since.elapsed() < self.config.max_idle_time
                 && connection.tls_generation == self.current_tls_generation()
             {
                 return Some(connection);
@@ -2386,13 +2413,14 @@ impl TcpQueryCellClient {
         None
     }
 
-    async fn recycle_connection(&self, connection: PooledQueryTransportConnection) {
+    async fn recycle_connection(&self, mut connection: PooledQueryTransportConnection) {
         if self.config.max_idle_connections == 0
             || connection.created_at.elapsed() >= self.config.max_connection_age
             || connection.tls_generation != self.current_tls_generation()
         {
             return;
         }
+        connection.idle_since = Instant::now();
         let mut pool = self.pool.lock().await;
         if pool.len() < self.config.max_idle_connections {
             pool.push(connection);
@@ -5269,6 +5297,16 @@ fn transport_remote_error(
     }
 }
 
+#[cfg(all(test, feature = "query-transport"))]
+mod idle_pool_tests {
+    use super::*;
+
+    struct EmptyQueryClient;
+
+    #[async_trait::async_trait]
+    impl QueryCellClient for EmptyQueryClient {
+        async fn execute_cypher_rows(&self, _context: QueryContext, _query: &str) -> Result<QueryResultSet> {
+            Ok(QueryResultSet::new(Vec::new(), Vec::new()))
 #[cfg(all(test, feature = "query-transport", feature = "opencypher"))]
 mod request_metrics_tests {
     use super::*;
@@ -5297,6 +5335,38 @@ mod request_metrics_tests {
             _cursor: Option<QueryCursorToken>,
             _page_size: usize,
         ) -> Result<QueryResultPage> {
+            Ok(QueryResultPage::new(Vec::new(), Vec::new(), None))
+        }
+    }
+
+    /// The server drops a connection idle past its `idle_timeout` without a
+    /// close frame. The client pool must not hand that dead socket to the next
+    /// request, and must still reuse a connection that is only briefly idle.
+    #[tokio::test]
+    async fn a_connection_idle_past_the_server_timeout_is_not_reused() {
+        let server = TcpQueryServer::bind_with_config(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(EmptyQueryClient),
+            QueryTransportServerConfig::default()
+                .with_required_bearer_token("token")
+                .with_idle_timeout(Duration::from_millis(500))
+                .insecure_allow_plaintext(),
+        )
+        .await
+        .unwrap();
+        let client = TcpQueryCellClient::new(server.local_addr())
+            .with_bearer_token("token")
+            .with_max_idle_time(Duration::from_millis(250))
+            .insecure_allow_plaintext();
+        let query = |id: &str| client.execute_cypher_rows(QueryContext::new("cell-a", id), "RETURN 1");
+
+        query("q1").await.unwrap();
+        query("q2").await.unwrap();
+        assert_eq!(client.metrics().connections_reused, 1, "a briefly idle connection is reused");
+
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        query("q3").await.expect("a request after the server's idle timeout succeeds");
+        assert_eq!(client.metrics().connections_created, 2);
             Err(executor_error())
         }
 
