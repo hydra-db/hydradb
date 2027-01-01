@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **OpenTelemetry trace sampling.** Honor standard `OTEL_TRACES_SAMPLER`
+  selections and apply `OTEL_TRACES_SAMPLER_ARG` to ratio-based samplers. A
+  standalone argument continues to configure HydraDB's default sampler and
+  preserve its forced-keep exceptions. Unrecognized selectors retain HydraDB's
+  default 5% sampler and emit a warning instead of sampling every trace. (#543)
 - **Docker quickstart on Linux without sudo.** The README `docker run` now
   runs the node as your own user with one `.hydradb` mount, so it can read the
   `0600` token and you can delete everything it writes. The README also shows
