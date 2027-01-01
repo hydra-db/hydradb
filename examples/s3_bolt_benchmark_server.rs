@@ -214,6 +214,7 @@ fn graph_options(fanout: u64, max_hop: u8, cache_dir: std::path::PathBuf) -> Gra
                 max_traversal_hops: max_hop,
                 max_artifact_build_edges: edges.saturating_add(1),
                 max_query_result_vertices: usize::try_from(fanout.saturating_add(1_024)).unwrap_or(usize::MAX),
+                max_query_result_rows: usize::try_from(fanout.saturating_add(1_024)).unwrap_or(usize::MAX),
                 max_query_intermediate_rows: usize::try_from(edges.saturating_add(1_024)).unwrap_or(usize::MAX),
                 max_query_index_candidates: usize::try_from(edges.saturating_add(1_024)).unwrap_or(usize::MAX),
                 max_query_scan_edges: edges.saturating_mul(2).max(1),
