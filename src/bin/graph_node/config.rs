@@ -723,7 +723,7 @@ mod tests {
     #[test]
     fn duplicate_graph_cells_are_rejected_by_name() {
         for cells in ["cell-0,cell-0", "cell-0,cell-1, cell-0 "] {
-            let error = cells_config(cells).err().expect("a duplicate cell must be rejected");
+            let error = cells_config(cells).expect_err("a duplicate cell must be rejected");
             assert_eq!(error.to_string(), "GRAPH_CELLS lists cell-0 more than once");
         }
         assert_eq!(cells_config("cell-0,cell-1").unwrap().cells, ["cell-0", "cell-1"]);
