@@ -775,7 +775,7 @@ impl Binder {
         let ProjectionItems::Items(items) = &returned.items else {
             return unsupported("RETURN * lowering is not implemented");
         };
-        if !returned.group_by.is_empty() {
+        if returned.group_by.is_some() {
             return unsupported("GQL GROUP BY is not implemented");
         }
         let pages = !returned.order_by.is_empty() || returned.skip.is_some() || returned.limit.is_some();

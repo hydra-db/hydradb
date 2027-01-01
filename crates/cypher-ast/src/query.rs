@@ -297,7 +297,7 @@ pub struct WithClause {
     pub table_only: bool,
     pub quantifier: Option<SetQuantifier>,
     pub items: ProjectionItems,
-    pub group_by: Vec<Expression>,
+    pub group_by: Option<GroupBy>,
     pub order_by: Vec<SortItem>,
     pub skip: Option<Expression>,
     pub limit: Option<Expression>,
@@ -599,6 +599,28 @@ pub enum SetQuantifier {
     Distinct,
 }
 
+/// An explicit `GROUP BY` (§14.11). `None` in a clause means none was
+/// written: grouping then follows from the aggregates among the items.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GroupBy {
+    /// `GROUP BY k, ...`: the listed grouping keys.
+    Keys(Vec<Expression>),
+    /// `GROUP BY ALL`: every item that does not aggregate is a key.
+    All,
+    /// `GROUP BY ()`: the empty grouping set, one group over the whole table.
+    Empty,
+}
+
+impl GroupBy {
+    /// The keys written out; `ALL` and `()` name none.
+    pub fn keys(&self) -> &[Expression] {
+        match self {
+            Self::Keys(keys) => keys,
+            Self::All | Self::Empty => &[],
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ProjectionItems {
     /// `*`, then any further items: `WITH *, n.score * 10 AS scaled`. The
@@ -662,7 +684,7 @@ pub enum NullOrdering {
 pub struct ReturnClause {
     pub quantifier: Option<SetQuantifier>,
     pub items: ProjectionItems,
-    pub group_by: Vec<Expression>,
+    pub group_by: Option<GroupBy>,
     pub order_by: Vec<SortItem>,
     pub skip: Option<Expression>,
     pub limit: Option<Expression>,

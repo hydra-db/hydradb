@@ -84,3 +84,42 @@ async fn constant_explicit_group_has_no_group_on_empty_input() {
         rows![["2"]]
     );
 }
+
+// `GROUP BY ALL` and `GROUP BY ()` (#292). These follow the grammar's forms
+// and were not probed on Neo4j.
+
+#[tokio::test]
+async fn group_by_all_keys_every_item_that_does_not_aggregate() {
+    assert_eq!(table(&run("RETURN 1 AS one GROUP BY ALL").await), rows![["1"]]);
+    let result = run("MATCH (i:Item) RETURN i.kind AS kind, count(*) AS total GROUP BY ALL ORDER BY kind ASC").await;
+    assert_eq!(table(&result), rows![["\"fruit\"", "4"], ["\"veg\"", "2"]]);
+    assert_eq!(
+        table(&run("UNWIND [1, 1, 2] AS x RETURN x AS k GROUP BY ALL ORDER BY k ASC").await),
+        rows![["1"], ["2"]]
+    );
+    assert_eq!(
+        table(&run("UNWIND [1, 1, 2] AS x WITH x AS k, count(*) AS c GROUP BY ALL RETURN k, c ORDER BY k ASC").await),
+        rows![["1", "2"], ["2", "1"]]
+    );
+}
+
+#[tokio::test]
+async fn the_empty_grouping_set_is_one_group_over_the_whole_table() {
+    assert_eq!(table(&run("RETURN count(*) AS total GROUP BY ()").await), rows![["1"]]);
+    assert_eq!(
+        table(&run("MATCH (n:Missing) RETURN count(*) AS n GROUP BY ()").await),
+        rows![["0"]]
+    );
+    assert_eq!(
+        table(&run("UNWIND [1, 1, 2] AS x WITH count(*) AS c GROUP BY () RETURN c").await),
+        rows![["3"]]
+    );
+}
+
+#[tokio::test]
+async fn the_empty_grouping_set_refuses_an_item_that_does_not_aggregate() {
+    assert!(refusal("UNWIND [1, 2] AS x RETURN x AS k, count(*) AS c GROUP BY ()")
+        .await
+        .contains("neither a GROUP BY key nor computed from one"));
+    assert!(refusal("RETURN 1 AS one GROUP BY ()").await.contains("every item aggregates"));
+}

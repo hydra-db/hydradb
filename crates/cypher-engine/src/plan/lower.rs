@@ -4,9 +4,9 @@ use std::cell::Cell;
 use std::collections::{BTreeSet, VecDeque};
 
 use hydradb_cypher_ast::{
-    BinaryOperator, CallClause, Clause, Direction, Document, ElementTest, Expression, GqlStatus, Identifier, LabelExpression, Literal,
-    MatchClause, NodePattern, NullOrdering, OrderDirection, PathMode, PathPattern, PatternElement, Projection, ProjectionItems, Query,
-    QueryFailureReason, ReturnClause, SetQuantifier, Statement, UnaryOperator, WithClause,
+    BinaryOperator, CallClause, Clause, Direction, Document, ElementTest, Expression, GqlStatus, GroupBy, Identifier, LabelExpression,
+    Literal, MatchClause, NodePattern, NullOrdering, OrderDirection, PathMode, PathPattern, PatternElement, Projection, ProjectionItems,
+    Query, QueryFailureReason, ReturnClause, SetQuantifier, Statement, UnaryOperator, WithClause,
 };
 
 use super::resolve_value_type;
@@ -795,7 +795,7 @@ fn lower_validated_query(
 ) -> GraphPlanResult<LoweredQuery> {
     if !sort_keys_validated {
         if let Some(Clause::Return(returned)) = query.clauses.last() {
-            if !returned.group_by.is_empty() {
+            if returned.group_by.is_some() {
                 check_restricted_sort_keys(returned, returned.items.items())
                     .map_err(|error| error.in_operation(operation::ORDER_BY_AND_PAGE))?;
                 sort_keys_validated = true;
@@ -1967,7 +1967,7 @@ fn lower_validated_query(
             fixed: record.iter().cloned().collect(),
             table_columns: table_columns.iter().cloned().collect(),
             defined: Vec::new(),
-            explicit_grouping: !returned.group_by.is_empty(),
+            explicit_grouping: returned.group_by.is_some(),
         },
         operation: hydradb_cypher_ast::operation::RETURN,
         input: Box::new(plan),
@@ -2132,7 +2132,7 @@ fn with_next_definitions(query: &Query, outer: &OuterScope) -> Option<Query> {
                                     })
                                     .collect(),
                             ),
-                            group_by: Vec::new(),
+                            group_by: None,
                             order_by: Vec::new(),
                             skip: None,
                             limit: None,
@@ -2183,7 +2183,7 @@ fn finish_before_next(query: &Query, outer: &OuterScope) -> GraphPlanResult<Opti
 fn return_before_next(mut returned: ReturnClause, reserved: &BTreeSet<Symbol>, next_columns: &mut BTreeSet<Symbol>) -> Vec<Clause> {
     let hidden = name_next_columns(&mut returned, reserved, next_columns);
     let restricted = matches!(returned.quantifier, Some(SetQuantifier::Distinct))
-        || !returned.group_by.is_empty()
+        || returned.group_by.is_some()
         || returned.items.items().iter().any(|item| ast_contains_aggregate(&item.expression));
     if restricted {
         rewrite_next_sort_keys(&mut returned);
@@ -2210,7 +2210,7 @@ fn name_next_columns(returned: &mut ReturnClause, reserved: &BTreeSet<Symbol>, n
             .iter()
             .map(|item| &item.expression)
             .chain(returned.order_by.iter().map(|sort| &sort.expression))
-            .chain(returned.group_by.iter());
+            .chain(returned.group_by.iter().flat_map(GroupBy::keys));
         for expression in read {
             used.extend(
                 expression_bindings(expression)
@@ -2626,7 +2626,7 @@ fn check_value_cardinality(query: &Query, plan: &GraphLogicalPlan) -> GraphPlanR
         }
         _ => false,
     };
-    if returned.group_by.is_empty() && ungrouped {
+    if matches!(returned.group_by, None | Some(GroupBy::Empty)) && ungrouped {
         Ok(())
     } else {
         Err(GraphPlanError::syntax(
@@ -2905,7 +2905,7 @@ fn lower_with(
             fixed: context.record.iter().cloned().collect(),
             table_columns: context.table_columns.iter().cloned().collect(),
             defined: Vec::new(),
-            explicit_grouping: !with.group_by.is_empty(),
+            explicit_grouping: with.group_by.is_some(),
         },
         operation,
         input: Box::new(input),
@@ -2949,6 +2949,48 @@ enum ExplicitGrouping {
 /// The prefix hidden GROUP BY keys are projected under; see
 /// [`ExplicitGrouping::Hidden`].
 const GROUP_KEY_PREFIX: &str = "__hydradb_group_";
+
+/// The keys an explicit GROUP BY stands for, or `None` where the clause
+/// groups as it would with no GROUP BY.
+fn grouping_keys(items: &[Projection], group_by: &GroupBy, clause: &str) -> GraphPlanResult<Option<Vec<Expression>>> {
+    match group_by {
+        GroupBy::Keys(keys) => Ok(Some(keys.clone())),
+        // Every item that does not aggregate is a key. With none, the whole
+        // table is one group, as it is with no GROUP BY.
+        GroupBy::All => {
+            let keys: Vec<Expression> = items
+                .iter()
+                .filter(|item| !ast_contains_aggregate(&item.expression))
+                .map(|item| item.alias.clone().map_or_else(|| item.expression.clone(), Expression::Identifier))
+                .collect();
+            Ok((!keys.is_empty()).then_some(keys))
+        }
+        // The empty grouping set: one group over the whole table, which is
+        // what no GROUP BY gives when every item aggregates.
+        GroupBy::Empty => {
+            // An item that neither aggregates nor is constant is refused here.
+            explicit_grouping(items, &[], clause)?;
+            if items.iter().all(|item| ast_contains_aggregate(&item.expression)) {
+                Ok(None)
+            } else {
+                // A constant item would group a table with no rows into no
+                // groups, where the empty grouping set still has one.
+                Err(GraphPlanError::UnsupportedCypher(
+                    QueryFailureReason::Return,
+                    format!("{clause} with GROUP BY () runs only when every item aggregates"),
+                ))
+            }
+        }
+    }
+}
+
+/// The keys a `GROUP BY` writes out, for rewriting in place.
+fn group_keys_mut(group_by: &mut Option<GroupBy>) -> &mut [Expression] {
+    match group_by {
+        Some(GroupBy::Keys(keys)) => keys,
+        _ => &mut [],
+    }
+}
 
 /// Classify an explicit GROUP BY against the items it groups.
 ///
@@ -3224,7 +3266,7 @@ fn check_sort_aggregates(query: &Query) -> GraphPlanResult<()> {
             ProjectionItems::All(items) | ProjectionItems::Items(items) => items,
         };
         let aggregates = items.iter().any(|item| ast_contains_aggregate(&item.expression));
-        let grouped = !returned.group_by.is_empty() || aggregates;
+        let grouped = returned.group_by.is_some() || aggregates;
         if !grouped && returned.order_by.iter().any(|sort| ast_contains_aggregate(&sort.expression)) {
             return Err(GraphPlanError::syntax(
                 QueryFailureReason::OrderWindow,
@@ -3252,7 +3294,7 @@ fn check_sort_aggregates(query: &Query) -> GraphPlanResult<()> {
 /// reads it.
 fn check_restricted_sort_keys(returned: &ReturnClause, items: &[Projection]) -> GraphPlanResult<()> {
     let aggregates = items.iter().any(|item| ast_contains_aggregate(&item.expression));
-    let grouped = !returned.group_by.is_empty() || aggregates;
+    let grouped = returned.group_by.is_some() || aggregates;
     let distinct = matches!(returned.quantifier, Some(SetQuantifier::Distinct));
     if !(distinct || grouped) {
         return Ok(());
@@ -3264,7 +3306,7 @@ fn check_restricted_sort_keys(returned: &ReturnClause, items: &[Projection]) -> 
             _ => None,
         })
         .collect();
-    for key in &returned.group_by {
+    for key in returned.group_by.iter().flat_map(GroupBy::keys) {
         let mut names = Vec::new();
         references_outside_aggregates(key, &mut names);
         readable.extend(names.into_iter().map(Identifier::as_str));
@@ -3502,7 +3544,7 @@ fn group_input(input: Vec<Projection>) -> Clause {
         table_only: false,
         quantifier: None,
         items: ProjectionItems::All(input),
-        group_by: Vec::new(),
+        group_by: None,
         order_by: Vec::new(),
         skip: None,
         limit: None,
@@ -3517,12 +3559,14 @@ fn reserved_query_names(query: &Query) -> BTreeSet<Symbol> {
             Clause::With(with) => with
                 .group_by
                 .iter()
+                .flat_map(GroupBy::keys)
                 .chain(with.order_by.iter().map(|s| &s.expression))
                 .chain(with.predicate.iter())
                 .collect(),
             Clause::Return(returned) => returned
                 .group_by
                 .iter()
+                .flat_map(GroupBy::keys)
                 .chain(returned.order_by.iter().map(|s| &s.expression))
                 .collect(),
             Clause::Unwind(unwind) => vec![&unwind.expression],
@@ -3711,7 +3755,11 @@ fn query_free_references(query: &Query, outer: &BTreeSet<Symbol>) -> BTreeSet<Sy
             // incoming names, the WHERE and sort keys only what it projects.
             Clause::With(with) => {
                 let (ProjectionItems::All(items) | ProjectionItems::Items(items)) = &with.items;
-                for expression in items.iter().map(|item| &item.expression).chain(&with.group_by) {
+                for expression in items
+                    .iter()
+                    .map(|item| &item.expression)
+                    .chain(with.group_by.iter().flat_map(GroupBy::keys))
+                {
                     collect_reads(expression, &outer, &local, &mut reads);
                 }
                 project_scope(&with.items, &mut local, &mut outer);
@@ -3730,7 +3778,11 @@ fn query_free_references(query: &Query, outer: &BTreeSet<Symbol>) -> BTreeSet<Sy
             // incoming ones (§14.10 Syntax Rule 4).
             Clause::Return(returned) => {
                 let (ProjectionItems::All(items) | ProjectionItems::Items(items)) = &returned.items;
-                for expression in items.iter().map(|item| &item.expression).chain(&returned.group_by) {
+                for expression in items
+                    .iter()
+                    .map(|item| &item.expression)
+                    .chain(returned.group_by.iter().flat_map(GroupBy::keys))
+                {
                     collect_reads(expression, &outer, &local, &mut reads);
                 }
                 let sorted = local
@@ -3812,7 +3864,7 @@ fn project_scope(items: &ProjectionItems, local: &mut BTreeSet<Symbol>, outer: &
 
 /// The inner WITH of a hidden-key rewrite: projection and grouping only.
 fn grouping_with(items: Vec<Projection>, aggregates: bool, explicit: bool) -> Clause {
-    let group_by = if explicit && aggregates {
+    let keys: Vec<Expression> = if explicit && aggregates {
         items
             .iter()
             .filter(|item| !ast_contains_aggregate(&item.expression))
@@ -3829,7 +3881,7 @@ fn grouping_with(items: Vec<Projection>, aggregates: bool, explicit: bool) -> Cl
         // With nothing aggregating, the groups are the distinct rows.
         quantifier: (!aggregates).then_some(SetQuantifier::Distinct),
         items: ProjectionItems::Items(items),
-        group_by,
+        group_by: (!keys.is_empty()).then_some(GroupBy::Keys(keys)),
         order_by: Vec::new(),
         skip: None,
         limit: None,
@@ -3841,8 +3893,8 @@ fn grouping_with(items: Vec<Projection>, aggregates: bool, explicit: bool) -> Cl
 /// Unions keep their arms; each arm is normalized when it is lowered.
 fn normalize_explicit_grouping(query: &Query, reserved: &BTreeSet<Symbol>) -> GraphPlanResult<Option<Query>> {
     let grouped = query.clauses.iter().enumerate().any(|(index, clause)| match clause {
-        Clause::With(with) => !with.group_by.is_empty(),
-        Clause::Return(returned) => !returned.group_by.is_empty() && !matches!(query.clauses.get(index + 1), Some(Clause::Next)),
+        Clause::With(with) => with.group_by.is_some(),
+        Clause::Return(returned) => returned.group_by.is_some() && !matches!(query.clauses.get(index + 1), Some(Clause::Next)),
         _ => false,
     });
     if !grouped {
@@ -3855,19 +3907,31 @@ fn normalize_explicit_grouping(query: &Query, reserved: &BTreeSet<Symbol>) -> Gr
     let mut clauses = Vec::with_capacity(query.clauses.len() + 1);
     for (index, clause) in query.clauses.iter().enumerate() {
         match clause {
-            Clause::With(with) if !with.group_by.is_empty() => {
+            Clause::With(
+                with @ WithClause {
+                    group_by: Some(group_by), ..
+                },
+            ) => {
                 let ProjectionItems::Items(items) = &with.items else {
                     return Err(star_refused("WITH"));
                 };
-                match explicit_grouping(items, &with.group_by, "WITH")? {
+                let Some(keys) = grouping_keys(items, group_by, "WITH")? else {
+                    clauses.push(Clause::With(WithClause {
+                        group_by: None,
+                        ..with.clone()
+                    }));
+                    continue;
+                };
+                match explicit_grouping(items, &keys, "WITH")? {
                     ExplicitGrouping::Projected => clauses.push(Clause::With(WithClause {
-                        order_by: keys_read_as_items(&with.order_by, items, &with.group_by),
+                        order_by: keys_read_as_items(&with.order_by, items, &keys),
+                        group_by: Some(GroupBy::Keys(keys)),
                         ..with.clone()
                     })),
                     ExplicitGrouping::Distinct => clauses.push(Clause::With(WithClause {
                         quantifier: Some(SetQuantifier::Distinct),
-                        group_by: Vec::new(),
-                        order_by: keys_read_as_items(&with.order_by, items, &with.group_by),
+                        group_by: None,
+                        order_by: keys_read_as_items(&with.order_by, items, &keys),
                         ..with.clone()
                     })),
                     ExplicitGrouping::Hidden(hidden) => {
@@ -3911,7 +3975,7 @@ fn normalize_explicit_grouping(query: &Query, reserved: &BTreeSet<Symbol>) -> Gr
                         }
                         clauses.push(Clause::With(WithClause {
                             items: ProjectionItems::Items(projected),
-                            group_by: Vec::new(),
+                            group_by: None,
                             ..with
                         }));
                         if reads_hidden {
@@ -3922,19 +3986,31 @@ fn normalize_explicit_grouping(query: &Query, reserved: &BTreeSet<Symbol>) -> Gr
             }
             // NEXT must first resolve and name the result columns in their
             // input scope; its resulting WITHs normalize grouping afterward.
-            Clause::Return(returned) if !returned.group_by.is_empty() && !matches!(query.clauses.get(index + 1), Some(Clause::Next)) => {
+            Clause::Return(
+                returned @ ReturnClause {
+                    group_by: Some(group_by), ..
+                },
+            ) if !matches!(query.clauses.get(index + 1), Some(Clause::Next)) => {
                 let ProjectionItems::Items(items) = &returned.items else {
                     return Err(star_refused("RETURN"));
                 };
-                match explicit_grouping(items, &returned.group_by, "RETURN")? {
+                let Some(keys) = grouping_keys(items, group_by, "RETURN")? else {
+                    clauses.push(Clause::Return(ReturnClause {
+                        group_by: None,
+                        ..returned.clone()
+                    }));
+                    continue;
+                };
+                match explicit_grouping(items, &keys, "RETURN")? {
                     ExplicitGrouping::Projected => clauses.push(Clause::Return(ReturnClause {
-                        order_by: keys_read_as_items(&returned.order_by, items, &returned.group_by),
+                        order_by: keys_read_as_items(&returned.order_by, items, &keys),
+                        group_by: Some(GroupBy::Keys(keys)),
                         ..returned.clone()
                     })),
                     ExplicitGrouping::Distinct => clauses.push(Clause::Return(ReturnClause {
                         quantifier: Some(SetQuantifier::Distinct),
-                        group_by: Vec::new(),
-                        order_by: keys_read_as_items(&returned.order_by, items, &returned.group_by),
+                        group_by: None,
+                        order_by: keys_read_as_items(&returned.order_by, items, &keys),
                         ..returned.clone()
                     })),
                     ExplicitGrouping::Hidden(hidden) => {
@@ -3952,7 +4028,7 @@ fn normalize_explicit_grouping(query: &Query, reserved: &BTreeSet<Symbol>) -> Gr
                         }
                         clauses.push(Clause::Return(ReturnClause {
                             items: ProjectionItems::Items(outer),
-                            group_by: Vec::new(),
+                            group_by: None,
                             ..returned.clone()
                         }));
                     }
@@ -4121,7 +4197,7 @@ fn passing_with(items: ProjectionItems, predicate: Option<Expression>) -> WithCl
         table_only: false,
         quantifier: None,
         items,
-        group_by: Vec::new(),
+        group_by: None,
         order_by: Vec::new(),
         skip: None,
         limit: None,
@@ -5817,7 +5893,7 @@ fn resolve_clause_keywords(clause: &Clause, visible: &BTreeSet<Symbol>, record: 
             }
         }
         Clause::With(with) => {
-            let mut projected = resolve_projection_keywords(&mut with.items, &mut with.group_by, visible);
+            let mut projected = resolve_projection_keywords(&mut with.items, group_keys_mut(&mut with.group_by), visible);
             projected.extend(record.iter().cloned());
             for sort in &mut with.order_by {
                 resolve(&mut sort.expression, &projected);
@@ -5857,16 +5933,16 @@ fn resolve_return_keywords(returned: &ReturnClause, visible: &BTreeSet<Symbol>) 
     let (ProjectionItems::All(written) | ProjectionItems::Items(written)) = &returned.items;
     let written = written.clone();
     let mut returned = returned.clone();
-    let projected = resolve_projection_keywords(&mut returned.items, &mut returned.group_by, visible);
+    let projected = resolve_projection_keywords(&mut returned.items, group_keys_mut(&mut returned.group_by), visible);
     let mut unrestricted = visible.clone();
     unrestricted.extend(projected.iter().cloned());
     // After DISTINCT or an aggregation a key reads the items and the grouping
     // keys' names, outside its aggregates (`check_restricted_sort_keys`).
     let restricted = matches!(returned.quantifier, Some(SetQuantifier::Distinct))
-        || !returned.group_by.is_empty()
+        || returned.group_by.is_some()
         || written.iter().any(|item| ast_contains_aggregate(&item.expression));
     let mut readable = projected.clone();
-    for key in &returned.group_by {
+    for key in returned.group_by.iter().flat_map(GroupBy::keys) {
         let mut names = Vec::new();
         references_outside_aggregates(key, &mut names);
         readable.extend(names.into_iter().map(|name| Symbol::from(name.as_str())));
@@ -5990,7 +6066,7 @@ fn yield_projection(incoming: &BTreeSet<Symbol>, yielded: &[Identifier], matched
         table_only: false,
         quantifier: None,
         items: ProjectionItems::Items(items),
-        group_by: Vec::new(),
+        group_by: None,
         order_by: Vec::new(),
         skip: None,
         limit: None,
