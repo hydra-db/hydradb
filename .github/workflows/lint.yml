@@ -1,0 +1,87 @@
+name: Lint
+
+# Runs `cargo fmt --check` and `cargo clippy` through the justfile recipes.
+#
+# It does not run on every push. It runs when a maintainer approves the pull
+# request, so that CI time goes only to changes that a maintainer has read.
+# A fork pull request gets a read-only token and no secrets on this event,
+# which is fine: this job needs neither. A maintainer can also start it by
+# hand from the Actions tab.
+#
+# The default feature set needs no native libraries for clippy: nothing links,
+# and bindgen runs only under `opencypher`. So no apt packages or LAGraph here.
+
+on:
+  pull_request_review:
+    types: [submitted]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Anyone can leave an approving review on a public repository, and the
+  # author association does not show repository access. So ask the API for
+  # the reviewer's permission. `.permission` reports maintain as write.
+  reviewer:
+    name: check reviewer access
+    if: github.event_name == 'pull_request_review' && github.event.review.state == 'approved'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      allowed: ${{ steps.access.outputs.allowed }}
+    steps:
+      - name: Require write access
+        id: access
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEWER: ${{ github.event.review.user.login }}
+        # An API error fails this job, so a broken check shows up as a red
+        # check and not as a lint run that silently never starts.
+        run: |
+          set -euo pipefail
+          permission=$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${REVIEWER}/permission" --jq .permission)
+          echo "${REVIEWER} has ${permission} access"
+          case "$permission" in
+            admin|write) echo "allowed=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "allowed=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+  lint:
+    name: fmt and clippy
+    needs: reviewer
+    if: >-
+      !cancelled() &&
+      (github.event_name == 'workflow_dispatch' || needs.reviewer.outputs.allowed == 'true')
+    # Job level, so that a review that does not start lint cannot cancel a
+    # run that a maintainer started. A new approval cancels the older run.
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install just
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y just
+
+      # Reads rust-toolchain.toml, which pins the version and adds rustfmt and clippy.
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check formatting
+        run: just fmt-check
+
+      - name: Run clippy
+        run: just clippy
