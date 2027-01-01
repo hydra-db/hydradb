@@ -1319,15 +1319,7 @@ async fn main() -> RuntimeResult<()> {
     // with no warning. No containment check as graph-node has: an indexer
     // serves no cell of its own, it builds for the set it is given.
     let cell_id = env_value("GRAPH_CELL_ID", "cell-0")?;
-    let cells = env_value("GRAPH_CELLS", &cell_id)?
-        .split(',')
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    if cells.is_empty() {
-        return Err("GRAPH_CELLS must contain at least one cell".into());
-    }
+    let cells = parse_cells(&env_value("GRAPH_CELLS", &cell_id)?)?;
     let interval = Duration::from_millis(env_value("GRAPH_INDEXER_INTERVAL_MS", "5000")?.parse::<u64>()?);
     if interval.is_zero() {
         return Err("GRAPH_INDEXER_INTERVAL_MS must be greater than zero".into());
@@ -4726,6 +4718,24 @@ fn resolve_env_value(name: &str, raw: Result<String, VarError>, default: &str) -
     }
 }
 
+/// Parses `GRAPH_CELLS`. A duplicate is refused, as `graph-node` does: it would
+/// open and index the same cell twice.
+fn parse_cells(raw: &str) -> RuntimeResult<Vec<String>> {
+    let cells = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    if cells.is_empty() {
+        return Err("GRAPH_CELLS must contain at least one cell".into());
+    }
+    if let Some((_, cell)) = cells.iter().enumerate().find(|(index, cell)| cells[..*index].contains(cell)) {
+        return Err(format!("GRAPH_CELLS lists {cell} more than once").into());
+    }
+    Ok(cells)
+}
+
 fn read_indexer_wake_token() -> RuntimeResult<String> {
     let path = env_value("GRAPH_AUTH_TOKEN_FILE", "/var/run/secrets/slatedb-graph/auth-token")?;
     let token = std::fs::read_to_string(&path)?.trim().to_string();
@@ -4882,6 +4892,20 @@ async fn shutdown_signal() -> RuntimeResult<()> {
     #[cfg(not(unix))]
     tokio::signal::ctrl_c().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod cells_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_graph_cells_are_rejected_by_name() {
+        for cells in ["cell-0,cell-0", "cell-0,cell-1, cell-0 "] {
+            let error = parse_cells(cells).expect_err("a duplicate cell must be rejected");
+            assert_eq!(error.to_string(), "GRAPH_CELLS lists cell-0 more than once");
+        }
+        assert_eq!(parse_cells("cell-0,cell-1").unwrap(), ["cell-0", "cell-1"]);
+    }
 }
 
 #[cfg(test)]

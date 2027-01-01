@@ -152,6 +152,9 @@ impl RuntimeConfig {
         if cells.is_empty() || !cells.iter().any(|cell| cell == &cell_id) {
             return invalid("GRAPH_CELLS must contain GRAPH_CELL_ID");
         }
+        if let Some((_, cell)) = cells.iter().enumerate().find(|(index, cell)| cells[..*index].contains(cell)) {
+            return invalid(format!("GRAPH_CELLS lists {cell} more than once"));
+        }
         let allow_plaintext = parse_bool(&values, "GRAPH_ALLOW_PLAINTEXT", false)?;
         let tls_certificate = optional_path(&values, "GRAPH_TLS_CERTIFICATE");
         let tls_private_key = optional_path(&values, "GRAPH_TLS_PRIVATE_KEY");
@@ -707,5 +710,22 @@ mod tests {
         let config = RuntimeConfig::from_values(values).unwrap();
         assert_eq!(config.max_native_path_result_bytes, 32 * 1024 * 1024);
         assert_eq!(config.graph_memory_config().max_native_path_result_bytes, 32 * 1024 * 1024);
+    }
+
+    fn cells_config(cells: &str) -> ConfigResult<RuntimeConfig> {
+        RuntimeConfig::from_values(BTreeMap::from([
+            ("GRAPH_ALLOW_PLAINTEXT".to_string(), "true".to_string()),
+            ("GRAPH_CELL_ID".to_string(), "cell-0".to_string()),
+            ("GRAPH_CELLS".to_string(), cells.to_string()),
+        ]))
+    }
+
+    #[test]
+    fn duplicate_graph_cells_are_rejected_by_name() {
+        for cells in ["cell-0,cell-0", "cell-0,cell-1, cell-0 "] {
+            let error = cells_config(cells).expect_err("a duplicate cell must be rejected");
+            assert_eq!(error.to_string(), "GRAPH_CELLS lists cell-0 more than once");
+        }
+        assert_eq!(cells_config("cell-0,cell-1").unwrap().cells, ["cell-0", "cell-1"]);
     }
 }
