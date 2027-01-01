@@ -2,7 +2,7 @@
   "schema_version": 1,
   "source_revision": "f0bd88219cb9dd8457f257fc63c45504b189b093",
   "target_count": 43,
-  "record_count": 515,
+  "record_count": 516,
   "allowed_dispositions": [
     "retained",
     "dual-covered",
@@ -16294,6 +16294,31 @@
       "provisional_replacements": [
         "Candidate local declarative case, not yet identified or implemented; prove same query, fixture, parameters, columns, ordering/multiplicity and result/error before any migration. Track differing legacy support explicitly; no executed replacement or dual coverage is claimed."
       ],
+      "disposition": "retained"
+    },
+    {
+      "key": "scalar_functions::coalesce_sorts_stored_and_computed_booleans_together",
+      "package": "hydradb-cypher-engine",
+      "target": "scalar_functions",
+      "source_path": "query-language/shared/tests/engine/scalar_functions.rs",
+      "function": "coalesce_sorts_stored_and_computed_booleans_together",
+      "fixture": "MemoryStorage with four Entity vertices, two with a stored boolean flag",
+      "dialect": "Cypher",
+      "adapters": [
+        "direct hydradb-cypher-engine with MemoryStorage"
+      ],
+      "required_layers": [
+        "Parser",
+        "Semantics",
+        "Execution"
+      ],
+      "assertion_contracts": [
+        "ORDER BY on coalesce(stored boolean, computed comparison) orders all false before all true, then by name."
+      ],
+      "retained_bespoke": [
+        "All source assertions remain authoritative."
+      ],
+      "provisional_replacements": [],
       "disposition": "retained"
     },
     {

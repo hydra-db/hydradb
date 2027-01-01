@@ -4427,7 +4427,9 @@ fn compare_evaluated_values(left: &EvaluatedValue, right: &EvaluatedValue) -> Or
         (EvaluatedValue::Vertex(left), EvaluatedValue::Vertex(right))
         | (EvaluatedValue::Relationship(left), EvaluatedValue::Relationship(right)) => left.cmp(right),
         (EvaluatedValue::Scalar(left), EvaluatedValue::Scalar(right)) => compare_property_values(left, right),
-        (EvaluatedValue::Truth(Some(left)), EvaluatedValue::Truth(Some(right))) => left.cmp(right),
+        (EvaluatedValue::Truth(Some(left)), EvaluatedValue::Truth(Some(right)))
+        | (EvaluatedValue::Truth(Some(left)), EvaluatedValue::Scalar(ScalarValue::Boolean(right)))
+        | (EvaluatedValue::Scalar(ScalarValue::Boolean(left)), EvaluatedValue::Truth(Some(right))) => left.cmp(right),
         (EvaluatedValue::List(left), EvaluatedValue::List(right)) => left
             .iter()
             .zip(right)
@@ -4471,7 +4473,7 @@ fn path_identities(path: &PathValue) -> Vec<u64> {
 
 fn evaluated_value_rank(value: &EvaluatedValue) -> u8 {
     match value {
-        EvaluatedValue::Truth(Some(_)) => 1,
+        EvaluatedValue::Truth(Some(value)) => 4 + scalar_value_rank(&ScalarValue::Boolean(*value)),
         EvaluatedValue::Vertex(_) | EvaluatedValue::Identity(_) => 2,
         EvaluatedValue::Relationship(_) => 3,
         EvaluatedValue::List(_) => 0,
@@ -6947,4 +6949,27 @@ fn window_count(value: &BoundValue, field: &'static str) -> EngineResult<usize> 
 
 fn unsupported(bucket: QueryFailureReason, reason: impl Into<String>) -> EngineError {
     EngineError::UnsupportedPlan(bucket, reason.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computed_and_stored_booleans_have_the_same_sort_rank() {
+        use EvaluatedValue::{Scalar, Truth};
+        use ScalarValue::Boolean;
+
+        for flag in [false, true] {
+            let computed = Truth(Some(flag));
+            let stored = Scalar(Boolean(flag));
+            assert_eq!(compare_evaluated_values(&computed, &stored), Ordering::Equal);
+            for other in [EvaluatedValue::Vertex(1), Scalar(ScalarValue::Integer(0)), Truth(None)] {
+                assert_eq!(
+                    compare_evaluated_values(&computed, &other),
+                    compare_evaluated_values(&stored, &other)
+                );
+            }
+        }
+    }
 }
