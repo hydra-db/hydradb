@@ -70,14 +70,20 @@ fn choose(proposals: &[u8; 16]) -> Choice {
 }
 
 /// Offer 5.4 back to 5.1 with no capabilities, then read the client's pick.
+///
+/// The offer leaves in one write. The JavaScript driver (`neo4j-driver` 5.x)
+/// parses the offer from the first TCP segment it receives. When separate
+/// writes reach it as more than one segment, it reads past the end of that
+/// segment and fails the connection with `RangeError [ERR_OUT_OF_RANGE]`.
 async fn manifest_handshake<S>(stream: &mut S) -> Result<(u8, u8), BoltError>
 where
     S: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
-    stream.write_all(&BOLT_MANIFEST_V1).await?;
-    write_varint(stream, 1).await?;
-    stream.write_all(&[0, 3, 4, 5]).await?;
-    write_varint(stream, 0).await?;
+    let mut offer = BOLT_MANIFEST_V1.to_vec();
+    push_varint(&mut offer, 1);
+    offer.extend_from_slice(&[0, 3, 4, 5]);
+    push_varint(&mut offer, 0);
+    stream.write_all(&offer).await?;
     stream.flush().await?;
     let mut selected = [0_u8; 4];
     stream.read_exact(&mut selected).await?;
@@ -88,19 +94,16 @@ where
     version.ok_or_else(|| BoltError::Protocol("client selected an unsupported manifest version or capability".to_string()))
 }
 
-async fn write_varint<S>(stream: &mut S, mut value: u64) -> Result<(), BoltError>
-where
-    S: AsyncWrite + Unpin + ?Sized,
-{
+fn push_varint(buffer: &mut Vec<u8>, mut value: u64) {
     loop {
         let mut byte = (value & 0x7f) as u8;
         value >>= 7;
         if value != 0 {
             byte |= 0x80;
         }
-        stream.write_all(&[byte]).await?;
+        buffer.push(byte);
         if value == 0 {
-            return Ok(());
+            return;
         }
     }
 }
@@ -137,5 +140,79 @@ where
         Err(BoltError::Protocol(format!(
             "server selected unsupported Bolt version {selected:?}"
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
+
+    use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt, ReadBuf};
+
+    use super::*;
+
+    /// A stream that records the size of each write, so a test can check how
+    /// a response is split into writes, and not only which bytes it holds.
+    struct WriteSizes<S> {
+        inner: S,
+        sizes: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for WriteSizes<S> {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for WriteSizes<S> {
+        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+            if let Poll::Ready(Ok(written)) = &poll {
+                self.sizes.lock().unwrap().push(*written);
+            }
+            poll
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// The proposal `neo4j-driver` 5.28 sends: the manifest, then 5.8 down to
+    /// 5.0, 4.4 down to 4.2, and 3.0. No plain range reaches 5.1 to 5.4 with
+    /// the manifest first, so the server answers with the manifest offer.
+    const JS_DRIVER_PROPOSALS: [u8; 16] = [0, 0, 1, 0xff, 0, 8, 8, 5, 0, 2, 4, 4, 0, 0, 0, 3];
+
+    #[tokio::test]
+    async fn manifest_offer_is_one_write() {
+        let (mut client, server) = duplex(64);
+        let sizes = Arc::new(Mutex::new(Vec::new()));
+        let mut server = WriteSizes {
+            inner: server,
+            sizes: Arc::clone(&sizes),
+        };
+        let server_task = tokio::spawn(async move { server_handshake(&mut server).await });
+
+        client.write_all(&BOLT_MAGIC).await.unwrap();
+        client.write_all(&JS_DRIVER_PROPOSALS).await.unwrap();
+        let mut offer = [0_u8; 10];
+        client.read_exact(&mut offer).await.unwrap();
+        // Manifest v1, one range, 5.4 down to 5.1, no capabilities.
+        assert_eq!(offer, [0, 0, 1, 0xff, 1, 0, 3, 4, 5, 0]);
+        assert_eq!(
+            sizes.lock().unwrap().as_slice(),
+            &[10],
+            "the manifest offer must leave in one write"
+        );
+
+        // The driver picks 5.4 with no capabilities.
+        client.write_all(&[0, 0, 4, 5, 0]).await.unwrap();
+        assert_eq!(server_task.await.unwrap().unwrap(), (5, 4));
     }
 }
