@@ -180,9 +180,16 @@ The rules:
   vertices and edges kept are the first by `sort_key` (empty when not
   declared), then table label, then key: integers by value, everything else
   byte by byte. Sort keys are loaded only for a layer a limit cuts.
-- **Order of results.** Results are not sorted by `sort_key`. Within one depth
-  they come back in internal id order, so sort them yourself if the order
-  matters. When several shortest paths tie, any of them may be returned.
+- **Order of results.** Walk results come back by depth. Within one depth, the
+  order depends on whether a limit cut the layer, so sort them yourself if the
+  order matters:
+  - Seeds, and the vertices of a layer that `max_vertices` cuts, come back by
+    `sort_key`, then table label, then key.
+  - The edges of a layer that `max_edges` cuts come back by table label, then
+    key. Edge tables have no `sort_key`.
+  - All other results come back in internal id order.
+
+  When several shortest paths tie, any of them may be returned.
 
 ### Seeds and keys
 
