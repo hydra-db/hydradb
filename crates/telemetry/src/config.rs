@@ -253,11 +253,9 @@ impl TelemetryConfig {
             config.otlp_logs = !value.trim().eq_ignore_ascii_case("none");
         }
 
-        // `OTEL_TRACES_SAMPLER_ARG` has meaning only when an OTel ratio sampler
-        // is explicitly selected. Without a sampler selector, keep HydraDB's
-        // 5% default and its forced-keep rules. Match the six samplers
-        // implemented by opentelemetry_sdk. Unknown values retain HydraDB's
-        // conservative default rather than unexpectedly sampling every trace.
+        // Match the six samplers implemented by opentelemetry_sdk. Unknown
+        // values retain HydraDB's conservative default rather than unexpectedly
+        // sampling every trace.
         if let Some(sampler) = get("OTEL_TRACES_SAMPLER").filter(|value| !value.trim().is_empty()) {
             config.trace_sampler = match sampler.trim() {
                 "always_on" => TraceSampler::AlwaysOn,
@@ -283,6 +281,13 @@ impl TelemetryConfig {
                     .filter(|ratio| (0.0..=1.0).contains(ratio))
                     .unwrap_or(1.0);
             }
+        } else if let Some(ratio) = get("OTEL_TRACES_SAMPLER_ARG")
+            .and_then(|value| value.trim().parse::<f64>().ok())
+            .filter(|ratio| (0.0..=1.0).contains(ratio))
+        {
+            // Without a selector, preserve HydraDB's standalone ratio setting
+            // and its forced-keep rules. Invalid ratios retain the 5% default.
+            config.sample_ratio = ratio;
         }
 
         if let Some(ms) = get("GRAPH_SLOW_QUERY_MS").and_then(|value| value.trim().parse().ok()) {
@@ -354,11 +359,21 @@ mod tests {
     }
 
     #[test]
-    fn sampler_arg_is_ignored_without_an_explicit_sampler() {
+    fn standalone_sampler_arg_updates_hydradb_default_ratio() {
         let config = config(None, Some("0.8"));
 
         assert_eq!(config.trace_sampler, TraceSampler::HydraDb);
-        assert_eq!(config.sample_ratio, TelemetryConfig::DEFAULT_SAMPLE_RATIO);
+        assert_eq!(config.sample_ratio, 0.8);
+    }
+
+    #[test]
+    fn invalid_standalone_sampler_arg_keeps_hydradb_default_ratio() {
+        for ratio in ["not-a-ratio", "-0.1", "1.1"] {
+            let config = config(None, Some(ratio));
+
+            assert_eq!(config.trace_sampler, TraceSampler::HydraDb);
+            assert_eq!(config.sample_ratio, TelemetryConfig::DEFAULT_SAMPLE_RATIO);
+        }
     }
 
     #[test]
@@ -419,7 +434,7 @@ mod tests {
             let config = config(Some(sampler), Some("1.0"));
 
             assert_eq!(config.trace_sampler, TraceSampler::HydraDb);
-            assert_eq!(config.sample_ratio, TelemetryConfig::DEFAULT_SAMPLE_RATIO);
+            assert_eq!(config.sample_ratio, 1.0);
         }
     }
 }

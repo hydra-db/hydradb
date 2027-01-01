@@ -454,12 +454,15 @@ Trace sampling uses two standard OpenTelemetry settings:
 - `OTEL_TRACES_SAMPLER` selects `always_on`, `always_off`, `traceidratio`,
   `parentbased_always_on`, `parentbased_always_off`, or
   `parentbased_traceidratio`. When unset or empty, HydraDB's default sampler
-  uses a 5% ratio for ordinary root traces and retains its forced-keep
-  exceptions. An unrecognized value emits a warning and uses the same default.
-- `OTEL_TRACES_SAMPLER_ARG` sets the ratio, from `0.0` to `1.0`, for
-  `traceidratio` and `parentbased_traceidratio`. A missing or invalid ratio for
-  either selected sampler defaults to `1.0`. The argument is ignored for every
-  other sampler and when no sampler is selected.
+  uses a 5% ratio for ordinary root traces unless its ratio is configured and
+  retains its forced-keep exceptions. An unrecognized value emits a warning,
+  ignores the ratio argument, and uses the same 5% default.
+- `OTEL_TRACES_SAMPLER_ARG` sets the ratio, from `0.0` to `1.0`, for HydraDB's
+  default sampler when the selector is unset or empty, and for the selected
+  `traceidratio` and `parentbased_traceidratio` samplers. Without a selector,
+  an invalid ratio retains the 5% default. A missing or invalid ratio for an
+  explicitly selected OTel ratio sampler defaults to `1.0`. The argument is
+  ignored for every other sampler.
 
 The optional failed-query telemetry sink is described in
 [crates/query-telemetry/README.md](crates/query-telemetry/README.md).

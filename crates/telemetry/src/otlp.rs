@@ -111,6 +111,22 @@ mod sampler_tests {
     }
 
     #[test]
+    fn standalone_ratio_retains_hydradb_forced_span_rules() {
+        let config = TelemetryConfig::from_env_with(ServiceIdentity::GraphNode, |key| match key {
+            "OTEL_TRACES_SAMPLER_ARG" => Some("0.0".to_string()),
+            _ => None,
+        });
+        let decision = |name: &str| {
+            trace_sampler(&config)
+                .should_sample(None, TraceId::from_bytes([0; 16]), name, &SpanKind::Internal, &[], &[])
+                .decision
+        };
+
+        assert_eq!(decision("ordinary.span"), SamplingDecision::Drop);
+        assert_eq!(decision("writer.acquire"), SamplingDecision::RecordAndSample);
+    }
+
+    #[test]
     fn unknown_sampler_uses_hydradb_default_ratio_instead_of_sampling_everything() {
         let config = TelemetryConfig::from_env_with(ServiceIdentity::GraphNode, |key| match key {
             "OTEL_TRACES_SAMPLER" => Some("typo".to_string()),
