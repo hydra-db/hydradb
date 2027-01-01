@@ -721,6 +721,14 @@ impl HttpApiError {
                 authenticate: false,
                 gql: None,
             },
+            GraphError::DurabilityUnknown { .. } => Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "mutation_outcome_unknown",
+                message: error.to_string(),
+                owner: None,
+                authenticate: false,
+                gql: None,
+            },
             #[cfg(feature = "datafusion-cypher-engine")]
             GraphError::DataFusionProvider(
                 hydradb_graph_provider::GraphProviderError::DurabilityUnknown { .. }
